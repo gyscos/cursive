@@ -512,7 +512,7 @@ impl PrintBuffer {
             // eprintln!("Non matching: {frozen:?} -> {active:?}");
 
             // Skip empty cells.
-            let Some(Cell { style, text, width }) = active else {
+            let Some(Cell { style, ref text, width, }) = *active else {
                 continue;
             };
 
@@ -526,8 +526,8 @@ impl PrintBuffer {
             }
 
             // Make sure we have the correct style
-            apply_diff(&self.current_style, style, backend);
-            self.current_style = *style;
+            apply_diff(self.current_style, style, backend);
+            self.current_style = style;
 
             let width = width.as_usize();
             // Graphemes larger than 2 are not very well supported in terminals.
@@ -577,7 +577,7 @@ impl PrintBuffer {
     }
 }
 
-fn apply_diff(old: &ConcreteStyle, new: &ConcreteStyle, backend: &dyn Backend) {
+fn apply_diff(old: ConcreteStyle, new: ConcreteStyle, backend: &dyn Backend) {
     if old.color != new.color {
         // TODO: flush front/back colors separately?
         backend.set_color(new.color);
