@@ -18,7 +18,7 @@ use crate::{
         ScrollView, ShadowView, StackView, TextArea, TextView,
     },
 };
-use parking_lot::RwLock;
+use std::cell::RefCell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -314,7 +314,7 @@ fn run_trial(seed: u64) -> Result<(), String> {
     });
     let mut tree = build(&shape, &mood);
     let theme = Theme::default();
-    let buffer = RwLock::new(PrintBuffer::new());
+    let buffer = RefCell::new(PrintBuffer::new());
 
     let random_size = |rnd: &mut dyn FnMut(usize) -> usize| {
         if rnd(10) == 0 {
@@ -332,7 +332,7 @@ fn run_trial(seed: u64) -> Result<(), String> {
             }
             1 | 2 => {
                 tree.layout(size);
-                buffer.write().resize(size);
+                buffer.borrow_mut().resize(size);
                 tree.draw(&Printer::new(size, &theme, &buffer));
             }
             3 => {
@@ -353,7 +353,7 @@ fn run_trial(seed: u64) -> Result<(), String> {
     let size = random_size(&mut rnd);
     for _ in 0..3 {
         tree.layout(size);
-        buffer.write().resize(size);
+        buffer.borrow_mut().resize(size);
         tree.draw(&Printer::new(size, &theme, &buffer));
     }
     let request = random_size(&mut rnd);
@@ -381,14 +381,14 @@ fn containers_survive_erratic_children() {
 /// the text of each cell, row by row.
 fn draw_window(view: &dyn View, full: Vec2, offset: Vec2, window: Vec2) -> Vec<Vec<String>> {
     let theme = Theme::default();
-    let buffer = RwLock::new(PrintBuffer::new());
-    buffer.write().resize(window);
+    let buffer = RefCell::new(PrintBuffer::new());
+    buffer.borrow_mut().resize(window);
     view.draw(
         &Printer::new(window, &theme, &buffer)
             .content_offset(offset)
             .inner_size(full),
     );
-    let buffer = buffer.read();
+    let buffer = buffer.borrow();
     (0..window.y)
         .map(|y| {
             (0..window.x)

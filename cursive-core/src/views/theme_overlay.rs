@@ -219,7 +219,7 @@ mod tests {
     use crate::buffer::PrintBuffer;
     use crate::style::{BaseColor, Color, ColorKey, ColorType, PaletteColor};
     use crate::{Printer, Vec2};
-    use parking_lot::RwLock;
+    use std::cell::RefCell;
     use std::sync::Arc;
 
     static KEY: ColorKey = ColorKey::from_palette("overlay_test.key", PaletteColor::Secondary);
@@ -239,7 +239,7 @@ mod tests {
     fn draw(view: &impl View, theme: &Theme) {
         let mut buffer = PrintBuffer::new();
         buffer.resize(Vec2::new(10, 10));
-        let buffer = RwLock::new(buffer);
+        let buffer = RefCell::new(buffer);
         let printer = Printer::new((10, 10), theme, &buffer);
         printer.with_style(PaletteStyle::View, |printer| view.draw(printer));
     }
@@ -286,7 +286,7 @@ mod tests {
         let theme = Theme::retro();
         let mut buffer = PrintBuffer::new();
         buffer.resize(Vec2::new(10, 10));
-        let buffer = RwLock::new(buffer);
+        let buffer = RefCell::new(buffer);
         let printer = Printer::new((10, 10), &theme, &buffer);
         printer.with_style(PaletteStyle::Highlight, |printer| overlay.draw(printer));
 
@@ -306,7 +306,7 @@ mod tests {
         let theme = Theme::retro();
         let mut buffer = PrintBuffer::new();
         buffer.resize(Vec2::new(10, 10));
-        let buffer = RwLock::new(buffer);
+        let buffer = RefCell::new(buffer);
         let printer = Printer::new((10, 10), &theme, &buffer);
         // The parent draws us in a highlighted place, on purpose.
         printer.with_style(PaletteStyle::Highlight, |printer| overlay.draw(printer));
@@ -328,11 +328,11 @@ mod tests {
         let theme = Theme::retro();
         let mut buffer = PrintBuffer::new();
         buffer.resize(Vec2::new(10, 10));
-        let buffer = RwLock::new(buffer);
+        let buffer = RefCell::new(buffer);
         let printer = Printer::new((10, 10), &theme, &buffer);
         printer.with_style(PaletteStyle::View, |printer| overlay.draw(printer));
 
-        let style = buffer.read().cell_style(Vec2::new(3, 4)).unwrap();
+        let style = buffer.borrow().cell_style(Vec2::new(3, 4)).unwrap();
         assert_eq!(style.color.back, theme.palette[PaletteColor::Background]);
         assert_ne!(style.color.back, theme.palette[PaletteColor::View]);
     }
@@ -582,7 +582,7 @@ mod tests {
     fn printer_style(theme: &Theme, style: PaletteStyle) -> Color {
         let mut buffer = PrintBuffer::new();
         buffer.resize(Vec2::new(1, 1));
-        let buffer = RwLock::new(buffer);
+        let buffer = RefCell::new(buffer);
         let printer = Printer::new((1, 1), theme, &buffer);
         let mut back = None;
         printer.with_style(style, |printer| back = Some(printer.current_color().back));

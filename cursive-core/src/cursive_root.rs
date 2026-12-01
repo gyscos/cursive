@@ -131,7 +131,7 @@ impl Cursive {
         let printer = Printer::new(size, &self.theme, buffer);
 
         if self.needs_complete_clear {
-            buffer.write().clear();
+            buffer.borrow_mut().clear();
             self.needs_complete_clear = false;
             self.needs_clear = false;
         } else if self.needs_clear {

@@ -831,7 +831,7 @@ mod focus_tests {
         list.layout(size);
         let mut buffer = crate::buffer::PrintBuffer::new();
         buffer.resize(size);
-        let buffer = parking_lot::RwLock::new(buffer);
+        let buffer = std::cell::RefCell::new(buffer);
         list.draw(&Printer::new(
             size,
             &crate::theme::Theme::default(),

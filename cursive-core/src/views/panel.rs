@@ -229,16 +229,16 @@ mod tests {
     use crate::buffer::PrintBuffer;
     use crate::theme::Theme;
     use crate::views::DummyView;
-    use parking_lot::RwLock;
+    use std::cell::RefCell;
 
     fn top_row(panel: &Panel<DummyView>) -> String {
         let theme = Theme::retro();
         let mut buffer = PrintBuffer::new();
         buffer.resize(Vec2::new(14, 3));
-        let buffer = RwLock::new(buffer);
+        let buffer = RefCell::new(buffer);
         panel.draw(&Printer::new((14, 3), &theme, &buffer));
 
-        let buffer = buffer.read();
+        let buffer = buffer.borrow();
         (0..14)
             .map(|x| buffer.cell_text(Vec2::new(x, 0)).unwrap_or(" ").to_string())
             .collect()

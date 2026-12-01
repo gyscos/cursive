@@ -255,7 +255,7 @@ mod tests {
     use crate::buffer::PrintBuffer;
     use crate::style::{Color, ColorKey, PaletteColor};
     use crate::theme::Theme;
-    use parking_lot::RwLock;
+    use std::cell::RefCell;
 
     const RED: Color = Color::Rgb(255, 0, 0);
     const BLUE: Color = Color::Rgb(0, 0, 255);
@@ -265,10 +265,10 @@ mod tests {
         let size = grid.size();
         let mut buffer = PrintBuffer::new();
         buffer.resize(size);
-        let buffer = RwLock::new(buffer);
+        let buffer = RefCell::new(buffer);
         grid.draw(&Printer::new(size, theme, &buffer));
 
-        let buffer = buffer.read();
+        let buffer = buffer.borrow();
         (0..size.y)
             .map(|y| {
                 (0..size.x)
@@ -348,7 +348,7 @@ mod tests {
 
         let theme = Theme::retro();
         // Halves without a dot keep the current background.
-        let background = Printer::new((1, 1), &theme, &RwLock::new(PrintBuffer::new()))
+        let background = Printer::new((1, 1), &theme, &RefCell::new(PrintBuffer::new()))
             .current_color()
             .back;
         let row = &render(&grid, &theme)[0];
@@ -595,7 +595,7 @@ mod tests {
                     for pw in 0..=7 {
                         let mut buffer = PrintBuffer::new();
                         buffer.resize(Vec2::new(pw, 5));
-                        let buffer = RwLock::new(buffer);
+                        let buffer = RefCell::new(buffer);
                         grid.draw(&Printer::new((pw, 5), &Theme::retro(), &buffer));
                     }
                 }

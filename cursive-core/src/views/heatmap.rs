@@ -359,7 +359,7 @@ mod tests {
     use crate::buffer::PrintBuffer;
     use crate::style::{Color, Rgb};
     use crate::theme::Theme;
-    use parking_lot::RwLock;
+    use std::cell::RefCell;
 
     const BLACK: Color = Color::Rgb(0, 0, 0);
     const WHITE: Color = Color::Rgb(255, 255, 255);
@@ -373,12 +373,12 @@ mod tests {
         let theme = Theme::retro();
         let mut buffer = PrintBuffer::new();
         buffer.resize(size);
-        let buffer = RwLock::new(buffer);
+        let buffer = RefCell::new(buffer);
         let printer = Printer::new(size, &theme, &buffer);
         let background = printer.current_color().back;
         heatmap.draw(&printer);
 
-        let buffer = buffer.read();
+        let buffer = buffer.borrow();
         let cells = (0..size.y)
             .map(|y| {
                 (0..size.x)

@@ -638,14 +638,14 @@ mod tests {
     use crate::style::{Color, ColorKey};
     use crate::theme::Theme;
     use crate::views::{Heatmap, Sparkline};
-    use parking_lot::RwLock;
+    use std::cell::RefCell;
 
     /// Draws the chart in a buffer of the given size.
-    fn draw(chart: &Chart, size: (usize, usize)) -> RwLock<PrintBuffer> {
+    fn draw(chart: &Chart, size: (usize, usize)) -> RefCell<PrintBuffer> {
         let theme = Theme::retro();
         let mut buffer = PrintBuffer::new();
         buffer.resize(size.into());
-        let buffer = RwLock::new(buffer);
+        let buffer = RefCell::new(buffer);
         chart.draw(&Printer::new(size, &theme, &buffer));
         buffer
     }
@@ -653,7 +653,7 @@ mod tests {
     /// The text of each row. Cells that were not printed are spaces.
     fn rows(chart: &Chart, size: (usize, usize)) -> Vec<String> {
         let buffer = draw(chart, size);
-        let buffer = buffer.read();
+        let buffer = buffer.borrow();
         (0..size.1)
             .map(|y| {
                 (0..size.0)
@@ -666,7 +666,7 @@ mod tests {
     /// The front color of a printed cell.
     fn front(chart: &Chart, size: (usize, usize), pos: (usize, usize)) -> Color {
         let buffer = draw(chart, size);
-        let buffer = buffer.read();
+        let buffer = buffer.borrow();
         buffer
             .cell_text(pos.into())
             .expect("cell should be printed");
@@ -679,7 +679,7 @@ mod tests {
 
     /// What a palette key resolves to in the theme used by the tests.
     fn resolved(key: &'static ColorKey) -> Color {
-        let buffer = RwLock::new(PrintBuffer::new());
+        let buffer = RefCell::new(PrintBuffer::new());
         Printer::new((1, 1), &Theme::retro(), &buffer).resolve_color(key)
     }
 
@@ -1351,13 +1351,13 @@ mod tests {
         let mut buffer = PrintBuffer::new();
         buffer.resize(Vec2::new(bw, bh));
         let theme = Theme::retro();
-        let buffer = RwLock::new(buffer);
+        let buffer = RefCell::new(buffer);
         let full = Printer::new((bw, bh), &theme, &buffer);
         for y in 0..bh {
             full.print_hline((0, y), bw, ".");
         }
         draw(&Printer::new(size, &theme, &buffer));
-        let b = buffer.read();
+        let b = buffer.borrow();
         for y in 0..bh {
             for x in 0..bw {
                 if x >= size.0 || y >= size.1 {

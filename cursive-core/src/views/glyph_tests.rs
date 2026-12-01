@@ -9,7 +9,7 @@ use crate::{
     view::{Scrollable, View},
     views::{Button, Checkbox, EditView, RadioGroup, SelectView, SliderView, TextArea, TextView},
 };
-use parking_lot::RwLock;
+use std::cell::RefCell;
 use unicode_width::UnicodeWidthStr;
 
 fn theme(glyphs: GlyphSet) -> Theme {
@@ -25,10 +25,10 @@ fn render_in(view: &mut dyn View, size: Vec2, glyphs: GlyphSet) -> Vec<String> {
     view.layout(size);
     let mut buffer = PrintBuffer::new();
     buffer.resize(size);
-    let buffer = RwLock::new(buffer);
+    let buffer = RefCell::new(buffer);
     let theme = theme(glyphs);
     view.draw(&Printer::new(size, &theme, &buffer));
-    let buffer = buffer.read();
+    let buffer = buffer.borrow();
     (0..size.y)
         .map(|y| {
             (0..size.x)

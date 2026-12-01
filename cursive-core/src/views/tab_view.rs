@@ -2255,7 +2255,7 @@ mod tests {
     use crate::theme::Theme;
     use crate::view::{Finder, Nameable};
     use crate::views::{EditView, LinearLayout, TextView};
-    use parking_lot::RwLock;
+    use std::cell::RefCell;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2344,13 +2344,13 @@ mod tests {
         size: impl Into<Vec2>,
         focused: bool,
         theme: &Theme,
-    ) -> RwLock<PrintBuffer> {
+    ) -> RefCell<PrintBuffer> {
         let size = size.into();
         view.layout(size);
         // Room around the view, to see if anything goes outside.
         let mut buffer = PrintBuffer::new();
         buffer.resize(size + (3, 2));
-        let buffer = RwLock::new(buffer);
+        let buffer = RefCell::new(buffer);
         view.draw(&Printer::new(size, theme, &buffer).focused(focused));
         buffer
     }
@@ -2361,7 +2361,7 @@ mod tests {
     fn render(view: &mut TabView, size: impl Into<Vec2>) -> Vec<String> {
         let size = size.into();
         let buffer = buffer_for(view, size, true, &Theme::retro());
-        let buffer = buffer.read();
+        let buffer = buffer.borrow();
         let full = buffer.size();
         let rows: Vec<Vec<&str>> = (0..full.y)
             .map(|y| {
@@ -2415,15 +2415,15 @@ mod tests {
         view.get_tab(index).unwrap().get::<Probe>().unwrap().letter
     }
 
-    fn cell_style(buffer: &RwLock<PrintBuffer>, x: usize, y: usize) -> ConcreteStyle {
-        buffer.read().cell_style(Vec2::new(x, y)).unwrap()
+    fn cell_style(buffer: &RefCell<PrintBuffer>, x: usize, y: usize) -> ConcreteStyle {
+        buffer.borrow().cell_style(Vec2::new(x, y)).unwrap()
     }
 
     /// The style `PaletteStyle` gives to a printed cell.
     fn palette_style(style: PaletteStyle, theme: &Theme) -> ConcreteStyle {
         let mut buffer = PrintBuffer::new();
         buffer.resize(Vec2::new(1, 1));
-        let buffer = RwLock::new(buffer);
+        let buffer = RefCell::new(buffer);
         Printer::new((1, 1), theme, &buffer)
             .with_style(style, |printer| printer.print((0, 0), " "));
         cell_style(&buffer, 0, 0)
@@ -2573,7 +2573,7 @@ mod tests {
         let plain = {
             let mut buffer = PrintBuffer::new();
             buffer.resize(Vec2::new(1, 1));
-            let buffer = RwLock::new(buffer);
+            let buffer = RefCell::new(buffer);
             Printer::new((1, 1), &theme, &buffer).print((0, 0), " ");
             cell_style(&buffer, 0, 0)
         };
@@ -3717,18 +3717,18 @@ mod tests {
         size: impl Into<Vec2>,
         focused: bool,
         theme: &Theme,
-    ) -> RwLock<PrintBuffer> {
+    ) -> RefCell<PrintBuffer> {
         let size = size.into();
         bar.layout(size);
         let mut buffer = PrintBuffer::new();
         buffer.resize(size + (3, 2));
-        let buffer = RwLock::new(buffer);
+        let buffer = RefCell::new(buffer);
         bar.draw(&Printer::new(size, theme, &buffer).focused(focused));
         buffer
     }
 
-    fn text_of(buffer: &RwLock<PrintBuffer>, size: Vec2) -> Vec<String> {
-        let buffer = buffer.read();
+    fn text_of(buffer: &RefCell<PrintBuffer>, size: Vec2) -> Vec<String> {
+        let buffer = buffer.borrow();
         (0..size.y)
             .map(|y| {
                 (0..size.x)
@@ -3805,7 +3805,7 @@ mod tests {
         let plain = {
             let mut buffer = PrintBuffer::new();
             buffer.resize(Vec2::new(1, 1));
-            let buffer = RwLock::new(buffer);
+            let buffer = RefCell::new(buffer);
             Printer::new((1, 1), &theme, &buffer).print((0, 0), " ");
             cell_style(&buffer, 0, 0)
         };
@@ -4734,7 +4734,7 @@ mod tests {
                                 let theme = Theme::retro();
                                 let mut buffer = PrintBuffer::new();
                                 buffer.resize(size + (3, 2));
-                                let buffer = RwLock::new(buffer);
+                                let buffer = RefCell::new(buffer);
                                 bar.draw(&Printer::new(size, &theme, &buffer));
                                 for x in 0..5 {
                                     for y in 0..5 {
@@ -4876,11 +4876,11 @@ mod tests {
                 let theme = Theme::retro();
                 let mut buffer = PrintBuffer::new();
                 buffer.resize(Vec2::new(40, 3));
-                let buffer = RwLock::new(buffer);
+                let buffer = RefCell::new(buffer);
                 view.draw(&Printer::new(Vec2::new(40, 3), &theme, &buffer));
                 buffer
             };
-            let buffer = buffer.read();
+            let buffer = buffer.borrow();
             (0..40)
                 .map(|x| buffer.cell_text(Vec2::new(x, 0)).unwrap_or(".").to_string())
                 .collect::<String>()
@@ -5184,7 +5184,7 @@ mod live_title_tests {
     use crate::theme::Theme;
     use crate::view::layout_pass::in_layout_pass;
     use crate::views::TextView;
-    use parking_lot::RwLock;
+    use std::cell::RefCell;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A counter, and a closure printing it after `name`, counting its calls.
@@ -5209,10 +5209,10 @@ mod live_title_tests {
         view.layout(size);
         let mut buffer = PrintBuffer::new();
         buffer.resize(size);
-        let buffer = RwLock::new(buffer);
+        let buffer = RefCell::new(buffer);
         let theme = Theme::retro();
         view.draw(&Printer::new(size, &theme, &buffer));
-        let buffer = buffer.read();
+        let buffer = buffer.borrow();
         (0..size.x)
             .map(|x| match buffer.cell_text(Vec2::new(x, y)) {
                 None | Some("") => ".",
@@ -5295,7 +5295,7 @@ mod live_title_tests {
         let before = calls(&count);
         let mut buffer = PrintBuffer::new();
         buffer.resize(Vec2::new(20, 2));
-        let buffer = RwLock::new(buffer);
+        let buffer = RefCell::new(buffer);
         let theme = Theme::retro();
         view.draw(&Printer::new((20, 2), &theme, &buffer));
         assert_eq!(calls(&count), before);
@@ -5448,7 +5448,7 @@ mod title_format_tests {
     use crate::theme::Theme;
     use crate::view::layout_pass::in_layout_pass;
     use crate::views::TextView;
-    use parking_lot::RwLock;
+    use std::cell::RefCell;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn text() -> TextView {
@@ -5477,19 +5477,19 @@ mod title_format_tests {
         size: (usize, usize),
         focused: bool,
         theme: &Theme,
-    ) -> RwLock<PrintBuffer> {
+    ) -> RefCell<PrintBuffer> {
         let size = Vec2::from(size);
         view.layout(size);
         let mut buffer = PrintBuffer::new();
         buffer.resize(size);
-        let buffer = RwLock::new(buffer);
+        let buffer = RefCell::new(buffer);
         view.draw(&Printer::new(size, theme, &buffer).focused(focused));
         buffer
     }
 
     /// Text of a line (`_` for spaces, `.` for cells not printed).
-    fn text_line(buffer: &RwLock<PrintBuffer>, y: usize) -> String {
-        let buffer = buffer.read();
+    fn text_line(buffer: &RefCell<PrintBuffer>, y: usize) -> String {
+        let buffer = buffer.borrow();
         (0..buffer.size().x)
             .map(|x| match buffer.cell_text(Vec2::new(x, y)) {
                 None | Some("") => ".",
@@ -5503,8 +5503,8 @@ mod title_format_tests {
         text_line(&draw(view, size, false, &Theme::retro()), y)
     }
 
-    fn style_at(buffer: &RwLock<PrintBuffer>, x: usize, y: usize) -> ConcreteStyle {
-        buffer.read().cell_style(Vec2::new(x, y)).unwrap()
+    fn style_at(buffer: &RefCell<PrintBuffer>, x: usize, y: usize) -> ConcreteStyle {
+        buffer.borrow().cell_style(Vec2::new(x, y)).unwrap()
     }
 
     /// `(tab, offset, length)` of the cells of a horizontal bar, for the titles of a view.

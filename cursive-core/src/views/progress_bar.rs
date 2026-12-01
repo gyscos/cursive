@@ -492,7 +492,7 @@ mod tests {
     use crate::style::chart::Fill;
     use crate::style::{Color, ColorStyle};
     use crate::theme::Theme;
-    use parking_lot::RwLock;
+    use std::cell::RefCell;
     use unicode_segmentation::UnicodeSegmentation;
 
     const BLACK: Color = Color::Rgb(0, 0, 0);
@@ -500,16 +500,16 @@ mod tests {
     const RED: Color = Color::Rgb(255, 0, 0);
     const BLUE: Color = Color::Rgb(0, 0, 255);
 
-    fn buffer_with(width: usize, draw: impl FnOnce(&Printer)) -> RwLock<PrintBuffer> {
+    fn buffer_with(width: usize, draw: impl FnOnce(&Printer)) -> RefCell<PrintBuffer> {
         let size = Vec2::new(width, 1);
         let mut buffer = PrintBuffer::new();
         buffer.resize(size);
-        let buffer = RwLock::new(buffer);
+        let buffer = RefCell::new(buffer);
         draw(&Printer::new(size, &Theme::retro(), &buffer));
         buffer
     }
 
-    fn buffer_of(bar: &ProgressBar, width: usize) -> RwLock<PrintBuffer> {
+    fn buffer_of(bar: &ProgressBar, width: usize) -> RefCell<PrintBuffer> {
         buffer_with(width, |printer| bar.draw(printer))
     }
 
@@ -517,7 +517,7 @@ mod tests {
     /// and `_` for spaces.
     fn render(bar: &ProgressBar, width: usize) -> String {
         let buffer = buffer_of(bar, width);
-        let buffer = buffer.read();
+        let buffer = buffer.borrow();
         (0..width)
             .map(|x| match buffer.cell_text(Vec2::new(x, 0)) {
                 None | Some("") => ".",
@@ -529,7 +529,7 @@ mod tests {
 
     fn fronts(bar: &ProgressBar, width: usize) -> Vec<Color> {
         let buffer = buffer_of(bar, width);
-        let buffer = buffer.read();
+        let buffer = buffer.borrow();
         (0..width)
             .map(|x| {
                 buffer
@@ -541,7 +541,7 @@ mod tests {
 
     fn backs(bar: &ProgressBar, width: usize) -> Vec<Color> {
         let buffer = buffer_of(bar, width);
-        let buffer = buffer.read();
+        let buffer = buffer.borrow();
         (0..width)
             .map(|x| {
                 buffer
@@ -619,7 +619,7 @@ mod tests {
                         let new = buffer_of(&bar, width);
                         let old =
                             buffer_with(width, |printer| reference_draw(&bar, color, printer));
-                        let (new, old) = (new.read(), old.read());
+                        let (new, old) = (new.borrow(), old.borrow());
                         for x in 0..width {
                             let at = Vec2::new(x, 0);
                             let context = format!("{min}..{max} value {value} width {width} x {x}");
@@ -662,7 +662,7 @@ mod tests {
                         let bar = make(LabelPosition::Inside);
                         let without_label = buffer_of(&make(LabelPosition::Hidden), width);
                         let drawn = buffer_of(&bar, width);
-                        let (drawn, without_label) = (drawn.read(), without_label.read());
+                        let (drawn, without_label) = (drawn.borrow(), without_label.borrow());
                         let length = if value < min {
                             0
                         } else {
@@ -746,7 +746,7 @@ mod tests {
                                 // Draw in a printer cropped from a wider buffer.
                                 let buffer =
                                     buffer_with(width + 4, |p| bar.draw(&p.cropped((width, 1))));
-                                let buffer = buffer.read();
+                                let buffer = buffer.borrow();
                                 for x in width..width + 4 {
                                     let text = buffer.cell_text(Vec2::new(x, 0));
                                     assert!(
@@ -1042,13 +1042,13 @@ mod tests {
         // "日本" is 6 bytes, but 4 cells wide.
         let bar = ProgressBar::new().with_label(|_, _| String::from("日本"));
         let buffer = buffer_of(&bar, 10);
-        let buffer = buffer.read();
+        let buffer = buffer.borrow();
         assert_eq!(buffer.cell_text(Vec2::new(3, 0)), Some("日"));
         assert_eq!(buffer.cell_text(Vec2::new(5, 0)), Some("本"));
 
         let bar = bar.style(BarStyle::Line);
         let buffer = buffer_of(&bar, 10);
-        let buffer = buffer.read();
+        let buffer = buffer.borrow();
         // On the right of a bar of 5 cells.
         assert_eq!(buffer.cell_text(Vec2::new(6, 0)), Some("日"));
         assert_eq!(buffer.cell_text(Vec2::new(8, 0)), Some("本"));

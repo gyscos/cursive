@@ -172,16 +172,16 @@ mod tests {
     use crate::buffer::PrintBuffer;
     use crate::style::Color;
     use crate::theme::Theme;
-    use parking_lot::RwLock;
+    use std::cell::RefCell;
 
     const BLACK: Color = Color::Rgb(0, 0, 0);
     const WHITE: Color = Color::Rgb(255, 255, 255);
 
-    fn buffer_of(sparkline: &Sparkline, size: impl Into<Vec2>) -> RwLock<PrintBuffer> {
+    fn buffer_of(sparkline: &Sparkline, size: impl Into<Vec2>) -> RefCell<PrintBuffer> {
         let size = size.into();
         let mut buffer = PrintBuffer::new();
         buffer.resize(size);
-        let buffer = RwLock::new(buffer);
+        let buffer = RefCell::new(buffer);
         sparkline.draw(&Printer::new(size, &Theme::retro(), &buffer));
         buffer
     }
@@ -190,7 +190,7 @@ mod tests {
     fn render(sparkline: &Sparkline, size: impl Into<Vec2>) -> Vec<String> {
         let size = size.into();
         let buffer = buffer_of(sparkline, size);
-        let buffer = buffer.read();
+        let buffer = buffer.borrow();
         (0..size.y)
             .map(|y| {
                 (0..size.x)
@@ -344,7 +344,7 @@ mod tests {
     fn solid_fill_color() {
         let sparkline = Sparkline::new([1.0, 2.0]).fill(WHITE).range(0.0..=2.0);
         let buffer = buffer_of(&sparkline, (2, 1));
-        let buffer = buffer.read();
+        let buffer = buffer.borrow();
         for x in 0..2 {
             let style = buffer.cell_style(Vec2::new(x, 0)).unwrap();
             assert_eq!(style.color.front, WHITE);
@@ -357,7 +357,7 @@ mod tests {
             .fill(Fill::by_value([BLACK, WHITE]))
             .range(0.0..=2.0);
         let buffer = buffer_of(&sparkline, (3, 1));
-        let buffer = buffer.read();
+        let buffer = buffer.borrow();
 
         let front = |x| buffer.cell_style(Vec2::new(x, 0)).unwrap().color.front;
         // The empty sample is not printed.
@@ -375,7 +375,7 @@ mod tests {
             .fill(Fill::vertical([BLACK, WHITE]))
             .range(0.0..=4.0);
         let buffer = buffer_of(&sparkline, (1, 2));
-        let buffer = buffer.read();
+        let buffer = buffer.borrow();
         // The bottom row of the screen is the start of the gradient.
         let front = |y| buffer.cell_style(Vec2::new(0, y)).unwrap().color.front;
         assert_eq!(front(1), BLACK);
