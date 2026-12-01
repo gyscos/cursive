@@ -260,10 +260,9 @@ impl Backend {
                 self.last_mouse_button
                     .map(MouseEvent::Hold)
                     .or_else(|| {
-                        // In legacy mode, some buttons overlap,
-                        // so we need to disambiguate.
-                        (mevent.bstate == ncurses::BUTTON5_DOUBLE_CLICKED as mmask_t)
-                            .then_some(MouseEvent::WheelDown)
+                        // With mouse version 1, there is no 5th button:
+                        // ncurses reports wheel-down as a bare position report.
+                        (ncurses::NCURSES_MOUSE_VERSION < 2).then_some(MouseEvent::WheelDown)
                     })
                     .map(make_event)
                     .unwrap_or_else(|| Event::Unknown(vec![]))
@@ -409,6 +408,16 @@ impl backend::Backend for Backend {
     }
 }
 
+/// Mouse wheel-down press, as reported by ncurses.
+///
+/// Only exists with mouse version 2, where each button takes 5 bits. The `ncurses` crate omits
+/// `BUTTON5_*` when the system headers lack them (for example on macOS), so compute it here.
+const BUTTON5_PRESSED: Option<i32> = if ncurses::NCURSES_MOUSE_VERSION >= 2 {
+    Some(ncurses::BUTTON4_PRESSED << 5)
+} else {
+    None
+};
+
 /// Returns the Key enum corresponding to the given ncurses event.
 fn get_mouse_button(bare_event: i32) -> MouseButton {
     match bare_event {
@@ -432,11 +441,6 @@ fn get_mouse_button(bare_event: i32) -> MouseButton {
         | ncurses::BUTTON4_CLICKED
         | ncurses::BUTTON4_DOUBLE_CLICKED
         | ncurses::BUTTON4_TRIPLE_CLICKED => MouseButton::Button4,
-        ncurses::BUTTON5_RELEASED
-        | ncurses::BUTTON5_PRESSED
-        | ncurses::BUTTON5_CLICKED
-        | ncurses::BUTTON5_DOUBLE_CLICKED
-        | ncurses::BUTTON5_TRIPLE_CLICKED => MouseButton::Button5,
         _ => MouseButton::Other,
     }
 }
@@ -461,7 +465,7 @@ where
             f(MouseEvent::Press(button))
         }
         ncurses::BUTTON4_PRESSED => f(MouseEvent::WheelUp),
-        ncurses::BUTTON5_PRESSED => f(MouseEvent::WheelDown),
+        event if Some(event) == BUTTON5_PRESSED => f(MouseEvent::WheelDown),
         // BUTTON4_RELEASED? BUTTON5_RELEASED?
         // Do they ever happen?
         _ => debug!("Unknown event: {:032b}", bare_event),
