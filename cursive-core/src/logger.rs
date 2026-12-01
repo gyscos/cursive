@@ -80,7 +80,7 @@ pub struct Record {
     /// Log level used for this record
     pub level: log::Level,
     /// Time this message was logged
-    pub time: jiff::Zoned,
+    pub time: jiff::ZonedDateTime,
     /// Message content
     pub message: String,
 }
@@ -95,7 +95,7 @@ pub fn log(record: &log::Record) {
     logs.push_back(Record {
         level: record.level(),
         message: format!("{}", record.args()),
-        time: jiff::Zoned::now(),
+        time: jiff::ZonedDateTime::now(),
     });
 }
 
