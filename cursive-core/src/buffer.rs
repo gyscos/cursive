@@ -512,7 +512,9 @@ impl PrintBuffer {
             // Update `frozen` before skipping empty cells: a cell that became `None` (covered by
             // a wide grapheme) must not keep its previous content, or a later frame restoring
             // that content would be wrongly skipped.
-            frozen.clone_from(active);
+            if IS_PERSISTENT {
+                frozen.clone_from(active);
+            }
 
             // eprintln!("Non matching: {frozen:?} -> {active:?}");
 
@@ -579,9 +581,6 @@ impl PrintBuffer {
 
             // Assume we never wrap over?
         }
-
-        // Keep the active buffer the same, because why not?
-        // We could also flush it to Nones?
     }
 }
 
@@ -633,6 +632,22 @@ mod tests {
         }
     }
 
+    /// Blanks out the whole grapheme covering cell `x`, like a terminal overwriting any part of
+    /// a wide grapheme.
+    fn erase_grapheme(cells: &mut [String], x: usize) {
+        let mut start = x;
+        while start > 0 && cells[start].is_empty() {
+            start -= 1;
+        }
+        let mut end = start + 1;
+        while end < cells.len() && cells[end].is_empty() {
+            end += 1;
+        }
+        for cell in &mut cells[start..end] {
+            *cell = " ".to_string();
+        }
+    }
+
     impl Backend for Terminal {
         fn name(&self) -> &str {
             "Terminal"
@@ -659,19 +674,20 @@ mod tests {
             let mut cursor = self.cursor.borrow_mut();
             for grapheme in text.graphemes(true) {
                 let x = *cursor;
-                // Overwriting either half of a wide grapheme erases the other half.
-                if cells[x].is_empty() {
-                    cells[x - 1] = " ".to_string();
+                let width = grapheme.width();
+                *cursor += width;
+                // This line does not wrap: a grapheme past the edge only erases what it covers.
+                let end = usize::min(x + width, cells.len());
+                for covered in x..end {
+                    erase_grapheme(&mut cells, covered);
                 }
-                if cells[x].width() == 2 {
-                    cells[x + 1] = " ".to_string();
+                if x + width > cells.len() {
+                    continue;
                 }
                 cells[x] = grapheme.to_string();
-                let width = grapheme.width();
-                if width == 2 {
-                    cells[x + 1] = String::new();
+                for covered in &mut cells[x + 1..end] {
+                    covered.clear();
                 }
-                *cursor += width;
             }
         }
         fn clear(&self, _: crate::style::Color) {}
