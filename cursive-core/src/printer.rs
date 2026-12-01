@@ -111,7 +111,7 @@ impl<'a, 'b> Printer<'a, 'b> {
     /// Only the output viewport is affected; the virtual [`Self::size`]
     /// reported to the view is left untouched.
     fn clamp_output_to_buffer(&mut self) {
-        let buffer_size = self.buffer.read().size();
+        let buffer_size = self.buffer.borrow().size();
         // Clamp the origin into the buffer. A zero-size window sitting
         // exactly on the buffer edge still fits (`fits_in` is inclusive).
         self.offset = self.offset.or_min(buffer_size);
@@ -1258,18 +1258,18 @@ mod aligned_tests {
     const BLUE: Color = Color::Rgb(0, 0, 255);
 
     /// A buffer of the given width, filled with `.`, and a theme to draw it.
-    fn dotted(width: usize) -> (Theme, RwLock<PrintBuffer>) {
+    fn dotted(width: usize) -> (Theme, RefCell<PrintBuffer>) {
         let mut buffer = PrintBuffer::new();
         buffer.resize(Vec2::new(width, 1));
         let theme = Theme::default();
-        let buffer = RwLock::new(buffer);
+        let buffer = RefCell::new(buffer);
         Printer::new((width, 1), &theme, &buffer).print_hline((0, 0), width, ".");
         (theme, buffer)
     }
 
     /// The text of the buffer. A wide character is followed by nothing.
-    fn text(buffer: &RwLock<PrintBuffer>, width: usize) -> String {
-        let buffer = buffer.read();
+    fn text(buffer: &RefCell<PrintBuffer>, width: usize) -> String {
+        let buffer = buffer.borrow();
         (0..width)
             .map(|x| buffer.cell_text(Vec2::new(x, 0)).unwrap_or("").to_string())
             .collect()
@@ -1368,14 +1368,14 @@ mod aligned_tests {
         align: HAlign,
         width: usize,
         content: &StyledString,
-    ) -> (String, RwLock<PrintBuffer>) {
+    ) -> (String, RefCell<PrintBuffer>) {
         let (theme, buffer) = dotted(10);
         Printer::new((10, 1), &theme, &buffer).print_styled_aligned((2, 0), width, align, content);
         (text(&buffer, 10), buffer)
     }
 
-    fn fronts(buffer: &RwLock<PrintBuffer>, xs: std::ops::Range<usize>) -> Vec<Color> {
-        let buffer = buffer.read();
+    fn fronts(buffer: &RefCell<PrintBuffer>, xs: std::ops::Range<usize>) -> Vec<Color> {
+        let buffer = buffer.borrow();
         xs.map(|x| buffer.cell_style(Vec2::new(x, 0)).unwrap().color.front)
             .collect()
     }
@@ -1458,10 +1458,10 @@ mod tests {
         }
     }
 
-    fn buffer_10x10() -> (Theme, RwLock<PrintBuffer>) {
+    fn buffer_10x10() -> (Theme, RefCell<PrintBuffer>) {
         let mut buffer = PrintBuffer::new();
         buffer.resize(Vec2::new(10, 10));
-        (Theme::default(), RwLock::new(buffer))
+        (Theme::default(), RefCell::new(buffer))
     }
 
     #[test]
@@ -1526,7 +1526,7 @@ mod tests {
         let (theme, buffer) = buffer_10x10();
         let printer = Printer::new((10, 10), &theme, &buffer);
         // The output window no longer fits once the buffer shrinks.
-        buffer.write().resize(Vec2::new(5, 5));
+        buffer.borrow_mut().resize(Vec2::new(5, 5));
 
         let size = printer.on_window(|window| window.size());
         assert_eq!(size, Vec2::new(5, 5));
@@ -1537,7 +1537,7 @@ mod tests {
         let (theme, buffer) = buffer_10x10();
         let printer = Printer::new((10, 10), &theme, &buffer);
         let child = printer.offset((8, 8));
-        buffer.write().resize(Vec2::new(5, 5));
+        buffer.borrow_mut().resize(Vec2::new(5, 5));
 
         let size = child.on_window(|window| {
             assert!(window.style_at_mut((0, 0)).is_none());
@@ -1552,7 +1552,7 @@ mod tests {
         let theme = Theme::default();
         let mut buffer = PrintBuffer::new();
         buffer.resize(Vec2::new(0, 5));
-        let buffer = RwLock::new(buffer);
+        let buffer = RefCell::new(buffer);
         let printer = Printer::new((0, 5), &theme, &buffer);
 
         let rows = printer.on_window(|window| window.rows().count());
@@ -1574,8 +1574,8 @@ mod tests {
             )
         };
 
-        let styles = |buffer: &RwLock<PrintBuffer>| {
-            let buffer = buffer.read();
+        let styles = |buffer: &RefCell<PrintBuffer>| {
+            let buffer = buffer.borrow();
             (0..100)
                 .map(|i| buffer.cell_style(Vec2::new(i % 10, i / 10)))
                 .collect::<Vec<_>>()
@@ -1596,32 +1596,32 @@ mod tests {
     }
 
     /// Draws a 6x4 box with the given theme.
-    fn draw_box(theme: &Theme, invert: bool) -> RwLock<PrintBuffer> {
+    fn draw_box(theme: &Theme, invert: bool) -> RefCell<PrintBuffer> {
         let mut buffer = PrintBuffer::new();
         buffer.resize(Vec2::new(6, 4));
-        let buffer = RwLock::new(buffer);
+        let buffer = RefCell::new(buffer);
         Printer::new((6, 4), theme, &buffer).print_box((0, 0), (6, 4), invert);
         buffer
     }
 
-    fn text_at(buffer: &RwLock<PrintBuffer>, x: usize, y: usize) -> String {
+    fn text_at(buffer: &RefCell<PrintBuffer>, x: usize, y: usize) -> String {
         buffer
-            .read()
+            .borrow()
             .cell_text(Vec2::new(x, y))
             .unwrap_or("")
             .to_string()
     }
 
-    fn front_at(buffer: &RwLock<PrintBuffer>, x: usize, y: usize) -> crate::style::Color {
+    fn front_at(buffer: &RefCell<PrintBuffer>, x: usize, y: usize) -> crate::style::Color {
         buffer
-            .read()
+            .borrow()
             .cell_style(Vec2::new(x, y))
             .unwrap()
             .color
             .front
     }
 
-    fn corners(buffer: &RwLock<PrintBuffer>) -> [String; 4] {
+    fn corners(buffer: &RefCell<PrintBuffer>) -> [String; 4] {
         [(0, 0), (5, 0), (0, 3), (5, 3)].map(|(x, y)| text_at(buffer, x, y))
     }
 
@@ -1674,12 +1674,12 @@ mod tests {
         // Without the entry, the full style is exactly `PaletteStyle::Primary`.
         let mut expected = PrintBuffer::new();
         expected.resize(Vec2::new(6, 4));
-        let expected = RwLock::new(expected);
+        let expected = RefCell::new(expected);
         Printer::new((6, 4), &theme, &expected)
             .with_style(PaletteStyle::Primary, |p| p.print((0, 0), "╭"));
         assert_eq!(
-            buffer.read().cell_style(Vec2::new(0, 0)),
-            expected.read().cell_style(Vec2::new(0, 0)),
+            buffer.borrow().cell_style(Vec2::new(0, 0)),
+            expected.borrow().cell_style(Vec2::new(0, 0)),
         );
     }
 
@@ -1754,13 +1754,13 @@ mod tests {
         );
     }
 
-    fn bar_buffer(size: (usize, usize)) -> RwLock<PrintBuffer> {
+    fn bar_buffer(size: (usize, usize)) -> RefCell<PrintBuffer> {
         let mut buffer = PrintBuffer::new();
         buffer.resize(Vec2::new(size.0, size.1));
-        RwLock::new(buffer)
+        RefCell::new(buffer)
     }
 
-    fn row_text(buffer: &RwLock<PrintBuffer>, y: usize, width: usize) -> String {
+    fn row_text(buffer: &RefCell<PrintBuffer>, y: usize, width: usize) -> String {
         (0..width)
             .map(|x| {
                 let text = text_at(buffer, x, y);
@@ -1773,7 +1773,7 @@ mod tests {
             .collect()
     }
 
-    fn column_text(buffer: &RwLock<PrintBuffer>, x: usize, height: usize) -> String {
+    fn column_text(buffer: &RefCell<PrintBuffer>, x: usize, height: usize) -> String {
         (0..height)
             .map(|y| {
                 let text = text_at(buffer, x, y);
@@ -1884,9 +1884,9 @@ mod tests {
     const BLACK: Color = Color::Rgb(0, 0, 0);
     const WHITE: Color = Color::Rgb(255, 255, 255);
 
-    fn back_at(buffer: &RwLock<PrintBuffer>, x: usize, y: usize) -> Color {
+    fn back_at(buffer: &RefCell<PrintBuffer>, x: usize, y: usize) -> Color {
         buffer
-            .read()
+            .borrow()
             .cell_style(Vec2::new(x, y))
             .unwrap()
             .color
@@ -2088,7 +2088,7 @@ mod tests {
             .with_style(style, |p| p.print_filled((0, 0), "ab", &Fill::solid(WHITE)));
         assert_eq!(back_at(&buffer, 1, 0), back);
         assert_eq!(front_at(&buffer, 1, 0), WHITE);
-        let style = buffer.read().cell_style(Vec2::new(1, 0)).unwrap();
+        let style = buffer.borrow().cell_style(Vec2::new(1, 0)).unwrap();
         assert!(style.effects.contains(Effect::Bold));
     }
 
@@ -2101,7 +2101,7 @@ mod tests {
         let front = |theme: &Theme, has_focus: bool| {
             let mut buffer = PrintBuffer::new();
             buffer.resize(Vec2::new(6, 4));
-            let buffer = RwLock::new(buffer);
+            let buffer = RefCell::new(buffer);
             Printer::new((6, 4), theme, &buffer)
                 .focused(has_focus)
                 .print_box((0, 0), (6, 4), false);
@@ -2127,11 +2127,11 @@ mod tests {
         assert_eq!(front(&theme, false), (primary, primary));
     }
 
-    fn dotted_grid(w: usize, h: usize) -> (Theme, RwLock<PrintBuffer>) {
+    fn dotted_grid(w: usize, h: usize) -> (Theme, RefCell<PrintBuffer>) {
         let mut buffer = PrintBuffer::new();
         buffer.resize(Vec2::new(w, h));
         let theme = Theme::default();
-        let buffer = RwLock::new(buffer);
+        let buffer = RefCell::new(buffer);
         let p = Printer::new((w, h), &theme, &buffer);
         for y in 0..h {
             p.print_hline((0, y), w, ".");
@@ -2139,8 +2139,8 @@ mod tests {
         (theme, buffer)
     }
 
-    fn buffer_rows(buffer: &RwLock<PrintBuffer>, w: usize, h: usize) -> Vec<String> {
-        let buffer = buffer.read();
+    fn buffer_rows(buffer: &RefCell<PrintBuffer>, w: usize, h: usize) -> Vec<String> {
+        let buffer = buffer.borrow();
         (0..h)
             .map(|y| {
                 (0..w)
@@ -2308,7 +2308,7 @@ mod tests {
                     let (theme, buffer) = dotted_grid(total, 1);
                     let p = Printer::new((total, 1), &theme, &buffer);
                     p.print_aligned((3, 0), width, align, s);
-                    let b = buffer.read();
+                    let b = buffer.borrow();
                     // Nothing outside of the span changes.
                     for x in (0..3).chain(3 + width..total) {
                         assert_eq!(
@@ -2377,7 +2377,7 @@ mod tests {
                         align,
                         s,
                     );
-                    let b = buffer.read();
+                    let b = buffer.borrow();
                     let row: String = (0..total)
                         .map(|x| b.cell_text(Vec2::new(x, 0)).unwrap_or("").to_string())
                         .collect();
@@ -2427,7 +2427,7 @@ mod tests {
                         let (theme, buffer) = dotted_grid(total, 1);
                         let p = Printer::new((total, 1), &theme, &buffer);
                         p.print_styled_aligned((3, 0), width, align, &text);
-                        let buf = buffer.read();
+                        let buf = buffer.borrow();
                         for x in (0..3).chain(3 + width..total) {
                             assert_eq!(
                                 buf.cell_text(Vec2::new(x, 0)),
@@ -2463,9 +2463,9 @@ mod tests {
         // And a box really uses them.
         let mut buffer = PrintBuffer::new();
         buffer.resize(Vec2::new(6, 4));
-        let buffer = RwLock::new(buffer);
+        let buffer = RefCell::new(buffer);
         Printer::new((6, 4), &theme, &buffer).print_box((0, 0), (6, 4), false);
-        let b = buffer.read();
+        let b = buffer.borrow();
         assert_eq!(
             b.cell_style(Vec2::new(0, 0)).unwrap().color.front,
             Color::Rgb(255, 255, 255)
@@ -2483,7 +2483,7 @@ mod tests {
                     let mut sub = p.clone();
                     sub.content_offset = Vec2::new(offset, 0);
                     sub.print_aligned((0, 0), 6, align, s);
-                    let b = buffer.read();
+                    let b = buffer.borrow();
                     assert_eq!(b.cell_text(Vec2::new(11, 0)), Some("."));
                 }
             }

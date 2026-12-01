@@ -843,7 +843,7 @@ mod tests {
     use crate::view::layout_pass::in_layout_pass;
     use crate::views::{Dialog, LinearLayout, ResizedView, ScrollView};
     use crate::{Cursive, CursiveRunner};
-    use parking_lot::RwLock;
+    use std::cell::RefCell;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A closure returning `text`, which can be changed, and a call counter.
@@ -878,22 +878,22 @@ mod tests {
         }
     }
 
-    fn buffer(size: Vec2) -> RwLock<PrintBuffer> {
+    fn buffer(size: Vec2) -> RefCell<PrintBuffer> {
         let mut buffer = PrintBuffer::new();
         buffer.resize(size);
-        RwLock::new(buffer)
+        RefCell::new(buffer)
     }
 
     /// Draws the view and returns the buffer.
-    fn draw(view: &dyn View, size: Vec2) -> RwLock<PrintBuffer> {
+    fn draw(view: &dyn View, size: Vec2) -> RefCell<PrintBuffer> {
         let buffer = buffer(size);
         view.draw(&Printer::new(size, &Theme::retro(), &buffer));
         buffer
     }
 
     /// The lines of text, with `.` for the cells that were not printed.
-    fn lines(buffer: &RwLock<PrintBuffer>) -> Vec<String> {
-        let buffer = buffer.read();
+    fn lines(buffer: &RefCell<PrintBuffer>) -> Vec<String> {
+        let buffer = buffer.borrow();
         let size = buffer.size();
         (0..size.y)
             .map(|y| {
@@ -963,7 +963,7 @@ mod tests {
         let size = Vec2::new(2, 1);
         frame(&mut view, size);
         let buffer = draw(&view, size);
-        let buffer = buffer.read();
+        let buffer = buffer.borrow();
         let plain = buffer.cell_style(Vec2::new(0, 0)).unwrap();
         let bold = buffer.cell_style(Vec2::new(1, 0)).unwrap();
         assert!(!plain.effects.contains(Effect::Bold));
@@ -977,7 +977,7 @@ mod tests {
         let size = Vec2::new(1, 1);
         frame(&mut view, size);
         let buffer = draw(&view, size);
-        let style = buffer.read().cell_style(Vec2::new(0, 0)).unwrap();
+        let style = buffer.borrow().cell_style(Vec2::new(0, 0)).unwrap();
         assert!(style.effects.contains(Effect::Bold));
     }
 

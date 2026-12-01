@@ -29,6 +29,9 @@
 - `ProgressBar` centers its label by display width instead of bytes: labels with non-ASCII
   characters move.
 - `buffer::Window::viewport` returns an `Option<Rect>`, `None` when the window is empty.
+- `Printer` holds its `PrintBuffer` in a `RefCell` instead of an `RwLock`: `Printer::new` takes a
+  `&RefCell<PrintBuffer>`, and `Printer` is no longer `Send`. Re-entrant printing now panics
+  instead of deadlocking.
 
 ### Theming
 

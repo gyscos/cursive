@@ -504,18 +504,18 @@ mod tests {
     use crate::theme::Theme;
     use crate::view::{Finder, Nameable};
     use crate::views::{Button, Checkbox, EditView, Gauge, LinearLayout, ProgressBar, ScrollView};
-    use parking_lot::RwLock;
+    use std::cell::RefCell;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     const RED: Color = Color::Rgb(255, 0, 0);
 
     /// Lays out the view at the given size, and draws it.
-    fn draw_at(view: &mut dyn View, size: Vec2) -> RwLock<PrintBuffer> {
+    fn draw_at(view: &mut dyn View, size: Vec2) -> RefCell<PrintBuffer> {
         view.layout(size);
         let mut buffer = PrintBuffer::new();
         buffer.resize(size);
-        let buffer = RwLock::new(buffer);
+        let buffer = RefCell::new(buffer);
         view.draw(&Printer::new(size, &Theme::retro(), &buffer));
         buffer
     }
@@ -524,7 +524,7 @@ mod tests {
     fn lines(view: &mut dyn View, size: impl Into<Vec2>) -> Vec<String> {
         let size = size.into();
         let buffer = draw_at(view, size);
-        let buffer = buffer.read();
+        let buffer = buffer.borrow();
         (0..size.y)
             .map(|y| {
                 (0..size.x)
@@ -602,7 +602,7 @@ mod tests {
         label.append("cd");
         let mut row = Row::new(label, TextView::new("v")).label_width(5);
         let buffer = draw_at(&mut row, Vec2::new(7, 1));
-        let buffer = buffer.read();
+        let buffer = buffer.borrow();
         let front = |x| buffer.cell_style(Vec2::new(x, 0)).unwrap().color.front;
         assert_eq!(front(0), RED);
         assert_eq!(front(1), RED);
@@ -867,7 +867,7 @@ mod tests {
         let size = layout.required_size(Vec2::new(40, 10));
         assert_eq!(size, Vec2::new(18, 3));
         let buffer = draw_at(&mut layout, size);
-        let buffer = buffer.read();
+        let buffer = buffer.borrow();
         let text = |y| -> String {
             (0..size.x)
                 .map(|x| match buffer.cell_text(Vec2::new(x, y)) {
@@ -1297,13 +1297,13 @@ mod tests {
                                     row.layout(size);
                                     let mut buffer = PrintBuffer::new();
                                     buffer.resize(Vec2::new(w + 3, h + 3));
-                                    let buffer = RwLock::new(buffer);
+                                    let buffer = RefCell::new(buffer);
                                     let theme = Theme::retro();
                                     let printer =
                                         Printer::new(Vec2::new(w + 3, h + 3), &theme, &buffer)
                                             .cropped(size);
                                     row.draw(&printer);
-                                    let buffer = buffer.read();
+                                    let buffer = buffer.borrow();
                                     let mut out = Vec::new();
                                     for x in 0..w + 3 {
                                         for y in 0..h + 3 {
@@ -1380,7 +1380,7 @@ mod tests {
                     row.layout(size);
                     let mut buffer = PrintBuffer::new();
                     buffer.resize(size);
-                    let buffer = RwLock::new(buffer);
+                    let buffer = RefCell::new(buffer);
                     row.draw(&Printer::new(size, &Theme::retro(), &buffer));
                     let _ = row.take_focus(crate::direction::Direction::none());
                     let _ = row.on_event(Event::Char('x'));

@@ -406,12 +406,12 @@ mod tests {
     use super::*;
     use crate::buffer::PrintBuffer;
     use crate::theme::Theme;
-    use parking_lot::RwLock;
+    use std::cell::RefCell;
 
     fn with_printer<R>(theme: &Theme, f: impl FnOnce(&Printer) -> R) -> R {
         let mut buffer = PrintBuffer::new();
         buffer.resize(crate::Vec2::new(4, 4));
-        let buffer = RwLock::new(buffer);
+        let buffer = RefCell::new(buffer);
         f(&Printer::new((4, 4), theme, &buffer))
     }
 

@@ -1105,7 +1105,7 @@ mod tests {
     use super::*;
     use crate::buffer::PrintBuffer;
     use crate::theme::Theme;
-    use parking_lot::RwLock;
+    use std::cell::RefCell;
 
     fn esc_dismisses(dialog: Dialog) -> (bool, usize) {
         // Returns (event consumed, layers left after running the callback).
@@ -1190,7 +1190,7 @@ mod tests {
         dialog.layout(size);
 
         let theme = Theme::default();
-        let buffer = RwLock::new(PrintBuffer::new());
+        let buffer = RefCell::new(PrintBuffer::new());
         dialog.draw(&Printer::new(size, &theme, &buffer));
 
         // Focus on the content: the text at the top.
@@ -1223,10 +1223,10 @@ mod tests {
             let theme = Theme::retro();
             let mut buffer = PrintBuffer::new();
             buffer.resize(size);
-            let buffer = RwLock::new(buffer);
+            let buffer = RefCell::new(buffer);
             dialog.draw(&Printer::new(size, &theme, &buffer));
 
-            let buffer = buffer.read();
+            let buffer = buffer.borrow();
             (0..size.x)
                 .map(|x| buffer.cell_text(Vec2::new(x, 0)).unwrap_or(" ").to_string())
                 .collect()

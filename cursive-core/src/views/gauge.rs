@@ -315,7 +315,8 @@ mod tests {
     use crate::buffer::PrintBuffer;
     use crate::style::Color;
     use crate::theme::Theme;
-    use parking_lot::{Mutex, RwLock};
+    use parking_lot::Mutex;
+    use std::cell::RefCell;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -324,11 +325,11 @@ mod tests {
     const RED: Color = Color::Rgb(255, 0, 0);
     const BLUE: Color = Color::Rgb(0, 0, 255);
 
-    fn buffer_of(gauge: &Gauge, size: impl Into<Vec2>) -> RwLock<PrintBuffer> {
+    fn buffer_of(gauge: &Gauge, size: impl Into<Vec2>) -> RefCell<PrintBuffer> {
         let size = size.into();
         let mut buffer = PrintBuffer::new();
         buffer.resize(size);
-        let buffer = RwLock::new(buffer);
+        let buffer = RefCell::new(buffer);
         gauge.draw(&Printer::new(size, &Theme::retro(), &buffer));
         buffer
     }
@@ -337,7 +338,7 @@ mod tests {
     /// and `_` for spaces.
     fn render(gauge: &Gauge, width: usize) -> String {
         let buffer = buffer_of(gauge, (width, 1));
-        let buffer = buffer.read();
+        let buffer = buffer.borrow();
         (0..width)
             .map(|x| match buffer.cell_text(Vec2::new(x, 0)) {
                 None | Some("") => ".",
@@ -349,7 +350,7 @@ mod tests {
 
     fn fronts(gauge: &Gauge, width: usize) -> Vec<Color> {
         let buffer = buffer_of(gauge, (width, 1));
-        let buffer = buffer.read();
+        let buffer = buffer.borrow();
         (0..width)
             .map(|x| {
                 buffer
@@ -361,7 +362,7 @@ mod tests {
 
     fn backs(gauge: &Gauge, width: usize) -> Vec<Color> {
         let buffer = buffer_of(gauge, (width, 1));
-        let buffer = buffer.read();
+        let buffer = buffer.borrow();
         (0..width)
             .map(|x| {
                 buffer
@@ -546,7 +547,7 @@ mod tests {
     #[test]
     fn draws_only_the_first_row() {
         let buffer = buffer_of(&block([1.0]), (3, 2));
-        let buffer = buffer.read();
+        let buffer = buffer.borrow();
         assert_eq!(buffer.cell_text(Vec2::new(0, 0)), Some("█"));
         assert!(matches!(
             buffer.cell_text(Vec2::new(0, 1)),
@@ -818,11 +819,11 @@ mod tests {
                         let size = Vec2::new(w + 3, h + 1);
                         let mut buffer = PrintBuffer::new();
                         buffer.resize(size);
-                        let buffer = RwLock::new(buffer);
+                        let buffer = RefCell::new(buffer);
                         let theme = Theme::retro();
                         let printer = Printer::new(size, &theme, &buffer).cropped(Vec2::new(w, h));
                         gauge.draw(&printer);
-                        let buffer = buffer.read();
+                        let buffer = buffer.borrow();
                         for x in 0..size.x {
                             for y in 0..size.y {
                                 if x >= w || y >= 1 || y >= h {

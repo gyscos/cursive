@@ -479,13 +479,13 @@ mod tests {
     use crate::buffer::PrintBuffer;
     use crate::style::{BORDER, BorderStyle, Color, ConcreteStyle};
     use crate::theme::Theme;
-    use parking_lot::RwLock;
+    use std::cell::RefCell;
 
     /// The size of the popup (and the buffer it is drawn in).
     const SIZE: Vec2 = Vec2::new(5, 5);
 
     /// Draws a popup with 2 items and a delimiter in the given style.
-    fn draw_popup(theme: &Theme, style: PaletteStyle) -> RwLock<PrintBuffer> {
+    fn draw_popup(theme: &Theme, style: PaletteStyle) -> RefCell<PrintBuffer> {
         let tree = menu::Tree::new()
             .leaf("a", |_| ())
             .delimiter()
@@ -497,7 +497,7 @@ mod tests {
 
         let mut buffer = PrintBuffer::new();
         buffer.resize(size);
-        let buffer = RwLock::new(buffer);
+        let buffer = RefCell::new(buffer);
         Printer::new(size, theme, &buffer).with_style(style, |printer| popup.draw(printer));
         buffer
     }
@@ -506,14 +506,14 @@ mod tests {
     fn style_of(theme: &Theme, style: PaletteStyle) -> ConcreteStyle {
         let mut buffer = PrintBuffer::new();
         buffer.resize(SIZE);
-        let buffer = RwLock::new(buffer);
+        let buffer = RefCell::new(buffer);
         Printer::new(SIZE, theme, &buffer).with_style(style, |p| p.print((0, 0), "x"));
-        let style = buffer.read().cell_style(Vec2::new(0, 0)).unwrap();
+        let style = buffer.borrow().cell_style(Vec2::new(0, 0)).unwrap();
         style
     }
 
-    fn cell_style(buffer: &RwLock<PrintBuffer>, x: usize, y: usize) -> ConcreteStyle {
-        buffer.read().cell_style(Vec2::new(x, y)).unwrap()
+    fn cell_style(buffer: &RefCell<PrintBuffer>, x: usize, y: usize) -> ConcreteStyle {
+        buffer.borrow().cell_style(Vec2::new(x, y)).unwrap()
     }
 
     /// Positions of frame cells: corners, edges, and the delimiter junction.
@@ -545,10 +545,10 @@ mod tests {
                     "({x}, {y}) without border, {style:?}"
                 );
             }
-            assert_eq!(buffer.read().cell_text(Vec2::new(0, 0)), Some("╭"));
+            assert_eq!(buffer.borrow().cell_text(Vec2::new(0, 0)), Some("╭"));
             // The delimiter junctions are part of the frame too.
-            assert_eq!(buffer.read().cell_text(Vec2::new(0, 2)), Some("├"));
-            assert_eq!(buffer.read().cell_text(Vec2::new(4, 2)), Some("┤"));
+            assert_eq!(buffer.borrow().cell_text(Vec2::new(0, 2)), Some("├"));
+            assert_eq!(buffer.borrow().cell_text(Vec2::new(4, 2)), Some("┤"));
 
             // With the entry, only the front color changes.
             let border = Color::Rgb(1, 2, 3);
