@@ -509,10 +509,20 @@ impl PrintBuffer {
                 continue;
             }
 
+            // Update `frozen` before skipping empty cells: a cell that became `None` (covered by
+            // a wide grapheme) must not keep its previous content, or a later frame restoring
+            // that content would be wrongly skipped.
+            frozen.clone_from(active);
+
             // eprintln!("Non matching: {frozen:?} -> {active:?}");
 
             // Skip empty cells.
-            let Some(Cell { style, ref text, width, }) = *active else {
+            let Some(Cell {
+                style,
+                ref text,
+                width,
+            }) = *active
+            else {
                 continue;
             };
 
@@ -567,8 +577,6 @@ impl PrintBuffer {
 
             current_pos.x += usize::min(2, width);
 
-            *frozen = active.clone();
-
             // Assume we never wrap over?
         }
 
@@ -597,5 +605,95 @@ fn apply_diff(old: ConcreteStyle, new: ConcreteStyle, backend: &dyn Backend) {
             continue;
         }
         backend.unset_effect(effect);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// A persistent backend emulating a single-line terminal grid.
+    struct Terminal {
+        /// One grapheme per cell; `""` marks the right half of a wide grapheme.
+        cells: RefCell<Vec<String>>,
+        cursor: RefCell<usize>,
+    }
+
+    impl Terminal {
+        fn new(width: usize) -> Self {
+            Terminal {
+                cells: RefCell::new(vec![" ".to_string(); width]),
+                cursor: RefCell::new(0),
+            }
+        }
+
+        fn line(&self) -> String {
+            self.cells.borrow().concat()
+        }
+    }
+
+    impl Backend for Terminal {
+        fn name(&self) -> &str {
+            "Terminal"
+        }
+        fn screen_size(&self) -> Vec2 {
+            Vec2::new(self.cells.borrow().len(), 1)
+        }
+        fn is_persistent(&self) -> bool {
+            true
+        }
+        fn poll_event(&mut self) -> Option<crate::event::Event> {
+            None
+        }
+        fn set_title(&mut self, _: String) {}
+        fn refresh(&mut self) {}
+        fn has_colors(&self) -> bool {
+            false
+        }
+        fn move_to(&self, pos: Vec2) {
+            *self.cursor.borrow_mut() = pos.x;
+        }
+        fn print(&self, text: &str) {
+            let mut cells = self.cells.borrow_mut();
+            let mut cursor = self.cursor.borrow_mut();
+            for grapheme in text.graphemes(true) {
+                let x = *cursor;
+                // Overwriting either half of a wide grapheme erases the other half.
+                if cells[x].is_empty() {
+                    cells[x - 1] = " ".to_string();
+                }
+                if cells[x].width() == 2 {
+                    cells[x + 1] = " ".to_string();
+                }
+                cells[x] = grapheme.to_string();
+                let width = grapheme.width();
+                if width == 2 {
+                    cells[x + 1] = String::new();
+                }
+                *cursor += width;
+            }
+        }
+        fn clear(&self, _: crate::style::Color) {}
+        fn set_color(&self, colors: crate::style::ColorPair) -> crate::style::ColorPair {
+            colors
+        }
+        fn set_effect(&self, _: crate::style::Effect) {}
+        fn unset_effect(&self, _: crate::style::Effect) {}
+    }
+
+    #[test]
+    fn flush_restores_cell_hidden_by_wide_grapheme() {
+        let terminal = Terminal::new(4);
+        let mut buffer = PrintBuffer::new();
+        buffer.resize(Vec2::new(4, 1));
+        let style = ConcreteStyle::terminal_default();
+
+        let frames = [("abcd", "abcd"), ("中", "中cd"), ("ab", "abcd")];
+        for (text, expected) in frames {
+            buffer.print_at(Vec2::zero(), text, style);
+            buffer.flush(&terminal);
+            assert_eq!(terminal.line(), expected, "after printing {text:?}");
+        }
     }
 }
