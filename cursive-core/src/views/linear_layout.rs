@@ -415,6 +415,49 @@ impl LinearLayout {
             })
     }
 
+    /// Forwards a wheel event to the child under the cursor, without `take_focus`.
+    ///
+    /// `None` when `event` is not a wheel. Every wheel returns `Some`, so it is
+    /// not also delivered to the focused child.
+    fn on_wheel(&mut self, event: &Event) -> Option<EventResult> {
+        let Event::Mouse {
+            offset,
+            position,
+            event: mouse,
+        } = *event
+        else {
+            return None;
+        };
+        if !mouse.is_wheel() {
+            return None;
+        }
+        let Some(position) = position.checked_sub(offset) else {
+            return Some(EventResult::Ignored);
+        };
+        let coord = *position.get(self.orientation);
+
+        // `layout` has not run: there is no geometry to hit-test. Give the
+        // event to the focused child, as other events do.
+        if self
+            .children
+            .iter()
+            .all(|child| child.last_size.get(self.orientation) == &0)
+        {
+            let child = &mut self.children[self.focus];
+            return Some(child.view.on_event(event.relativized(Vec2::zero())));
+        }
+
+        for item in ChildIterator::new(self.children.iter_mut(), self.orientation, usize::MAX) {
+            let child_size = *item.child.last_size.get(self.orientation);
+            if item.offset + child_size <= coord {
+                continue;
+            }
+            let child_offset = self.orientation.make_vec(item.offset, 0);
+            return Some(item.child.view.on_event(event.relativized(child_offset)));
+        }
+        Some(EventResult::Ignored)
+    }
+
     // Move the focus to the selected view if needed.
     //
     // Does nothing if the event is not a `MouseEvent`.
@@ -738,6 +781,11 @@ impl View for LinearLayout {
     fn on_event(&mut self, event: Event) -> EventResult {
         if self.is_empty() {
             return EventResult::Ignored;
+        }
+
+        // Wheel events follow the pointer and do not change which child is focused.
+        if let Some(result) = self.on_wheel(&event) {
+            return result;
         }
 
         let res = self
