@@ -35,6 +35,16 @@ impl ListChild {
 
 type ListCallback = dyn Fn(&mut Cursive, &String) + Send + Sync;
 
+/// Where a y coordinate lands in a laid-out [`ListView`].
+enum RowHit {
+    /// The row at this index.
+    Child(usize),
+    /// The list has been laid out, and the coordinate is past every row.
+    Miss,
+    /// Row heights are not available, so the coordinate cannot be resolved.
+    Unknown,
+}
+
 /// Whether `ListView::focus` points at a child that currently has focus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FocusState {
@@ -452,6 +462,65 @@ impl ListView {
         res.and(self.on_select_result())
     }
 
+    /// Forwards a wheel event to the row under the cursor, without `take_focus`.
+    ///
+    /// `None` when `event` is not a wheel. `Some` for every wheel, including
+    /// `Ignored`, so the event is not also given to the focused row.
+    fn on_wheel(&mut self, event: &Event) -> Option<EventResult> {
+        let Event::Mouse {
+            offset,
+            position,
+            event: mouse,
+        } = *event
+        else {
+            return None;
+        };
+        if !mouse.is_wheel() {
+            return None;
+        }
+
+        let Some(position) = position.checked_sub(offset) else {
+            return Some(EventResult::Ignored);
+        };
+
+        let index = match self.row_at(position.y) {
+            RowHit::Child(index) => index,
+            // Laid out, but the pointer is not on a row (padding below the list).
+            RowHit::Miss => return Some(EventResult::Ignored),
+            // Heights are not known yet: keep the previous "send it to `focus`" path.
+            RowHit::Unknown => self.focus.min(self.children.len().saturating_sub(1)),
+        };
+
+        let y = self
+            .children_heights
+            .get(..index)
+            .map(|heights| heights.iter().sum())
+            .unwrap_or(0);
+        let child_offset = (self.labels_width() + 1, y);
+
+        match self.children.get_mut(index) {
+            Some(ListChild::Row(_, view)) => Some(view.on_event(event.relativized(child_offset))),
+            _ => Some(EventResult::Ignored),
+        }
+    }
+
+    /// Locates the row at a y coordinate inside the list.
+    fn row_at(&self, mut y: usize) -> RowHit {
+        if self.children_heights.len() != self.children.len()
+            || self.children_heights.iter().all(|height| *height == 0)
+        {
+            return RowHit::Unknown;
+        }
+        for (i, &height) in self.children_heights.iter().enumerate() {
+            if let Some(rest) = y.checked_sub(height) {
+                y = rest;
+                continue;
+            }
+            return RowHit::Child(i);
+        }
+        RowHit::Miss
+    }
+
     fn labels_width(&self) -> usize {
         self.children
             .iter()
@@ -624,6 +693,13 @@ impl View for ListView {
     fn on_event(&mut self, event: Event) -> EventResult {
         if self.children.is_empty() {
             return EventResult::Ignored;
+        }
+
+        // A wheel selects nothing. It goes to the row under the cursor, and
+        // if that row does not use it the result stays `Ignored` so a parent
+        // `ScrollView` can scroll. See issue #649.
+        if let Some(result) = self.on_wheel(&event) {
+            return result;
         }
 
         // Losing focus must not acquire a new child just to unfocus it.
@@ -1093,6 +1169,39 @@ mod focus_tests {
         assert_eq!(*scans.lock().unwrap(), 6);
         list.take_focus(direction::Direction::none()).unwrap_err();
         assert_eq!(*scans.lock().unwrap(), 9);
+    }
+
+    // #649: scrolling over a row must not select it. The wheel is delivered to
+    // that row, and ignored when the row does not use it, so a parent
+    // ScrollView can scroll.
+    #[test]
+    fn wheel_reaches_the_row_under_the_cursor_without_focusing_it() {
+        let (mut list, log) = list();
+        list.layout(Vec2::new(20, 5));
+        process(list.take_focus(direction::Direction::none()).unwrap());
+        assert_eq!(list.focus(), 0);
+        log.lock().unwrap().clear();
+
+        let result = list.on_event(Event::Mouse {
+            event: MouseEvent::WheelDown,
+            position: Vec2::new(5, 1),
+            offset: Vec2::zero(),
+        });
+
+        assert!(
+            !result.is_consumed(),
+            "a row that ignores the wheel must not swallow it"
+        );
+        assert_eq!(list.focus(), 0);
+        let entries = log.lock().unwrap().clone();
+        assert!(
+            entries.iter().any(|entry| entry.starts_with("event 1 ")),
+            "wheel should reach the row under the cursor, got {entries:?}"
+        );
+        assert!(
+            !entries.iter().any(|entry| entry.starts_with("focus")),
+            "wheel must not move focus, got {entries:?}"
+        );
     }
 
     #[test]

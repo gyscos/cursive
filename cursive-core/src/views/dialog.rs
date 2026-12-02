@@ -777,6 +777,32 @@ impl Dialog {
         }
     }
 
+    /// Forwards a wheel to the content when the pointer is over it.
+    ///
+    /// Buttons are not scrollable, and scrolling must not focus them.
+    fn on_wheel(&mut self, event: &Event) -> Option<EventResult> {
+        let Event::Mouse {
+            offset,
+            position,
+            event: mouse,
+        } = *event
+        else {
+            return None;
+        };
+        if !mouse.is_wheel() {
+            return None;
+        }
+        let Some(position) = position.checked_sub(offset) else {
+            return Some(EventResult::Ignored);
+        };
+
+        let origin = (self.padding + self.borders).top_left();
+        if position.fits_in_rect(origin, self.content.size) {
+            return Some(self.content.on_event(event.relativized(origin)));
+        }
+        Some(EventResult::Ignored)
+    }
+
     fn check_focus_grab(&mut self, event: &Event) -> Option<EventResult> {
         if let Event::Mouse {
             offset,
@@ -915,6 +941,13 @@ impl View for Dialog {
     }
 
     fn on_event(&mut self, event: Event) -> EventResult {
+        // A wheel over the content scrolls it (or whatever it contains) and
+        // does not move focus onto a button or a form control. A wheel over a
+        // button does nothing with the focus either.
+        if let Some(result) = self.on_wheel(&event) {
+            return result;
+        }
+
         // First: some mouse events can instantly change the focus.
         let res = self
             .check_focus_grab(&event)
@@ -1237,5 +1270,64 @@ mod tests {
 
         dialog.set_title_delimiters(false);
         assert_eq!(top_row(&mut dialog), "┌─ Hi ───────┐");
+    }
+
+    // #649: in `examples/list_view`, scrolling over a checkbox focused that
+    // checkbox and the surrounding `ScrollView` never moved.
+    #[test]
+    fn wheel_over_checkbox_scrolls_dialog_without_focusing_it() {
+        use crate::event::MouseEvent;
+        use crate::traits::{Nameable, Scrollable};
+        use crate::view::Finder;
+        use crate::views::{Checkbox, EditView, ListView, NamedView, ScrollView};
+
+        let mut list = ListView::new()
+            .child("Name", EditView::new())
+            .child("Spam", Checkbox::new());
+        for i in 0..30 {
+            list.add_child(format!("Item {i}"), EditView::new());
+        }
+
+        let mut dialog = Dialog::around(list.with_name("list").scrollable().with_name("scroll"))
+            .button("Ok", |_| {});
+        dialog.layout(Vec2::new(50, 12));
+        dialog
+            .call_on_name("list", |list: &mut ListView| {
+                list.take_focus(crate::direction::Direction::none())
+                    .unwrap();
+                assert_eq!(list.focus(), 0);
+            })
+            .expect("list");
+
+        // Content sits inside the border and the horizontal padding. The
+        // checkbox is the second row of the list.
+        let origin = (dialog.padding + dialog.borders).top_left();
+        let result = dialog.on_event(Event::Mouse {
+            event: MouseEvent::WheelDown,
+            position: Vec2::new(origin.x + 10, origin.y + 1),
+            offset: Vec2::zero(),
+        });
+        assert!(
+            result.is_consumed(),
+            "the scroll view should consume the wheel"
+        );
+
+        dialog
+            .call_on_name("list", |list: &mut ListView| {
+                assert_eq!(
+                    list.focus(),
+                    0,
+                    "scrolling over the checkbox must not focus it"
+                );
+            })
+            .expect("list");
+        dialog
+            .call_on_name("scroll", |scroll: &mut ScrollView<NamedView<ListView>>| {
+                assert!(
+                    scroll.content_viewport().top() > 0,
+                    "the scroll view should have moved"
+                );
+            })
+            .expect("scroll");
     }
 }

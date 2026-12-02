@@ -229,6 +229,37 @@ impl FixedLayout {
         EventResult::Ignored
     }
 
+    /// Forwards a wheel event to the child under the cursor, without `take_focus`.
+    fn on_wheel(&mut self, event: &Event) -> Option<EventResult> {
+        let Event::Mouse {
+            offset,
+            position,
+            event: mouse,
+        } = *event
+        else {
+            return None;
+        };
+        if !mouse.is_wheel() {
+            return None;
+        }
+        let Some(position) = position.checked_sub(offset) else {
+            return Some(EventResult::Ignored);
+        };
+
+        if let Some(child) = self
+            .children
+            .iter_mut()
+            .find(|child| child.position.contains(position))
+        {
+            return Some(
+                child
+                    .view
+                    .on_event(event.relativized(child.position.top_left())),
+            );
+        }
+        Some(EventResult::Ignored)
+    }
+
     fn check_focus_grab(&mut self, event: &Event) -> Option<EventResult> {
         if let Event::Mouse {
             offset,
@@ -285,6 +316,10 @@ impl View for FixedLayout {
     fn on_event(&mut self, event: Event) -> EventResult {
         if self.is_empty() {
             return EventResult::Ignored;
+        }
+
+        if let Some(result) = self.on_wheel(&event) {
+            return result;
         }
 
         let res = self

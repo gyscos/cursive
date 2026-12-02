@@ -512,17 +512,23 @@ impl MouseEvent {
 
     /// Returns `true` if `self` is an event that can grab focus.
     ///
-    /// This includes `Press`, `WheelUp`, `WheelDown`, `WheelLeft` and `WheelRight`.
+    /// Only button presses grab focus. `Release` and `Hold` do not, so a drag
+    /// that started on a scroll bar can leave the view without selecting
+    /// whatever is under the pointer.
     ///
-    /// It does _not_ include `Release` or `Hold`.
-    ///
-    /// It means you should be able to grab a scroll bar, and move the mouse
-    /// away from the view, without actually changing the focus.
+    /// Wheel events do not grab focus either. They are delivered to the view
+    /// under the cursor, and ignored wheels bubble to a parent `ScrollView`.
+    /// Selecting a checkbox or text field on scroll would swallow the wheel
+    /// before that parent could move.
     pub fn grabs_focus(self) -> bool {
+        matches!(self, MouseEvent::Press(_))
+    }
+
+    /// Returns `true` if `self` is a mouse-wheel movement.
+    pub fn is_wheel(self) -> bool {
         matches!(
             self,
-            MouseEvent::Press(_)
-                | MouseEvent::WheelUp
+            MouseEvent::WheelUp
                 | MouseEvent::WheelDown
                 | MouseEvent::WheelLeft
                 | MouseEvent::WheelRight

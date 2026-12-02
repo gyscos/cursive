@@ -1652,6 +1652,17 @@ impl TabView {
         };
         let (bar, content) = self.areas(self.last_size);
 
+        // Scrolling the content must not select the tab or the bar.
+        if mouse.is_wheel() {
+            let Some(position) = position.checked_sub(offset) else {
+                return EventResult::Ignored;
+            };
+            if content.contains(position) {
+                return self.forward(event, content);
+            }
+            return EventResult::Ignored;
+        }
+
         if !mouse.grabs_focus() {
             // Releases and drags go to the view that has the focus, wherever they are: a drag
             // that started in it can end before our top left corner (like `LinearLayout` does).
