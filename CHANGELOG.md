@@ -3,6 +3,12 @@
 ## Unreleased
 
 - Fix Esc not closing an empty `MenuPopup`, such as the popup of an empty menubar subtree.
+- Mouse wheel events no longer move focus. The view under the cursor receives the
+  wheel, and a parent `ScrollView` scrolls when that view does not use it. This
+  stops form controls such as `Checkbox` and `EditView` from taking focus and
+  swallowing the scroll.
+- `MouseEvent::grabs_focus` is now false for wheel events. `MouseEvent::is_wheel`
+  reports a wheel movement.
 - Add `TextArea::set_style` and `TextArea::style` to customize the text style.
 - Support tuple structs in `wrap_impl!`.
 - `Cursive::cb_sink` now returns a `CbSink` instead of a reference to one.
