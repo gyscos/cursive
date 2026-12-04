@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fix Esc not closing an empty `MenuPopup`, such as the popup of an empty menubar subtree.
 - Add `TextArea::set_style` and `TextArea::style` to customize the text style.
 - Support tuple structs in `wrap_impl!`.
 - `Cursive::cb_sink` now returns a `CbSink` instead of a reference to one.

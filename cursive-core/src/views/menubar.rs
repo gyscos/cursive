@@ -493,6 +493,19 @@ mod tests {
     }
 
     #[test]
+    fn esc_closes_empty_subtree() {
+        let mut s = crate::Cursive::new();
+        s.add_layer(crate::views::TextView::new("x"));
+        s.menubar().add_subtree("A", menu::Tree::new());
+        s.select_menubar();
+        s.on_event(Event::Key(Key::Down));
+        assert_eq!(s.screen().len(), 2);
+        s.on_event(Event::Key(Key::Esc));
+        assert_eq!(s.screen().len(), 1);
+        assert!(s.menubar().receive_events());
+    }
+
+    #[test]
     fn unavailable_menus_ignore_navigation_and_activation() {
         for items in [
             vec![],
