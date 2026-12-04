@@ -252,9 +252,12 @@ impl MenuPopup {
     ///
     /// Here the event has already been relativized. This means `y=0` points to the first item.
     fn inner_on_event(&mut self, event: Event) -> EventResult {
-        // If there is no item, nothing can be done.
+        // If there is no item, nothing can be done (but we can still be dismissed).
         if self.menu.children.is_empty() {
-            return EventResult::Ignored;
+            return match event {
+                Event::Key(Key::Esc) => self.dismiss(),
+                _ => EventResult::Ignored,
+            };
         }
 
         match event {
@@ -564,5 +567,25 @@ mod tests {
             // The content is not affected.
             assert_ne!(cell_style(&buffer, 1, 1).color.front, border);
         }
+    }
+
+    #[test]
+    fn empty_popup_can_be_dismissed() {
+        let mut popup = MenuPopup::new(Arc::new(menu::Tree::new()));
+        popup.layout(Vec2::new(10, 10));
+
+        // Other events must not panic, and are ignored.
+        for event in [
+            Event::Key(Key::Enter),
+            Event::Key(Key::Right),
+            Event::Key(Key::Down),
+        ] {
+            assert!(matches!(popup.on_event(event), EventResult::Ignored));
+        }
+        // Esc is the only way out of the popup with the keyboard.
+        assert!(matches!(
+            popup.on_event(Event::Key(Key::Esc)),
+            EventResult::Consumed(Some(_))
+        ));
     }
 }
