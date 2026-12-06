@@ -84,6 +84,15 @@ pub trait View: Any + AnyView + Send + Sync {
     ///
     /// This is the main way a view communicate its size to its parent.
     ///
+    /// This method can be called at any time, and implementations should not
+    /// assume that [`View::layout`] was called first. During a typical layout
+    /// cycle, a container calls `required_size` on its children before calling
+    /// [`View::layout`] once with the decided size, but it may call this method
+    /// multiple times with different constraints or not at all. Views should
+    /// therefore be robust to repeated calls, each with potentially different
+    /// constraints. [`View::layout`] is where the view should commit to the
+    /// size it was given.
+    ///
     /// Some views have a fixed size, and will ignore the `constraint`
     /// parameter entirely.
     ///
