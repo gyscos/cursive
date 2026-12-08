@@ -24,8 +24,9 @@
   closure now gets the part that fits, which can be empty. This fixes a panic in off-screen
   `GradientView`s.
 - The `ansi` parser now uses `vte` instead of `ansi-parser`. Graphics sequences with more than 5
-  parameters (like `ESC[48;5;22;38;5;231m`) are applied, and other escape sequences (like
-  `ESC[0K`) are no longer shown as text.
+  parameters (like `ESC[48;5;22;38;5;231m`) and colon sub-parameters (like `ESC[4:3m`) are
+  applied, and other, invalid or cancelled escape sequences (like `ESC[0K`) are no longer shown as
+  text.
 
 ### Breaking changes
 

@@ -8,6 +8,8 @@ use crate::style::{BaseColor, Color, Effect, Style};
 use crate::utils::markup::{StyledIndexedSpan, StyledString};
 use crate::utils::span::IndexedCow;
 
+use std::ops::Range;
+
 use unicode_width::UnicodeWidthStr;
 
 /// Parses the given text with ANSI codes.
@@ -45,98 +47,232 @@ pub struct Parser<'a> {
     input: &'a str,
     current_style: Style,
     parser: vte::Parser,
-    /// Byte offset of the next byte to feed to `parser`.
+    /// Byte offset of the next byte to read.
     position: usize,
-    /// Graphics mode sequence to apply before reading further.
-    ///
-    /// Set when a sequence ends a text block that was not returned yet.
-    pending_sequence: Option<Vec<u8>>,
+    /// Where we are relative to the escape sequences in the input.
+    state: State,
 }
 
-/// Collects what `vte` reports while the input is fed to it.
-#[derive(Default)]
-struct Performer {
-    /// Byte offset of the end of the byte currently being fed.
-    position: usize,
-    /// Byte range of the text read since the last escape sequence.
-    text: Option<(usize, usize)>,
-    /// Set when an escape sequence was completed.
-    escape: bool,
-    /// Parameters of a completed graphics mode (`CSI ... m`) sequence.
-    sequence: Option<Vec<u8>>,
+/// Mirrors the part of the `vte` state we need to know where text starts again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum State {
+    /// Plain text, outside of any escape sequence.
+    Ground,
+    /// Right after an `ESC` byte.
+    Escape,
+    /// Inside a control sequence (`ESC [`).
+    Csi,
+    /// Inside any other sequence (`ESC` with intermediates, OSC, DCS, SOS/PM/APC).
+    Other,
 }
 
-impl Performer {
-    fn add_text(&mut self, len: usize) {
-        let end = self.position;
-        let start = end - len;
-        let text = self.text.get_or_insert((start, end));
-        text.1 = end;
-    }
+/// Collects what `vte` reports for a single byte of an escape sequence.
+struct Performer<'a> {
+    style: &'a mut Style,
+    /// Set when a sequence was dispatched (CSI, ESC, OSC, or the end of a DCS).
+    has_dispatched: bool,
+    /// Set when the sequence was cancelled (`CAN` or `SUB`).
+    is_cancelled: bool,
 }
 
-impl vte::Perform for Performer {
-    fn print(&mut self, c: char) {
-        self.add_text(c.len_utf8());
-    }
-
-    fn execute(&mut self, _byte: u8) {
-        // Control characters like `\n` or `\t` are kept in the text.
-        self.add_text(1);
+impl vte::Perform for Performer<'_> {
+    fn execute(&mut self, byte: u8) {
+        // Other control characters inside an escape sequence are dropped.
+        if matches!(byte, 0x18 | 0x1a) {
+            self.is_cancelled = true;
+        }
     }
 
     fn csi_dispatch(
         &mut self,
         params: &vte::Params,
-        _intermediates: &[u8],
+        intermediates: &[u8],
         ignore: bool,
         action: char,
     ) {
-        self.escape = true;
-        if action == 'm' && !ignore {
-            let mut bytes: Vec<u8> = params
-                .iter()
-                .flatten()
-                .map(|&param| u8::try_from(param).unwrap_or(u8::MAX))
-                .collect();
-            if bytes.is_empty() {
-                // `CSI m` is the same as `CSI 0 m`.
-                bytes.push(0);
-            }
-            self.sequence = Some(bytes);
+        self.has_dispatched = true;
+        // Private markers (like `?` or `>`) and intermediates end up in `intermediates`:
+        // these are not graphics mode sequences.
+        if action == 'm' && intermediates.is_empty() && !ignore {
+            apply_sgr(self.style, params);
         }
     }
 
     fn esc_dispatch(&mut self, _intermediates: &[u8], _ignore: bool, _byte: u8) {
-        self.escape = true;
+        self.has_dispatched = true;
     }
 
     fn osc_dispatch(&mut self, _params: &[&[u8]], _bell_terminated: bool) {
-        self.escape = true;
+        self.has_dispatched = true;
     }
 
-    fn hook(&mut self, _params: &vte::Params, _intermediates: &[u8], _ignore: bool, _action: char) {
-        self.escape = true;
+    fn unhook(&mut self) {
+        self.has_dispatched = true;
     }
 }
 
-fn parse_color(mut bytes: impl Iterator<Item = u8>) -> Option<Color> {
-    Some(match bytes.next()? {
-        5 => {
-            let color = bytes.next()?;
-            Color::from_256colors(color)
+/// Parses a color from the parameters following `38`, `48` or `58`.
+///
+/// `params` starts with the color type (`5` or `2`).
+/// Returns `None` for unknown color types, missing or out-of-range values.
+fn parse_color(params: &[u16]) -> Option<Color> {
+    let byte = |i: usize| params.get(i).and_then(|&value| u8::try_from(value).ok());
+    match params.first()? {
+        5 => Some(Color::from_256colors(byte(1)?)),
+        2 => Some(Color::Rgb(byte(1)?, byte(2)?, byte(3)?)),
+        _ => None,
+    }
+}
+
+/// Applies a Select Graphic Rendition (`CSI ... m`) sequence to `style`.
+fn apply_sgr(style: &mut Style, params: &vte::Params) {
+    let mut groups = params.iter();
+    while let Some(group) = groups.next() {
+        let (&code, sub_params) = match group.split_first() {
+            Some(split) => split,
+            None => continue,
+        };
+
+        if !sub_params.is_empty() {
+            // Colon-separated sub-parameters (ITU T.416 form): the group is one attribute.
+            apply_sgr_group(style, code, sub_params);
+            continue;
+        }
+
+        match code {
+            38 | 48 | 58 => {
+                // Semicolon form: the color takes the next 2 (`5;n`) or 4 (`2;r;g;b`) parameters.
+                let mut color_params = Vec::with_capacity(4);
+                if let Some(&[kind]) = groups.next() {
+                    color_params.push(kind);
+                    let count = match kind {
+                        5 => 1,
+                        2 => 3,
+                        _ => return,
+                    };
+                    for _ in 0..count {
+                        match groups.next() {
+                            Some(&[value]) => color_params.push(value),
+                            _ => return,
+                        }
+                    }
+                }
+                // An invalid color makes the rest of the sequence ambiguous: stop here.
+                let Some(color) = parse_color(&color_params) else {
+                    return;
+                };
+                set_color(style, code, color);
+            }
+            _ => apply_sgr_code(style, code),
+        }
+    }
+}
+
+/// Applies a colon-separated parameter group, like `4:3` or `38:2::10:20:30`.
+///
+/// Unknown or invalid groups are ignored.
+fn apply_sgr_group(style: &mut Style, code: u16, sub_params: &[u16]) {
+    match code {
+        // Underline style (`4:0` is "no underline", other values are styles like curly).
+        4 => {
+            if sub_params[0] == 0 {
+                style.effects.remove(Effect::Underline);
+            } else {
+                style.effects.insert(Effect::Underline);
+            }
+        }
+        38 | 48 | 58 => {
+            let color = match sub_params {
+                // `38:2:<color space>:r:g:b`, where the color space id can be empty.
+                [2, _, r, g, b, ..] => parse_color(&[2, *r, *g, *b]),
+                // `38:2:r:g:b`, as emitted by many programs.
+                [2, r, g, b] => parse_color(&[2, *r, *g, *b]),
+                _ => parse_color(sub_params),
+            };
+            if let Some(color) = color {
+                set_color(style, code, color);
+            }
+        }
+        _ => (),
+    }
+}
+
+fn set_color(style: &mut Style, code: u16, color: Color) {
+    match code {
+        38 => style.color.front = color.into(),
+        48 => style.color.back = color.into(),
+        // Underline color (`58`) is not supported.
+        _ => (),
+    }
+}
+
+/// Applies a single SGR attribute.
+fn apply_sgr_code(style: &mut Style, code: u16) {
+    match code {
+        0 => *style = Style::default(),
+        1 => {
+            style.effects.insert(Effect::Bold);
+            style.effects.remove(Effect::Dim);
         }
         2 => {
-            let r = bytes.next()?;
-            let g = bytes.next()?;
-            let b = bytes.next()?;
-            Color::Rgb(r, g, b)
+            style.effects.insert(Effect::Dim);
+            style.effects.remove(Effect::Bold);
         }
-        _ => {
-            // ???
-            return None;
+        22 => {
+            style.effects.remove(Effect::Dim);
+            style.effects.remove(Effect::Bold);
         }
-    })
+        3 => {
+            style.effects.insert(Effect::Italic);
+        }
+        23 => {
+            style.effects.remove(Effect::Italic);
+        }
+        4 => {
+            style.effects.insert(Effect::Underline);
+        }
+        24 => {
+            style.effects.remove(Effect::Underline);
+        }
+        5 | 6 => {
+            // Technically 6 is rapid blink...
+            style.effects.insert(Effect::Blink);
+        }
+        25 => {
+            style.effects.remove(Effect::Blink);
+        }
+        7 => {
+            style.effects.insert(Effect::Reverse);
+        }
+        27 => {
+            style.effects.remove(Effect::Reverse);
+        }
+        9 => {
+            style.effects.insert(Effect::Strikethrough);
+        }
+        29 => {
+            style.effects.remove(Effect::Strikethrough);
+        }
+        30..=37 => {
+            style.color.front = BaseColor::from((code - 30) as u8).dark().into();
+        }
+        39 => {
+            style.color.front = Color::TerminalDefault.into();
+        }
+        40..=47 => {
+            style.color.back = BaseColor::from((code - 40) as u8).dark().into();
+        }
+        49 => {
+            style.color.back = Color::TerminalDefault.into();
+        }
+        90..=97 => {
+            style.color.front = BaseColor::from((code - 90) as u8).light().into();
+        }
+        100..=107 => {
+            style.color.back = BaseColor::from((code - 100) as u8).light().into();
+        }
+        _ => (),
+    }
 }
 
 impl<'a> Parser<'a> {
@@ -160,12 +296,12 @@ impl<'a> Parser<'a> {
             current_style,
             parser: vte::Parser::new(),
             position: 0,
-            pending_sequence: None,
+            state: State::Ground,
         }
     }
 
-    fn text_span(&self, (start, end): (usize, usize)) -> StyledIndexedSpan {
-        let text = &self.input[start..end];
+    fn text_span(&self, range: Range<usize>) -> StyledIndexedSpan {
+        let text = &self.input[range];
         StyledIndexedSpan {
             content: IndexedCow::from_str(text, self.input),
             attr: self.current_style,
@@ -173,89 +309,33 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_sequence(&mut self, seq: &[u8]) -> Option<()> {
-        let mut bytes = seq.iter().copied();
-        loop {
-            let byte = bytes.next()?;
+    /// Feeds one byte of an escape sequence to `vte`, and updates `self.state`.
+    fn advance_escape(&mut self, byte: u8) {
+        let mut performer = Performer {
+            style: &mut self.current_style,
+            has_dispatched: false,
+            is_cancelled: false,
+        };
+        self.parser.advance(&mut performer, &[byte]);
+        let Performer {
+            has_dispatched,
+            is_cancelled,
+            ..
+        } = performer;
 
-            match byte {
-                0 => self.current_style = Style::default(),
-                1 => {
-                    self.current_style.effects.insert(Effect::Bold);
-                    self.current_style.effects.remove(Effect::Dim);
-                }
-                2 => {
-                    self.current_style.effects.insert(Effect::Dim);
-                    self.current_style.effects.remove(Effect::Bold);
-                }
-                22 => {
-                    self.current_style.effects.remove(Effect::Dim);
-                    self.current_style.effects.remove(Effect::Bold);
-                }
-                3 => {
-                    self.current_style.effects.insert(Effect::Italic);
-                }
-                23 => {
-                    self.current_style.effects.remove(Effect::Italic);
-                }
-                4 => {
-                    self.current_style.effects.insert(Effect::Underline);
-                }
-                24 => {
-                    self.current_style.effects.remove(Effect::Underline);
-                }
-                5 | 6 => {
-                    // Technically 6 is rapid blink...
-                    self.current_style.effects.insert(Effect::Blink);
-                }
-                25 => {
-                    // Technically 6 is rapid blink...
-                    self.current_style.effects.remove(Effect::Blink);
-                }
-                7 => {
-                    self.current_style.effects.insert(Effect::Reverse);
-                }
-                27 => {
-                    self.current_style.effects.remove(Effect::Reverse);
-                }
-                9 => {
-                    self.current_style.effects.insert(Effect::Strikethrough);
-                }
-                29 => {
-                    self.current_style.effects.remove(Effect::Strikethrough);
-                }
-                30..=37 => {
-                    self.current_style.color.front = BaseColor::from(byte - 30).dark().into();
-                }
-                38 => {
-                    self.current_style.color.front = parse_color(&mut bytes)?.into();
-                }
-                39 => {
-                    self.current_style.color.front = Color::TerminalDefault.into();
-                }
-                40..=47 => {
-                    self.current_style.color.back = BaseColor::from(byte - 40).dark().into();
-                }
-                48 => {
-                    self.current_style.color.back = parse_color(&mut bytes)?.into();
-                }
-                49 => {
-                    self.current_style.color.back = Color::TerminalDefault.into();
-                }
-                58 => {
-                    // Set underline color.
-                    // Not implemented, but consumes the rest
-                    parse_color(&mut bytes)?;
-                }
-                90..=97 => {
-                    self.current_style.color.front = BaseColor::from(byte - 90).light().into();
-                }
-                100..=107 => {
-                    self.current_style.color.back = BaseColor::from(byte - 100).light().into();
-                }
-                _ => (),
-            }
-        }
+        self.state = match (self.state, byte) {
+            // `ESC` starts a new sequence from any state.
+            (_, 0x1b) => State::Escape,
+            _ if is_cancelled => State::Ground,
+            (State::Escape, b'[') => State::Csi,
+            // A final byte ends a CSI, even when `vte` ignores it without dispatching
+            // (for example with an invalid parameter byte, like in `ESC [ 1 < m`).
+            (State::Csi, 0x40..=0x7e) => State::Ground,
+            _ if has_dispatched => State::Ground,
+            // Intermediates, or the start of an OSC, DCS, SOS, PM or APC string.
+            (State::Escape, 0x20..=0x7e) => State::Other,
+            (state, _) => state,
+        };
     }
 }
 
@@ -263,42 +343,33 @@ impl Iterator for Parser<'_> {
     type Item = StyledIndexedSpan;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(sequence) = self.pending_sequence.take() {
-            self.parse_sequence(&sequence);
-        }
+        while self.position < self.input.len() {
+            if self.state == State::Ground {
+                // A DCS string can end on a byte inside a multi-byte character (`0x9c`):
+                // skip the rest of that character.
+                while !self.input.is_char_boundary(self.position) {
+                    self.position += 1;
+                }
 
-        let mut performer = Performer::default();
-        let bytes = self.input.as_bytes();
+                // `vte` only leaves the ground state on `ESC`: everything until then is text
+                // (including control characters like `\n`), so we don't need to feed it.
+                let start = self.position;
+                let end = self.input[start..]
+                    .find('\x1b')
+                    .map_or(self.input.len(), |offset| start + offset);
+                if end > start {
+                    self.position = end;
+                    return Some(self.text_span(start..end));
+                }
+            }
 
-        while self.position < bytes.len() {
-            let byte = self.position;
+            // Escape sequences are short: feed them byte by byte to know where they end.
+            let byte = self.input.as_bytes()[self.position];
             self.position += 1;
-            performer.position = self.position;
-            self.parser
-                .advance(&mut performer, &bytes[byte..self.position]);
-
-            if !performer.escape {
-                continue;
-            }
-            performer.escape = false;
-
-            let sequence = performer.sequence.take();
-            match performer.text.take() {
-                Some(text) => {
-                    // Return the text with the style it was written in,
-                    // and apply the new style on the next call.
-                    self.pending_sequence = sequence;
-                    return Some(self.text_span(text));
-                }
-                None => {
-                    if let Some(sequence) = sequence {
-                        self.parse_sequence(&sequence);
-                    }
-                }
-            }
+            self.advance_escape(byte);
         }
 
-        performer.text.map(|text| self.text_span(text))
+        None
     }
 }
 
@@ -306,21 +377,41 @@ impl Iterator for Parser<'_> {
 mod tests {
     use super::*;
 
-    fn spans(input: &str) -> Vec<(String, Style)> {
+    #[derive(Debug, PartialEq)]
+    struct Span {
+        text: String,
+        style: Style,
+    }
+
+    fn span(text: &str, style: impl Into<Style>) -> Span {
+        Span {
+            text: text.into(),
+            style: style.into(),
+        }
+    }
+
+    fn spans(input: &str) -> Vec<Span> {
         parse(input)
             .spans()
-            .map(|span| (span.content.to_string(), *span.attr))
+            .map(|s| span(s.content, *s.attr))
             .collect()
     }
 
-    fn style(front: Option<Color>, back: Option<Color>) -> Style {
+    fn front(color: Color) -> Style {
         let mut style = Style::default();
-        if let Some(front) = front {
-            style.color.front = front.into();
-        }
-        if let Some(back) = back {
-            style.color.back = back.into();
-        }
+        style.color.front = color.into();
+        style
+    }
+
+    fn back(color: Color) -> Style {
+        let mut style = Style::default();
+        style.color.back = color.into();
+        style
+    }
+
+    fn effect(effect: Effect) -> Style {
+        let mut style = Style::default();
+        style.effects.insert(effect);
         style
     }
 
@@ -328,7 +419,7 @@ mod tests {
     fn plain_text() {
         assert_eq!(
             spans("hello\nworld"),
-            vec![("hello\nworld".into(), Style::default())]
+            vec![span("hello\nworld", Style::default())]
         );
     }
 
@@ -337,9 +428,9 @@ mod tests {
         assert_eq!(
             spans("a\x1b[31mb\x1b[0mc"),
             vec![
-                ("a".into(), Style::default()),
-                ("b".into(), style(Some(BaseColor::Red.dark()), None)),
-                ("c".into(), Style::default()),
+                span("a", Style::default()),
+                span("b", front(BaseColor::Red.dark())),
+                span("c", Style::default()),
             ]
         );
     }
@@ -349,16 +440,13 @@ mod tests {
         // More than 5 parameters in a single sequence (as produced by `delta`).
         assert_eq!(
             spans("\x1b[48;5;22;38;5;231mhello\x1b[0m"),
-            vec![(
-                "hello".into(),
-                style(
-                    Some(Color::from_256colors(231)),
-                    Some(Color::from_256colors(22))
-                )
+            vec![span(
+                "hello",
+                front(Color::from_256colors(231)).combine(back(Color::from_256colors(22)))
             )]
         );
 
-        let mut expected = style(Some(BaseColor::Red.dark()), Some(BaseColor::Green.dark()));
+        let mut expected = front(BaseColor::Red.dark()).combine(back(BaseColor::Green.dark()));
         for effect in [
             Effect::Bold,
             Effect::Italic,
@@ -367,7 +455,7 @@ mod tests {
         ] {
             expected.effects.insert(effect);
         }
-        assert_eq!(spans("\x1b[1;3;4;9;31;42mx"), vec![("x".into(), expected)]);
+        assert_eq!(spans("\x1b[1;3;4;9;31;42mx"), vec![span("x", expected)]);
     }
 
     #[test]
@@ -376,13 +464,18 @@ mod tests {
         assert_eq!(
             spans("\x1b[48;5;52mx\x1b[0K\x1b[0my"),
             vec![
-                ("x".into(), style(None, Some(Color::from_256colors(52)))),
-                ("y".into(), Style::default()),
+                span("x", back(Color::from_256colors(52))),
+                span("y", Style::default()),
             ]
         );
         assert_eq!(
             spans("\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\"),
-            vec![("link".into(), Style::default())]
+            vec![span("link", Style::default())]
+        );
+        // A DCS string.
+        assert_eq!(
+            spans("a\x1bPq#0;2;0;0;0\x1b\\b"),
+            vec![span("a", Style::default()), span("b", Style::default())]
         );
     }
 
@@ -391,21 +484,119 @@ mod tests {
         assert_eq!(
             spans("\x1b[38;2;1;2;3mé\x1b[mz"),
             vec![
-                ("é".into(), style(Some(Color::Rgb(1, 2, 3)), None)),
-                ("z".into(), Style::default()),
+                span("é", front(Color::Rgb(1, 2, 3))),
+                span("z", Style::default()),
             ]
         );
     }
 
     #[test]
+    fn cancelled_sequences_are_hidden() {
+        // CAN and SUB abort the sequence.
+        for input in ["a\x1b[31\x18b", "a\x1b[31\x1ab"] {
+            assert_eq!(
+                spans(input),
+                vec![span("a", Style::default()), span("b", Style::default())],
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_sequences_are_hidden() {
+        // Invalid parameter byte: `vte` ignores the sequence until its final byte.
+        assert_eq!(
+            spans("a\x1b[1<mb\nc"),
+            vec![span("a", Style::default()), span("b\nc", Style::default())]
+        );
+        // A control character inside a sequence is not part of the text.
+        assert_eq!(
+            spans("a\x1b[3\n1mb"),
+            vec![
+                span("a", Style::default()),
+                span("b", front(BaseColor::Red.dark())),
+            ]
+        );
+        // A DCS string ended by a `0x9c` byte inside a multi-byte character (U+1700).
+        assert_eq!(
+            spans("a\x1bPq\u{1700}b"),
+            vec![span("a", Style::default()), span("b", Style::default())]
+        );
+        // Unterminated sequence at the end of the input.
+        assert_eq!(spans("a\x1b[31"), vec![span("a", Style::default())]);
+    }
+
+    #[test]
+    fn private_markers_and_intermediates_are_not_sgr() {
+        for input in ["a\x1b[>4;2mb", "a\x1b[?4mb", "a\x1b[4 mb"] {
+            assert_eq!(
+                spans(input),
+                vec![span("a", Style::default()), span("b", Style::default())],
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn colon_sub_parameters() {
+        // Curly underline.
+        assert_eq!(
+            spans("\x1b[4:3mx"),
+            vec![span("x", effect(Effect::Underline))]
+        );
+        // No underline.
+        assert_eq!(
+            spans("\x1b[4m\x1b[4:0mx"),
+            vec![span("x", Style::default())]
+        );
+        // ITU form, with an empty color space id.
+        assert_eq!(
+            spans("\x1b[38:2::10:20:30mx"),
+            vec![span("x", front(Color::Rgb(10, 20, 30)))]
+        );
+        // ITU form, with a color space id.
+        assert_eq!(
+            spans("\x1b[48:2:1:10:20:30mx"),
+            vec![span("x", back(Color::Rgb(10, 20, 30)))]
+        );
+        // Common form without the color space id.
+        assert_eq!(
+            spans("\x1b[38:2:10:20:30mx"),
+            vec![span("x", front(Color::Rgb(10, 20, 30)))]
+        );
+        assert_eq!(
+            spans("\x1b[38:5:231;1mx"),
+            vec![span(
+                "x",
+                front(Color::from_256colors(231)).combine(effect(Effect::Bold))
+            )]
+        );
+        // Underline color is consumed as a unit.
+        assert_eq!(
+            spans("\x1b[58:2::1:2:3;3mx"),
+            vec![span("x", effect(Effect::Italic))]
+        );
+    }
+
+    #[test]
+    fn out_of_range_colors_are_skipped() {
+        assert_eq!(
+            spans("\x1b[38;2;300;0;0mx"),
+            vec![span("x", Style::default())]
+        );
+        assert_eq!(spans("\x1b[38;5;256mx"), vec![span("x", Style::default())]);
+        assert_eq!(
+            spans("\x1b[38:2::300:0:0;1mx"),
+            vec![span("x", effect(Effect::Bold))]
+        );
+    }
+
+    #[test]
     fn starting_and_ending_style() {
-        let start = style(Some(BaseColor::Blue.dark()), None);
+        let start = front(BaseColor::Blue.dark());
         let (parsed, end) = parse_with_starting_style(start, "a\x1b[41m");
         let spans: Vec<_> = parsed.spans().map(|span| *span.attr).collect();
         assert_eq!(spans, vec![start]);
-        assert_eq!(
-            end,
-            style(Some(BaseColor::Blue.dark()), Some(BaseColor::Red.dark()))
-        );
+        assert_eq!(end, start.combine(back(BaseColor::Red.dark())));
     }
 }
