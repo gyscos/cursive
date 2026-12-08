@@ -8,7 +8,6 @@ use crate::style::{BaseColor, Color, Effect, Style};
 use crate::utils::markup::{StyledIndexedSpan, StyledString};
 use crate::utils::span::IndexedCow;
 
-use ansi_parser::AnsiParser;
 use unicode_width::UnicodeWidthStr;
 
 /// Parses the given text with ANSI codes.
@@ -45,7 +44,80 @@ where
 pub struct Parser<'a> {
     input: &'a str,
     current_style: Style,
-    parser: ansi_parser::AnsiParseIterator<'a>,
+    parser: vte::Parser,
+    /// Byte offset of the next byte to feed to `parser`.
+    position: usize,
+    /// Graphics mode sequence to apply before reading further.
+    ///
+    /// Set when a sequence ends a text block that was not returned yet.
+    pending_sequence: Option<Vec<u8>>,
+}
+
+/// Collects what `vte` reports while the input is fed to it.
+#[derive(Default)]
+struct Performer {
+    /// Byte offset of the end of the byte currently being fed.
+    position: usize,
+    /// Byte range of the text read since the last escape sequence.
+    text: Option<(usize, usize)>,
+    /// Set when an escape sequence was completed.
+    escape: bool,
+    /// Parameters of a completed graphics mode (`CSI ... m`) sequence.
+    sequence: Option<Vec<u8>>,
+}
+
+impl Performer {
+    fn add_text(&mut self, len: usize) {
+        let end = self.position;
+        let start = end - len;
+        let text = self.text.get_or_insert((start, end));
+        text.1 = end;
+    }
+}
+
+impl vte::Perform for Performer {
+    fn print(&mut self, c: char) {
+        self.add_text(c.len_utf8());
+    }
+
+    fn execute(&mut self, _byte: u8) {
+        // Control characters like `\n` or `\t` are kept in the text.
+        self.add_text(1);
+    }
+
+    fn csi_dispatch(
+        &mut self,
+        params: &vte::Params,
+        _intermediates: &[u8],
+        ignore: bool,
+        action: char,
+    ) {
+        self.escape = true;
+        if action == 'm' && !ignore {
+            let mut bytes: Vec<u8> = params
+                .iter()
+                .flatten()
+                .map(|&param| u8::try_from(param).unwrap_or(u8::MAX))
+                .collect();
+            if bytes.is_empty() {
+                // `CSI m` is the same as `CSI 0 m`.
+                bytes.push(0);
+            }
+            self.sequence = Some(bytes);
+        }
+    }
+
+    fn esc_dispatch(&mut self, _intermediates: &[u8], _ignore: bool, _byte: u8) {
+        self.escape = true;
+    }
+
+    fn osc_dispatch(&mut self, _params: &[&[u8]], _bell_terminated: bool) {
+        self.escape = true;
+    }
+
+    fn hook(&mut self, _params: &vte::Params, _intermediates: &[u8], _ignore: bool, _action: char) {
+        self.escape = true;
+    }
 }
 
 fn parse_color(mut bytes: impl Iterator<Item = u8>) -> Option<Color> {
@@ -86,7 +158,18 @@ impl<'a> Parser<'a> {
         Parser {
             input,
             current_style,
-            parser: input.ansi_parse(),
+            parser: vte::Parser::new(),
+            position: 0,
+            pending_sequence: None,
+        }
+    }
+
+    fn text_span(&self, (start, end): (usize, usize)) -> StyledIndexedSpan {
+        let text = &self.input[start..end];
+        StyledIndexedSpan {
+            content: IndexedCow::from_str(text, self.input),
+            attr: self.current_style,
+            width: text.width(),
         }
     }
 
@@ -180,24 +263,149 @@ impl Iterator for Parser<'_> {
     type Item = StyledIndexedSpan;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let next = self.parser.next()?;
-            match next {
-                ansi_parser::Output::TextBlock(text) => {
-                    let width = text.width();
-                    return Some(StyledIndexedSpan {
-                        content: IndexedCow::from_str(text, self.input),
-                        attr: self.current_style,
-                        width,
-                    });
+        if let Some(sequence) = self.pending_sequence.take() {
+            self.parse_sequence(&sequence);
+        }
+
+        let mut performer = Performer::default();
+        let bytes = self.input.as_bytes();
+
+        while self.position < bytes.len() {
+            let byte = self.position;
+            self.position += 1;
+            performer.position = self.position;
+            self.parser
+                .advance(&mut performer, &bytes[byte..self.position]);
+
+            if !performer.escape {
+                continue;
+            }
+            performer.escape = false;
+
+            let sequence = performer.sequence.take();
+            match performer.text.take() {
+                Some(text) => {
+                    // Return the text with the style it was written in,
+                    // and apply the new style on the next call.
+                    self.pending_sequence = sequence;
+                    return Some(self.text_span(text));
                 }
-                ansi_parser::Output::Escape(sequence) => {
-                    if let ansi_parser::AnsiSequence::SetGraphicsMode(bytes) = sequence {
-                        self.parse_sequence(&bytes);
+                None => {
+                    if let Some(sequence) = sequence {
+                        self.parse_sequence(&sequence);
                     }
-                    // Nothing else to handle? Maybe SetMode/ResetMode?
                 }
             }
         }
+
+        performer.text.map(|text| self.text_span(text))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spans(input: &str) -> Vec<(String, Style)> {
+        parse(input)
+            .spans()
+            .map(|span| (span.content.to_string(), *span.attr))
+            .collect()
+    }
+
+    fn style(front: Option<Color>, back: Option<Color>) -> Style {
+        let mut style = Style::default();
+        if let Some(front) = front {
+            style.color.front = front.into();
+        }
+        if let Some(back) = back {
+            style.color.back = back.into();
+        }
+        style
+    }
+
+    #[test]
+    fn plain_text() {
+        assert_eq!(
+            spans("hello\nworld"),
+            vec![("hello\nworld".into(), Style::default())]
+        );
+    }
+
+    #[test]
+    fn simple_colors() {
+        assert_eq!(
+            spans("a\x1b[31mb\x1b[0mc"),
+            vec![
+                ("a".into(), Style::default()),
+                ("b".into(), style(Some(BaseColor::Red.dark()), None)),
+                ("c".into(), Style::default()),
+            ]
+        );
+    }
+
+    #[test]
+    fn many_parameters() {
+        // More than 5 parameters in a single sequence (as produced by `delta`).
+        assert_eq!(
+            spans("\x1b[48;5;22;38;5;231mhello\x1b[0m"),
+            vec![(
+                "hello".into(),
+                style(
+                    Some(Color::from_256colors(231)),
+                    Some(Color::from_256colors(22))
+                )
+            )]
+        );
+
+        let mut expected = style(Some(BaseColor::Red.dark()), Some(BaseColor::Green.dark()));
+        for effect in [
+            Effect::Bold,
+            Effect::Italic,
+            Effect::Underline,
+            Effect::Strikethrough,
+        ] {
+            expected.effects.insert(effect);
+        }
+        assert_eq!(spans("\x1b[1;3;4;9;31;42mx"), vec![("x".into(), expected)]);
+    }
+
+    #[test]
+    fn other_sequences_are_hidden() {
+        // `CSI 0 K` (erase line) and an OSC 8 hyperlink are not shown as text.
+        assert_eq!(
+            spans("\x1b[48;5;52mx\x1b[0K\x1b[0my"),
+            vec![
+                ("x".into(), style(None, Some(Color::from_256colors(52)))),
+                ("y".into(), Style::default()),
+            ]
+        );
+        assert_eq!(
+            spans("\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\"),
+            vec![("link".into(), Style::default())]
+        );
+    }
+
+    #[test]
+    fn rgb_and_reset_without_parameters() {
+        assert_eq!(
+            spans("\x1b[38;2;1;2;3mé\x1b[mz"),
+            vec![
+                ("é".into(), style(Some(Color::Rgb(1, 2, 3)), None)),
+                ("z".into(), Style::default()),
+            ]
+        );
+    }
+
+    #[test]
+    fn starting_and_ending_style() {
+        let start = style(Some(BaseColor::Blue.dark()), None);
+        let (parsed, end) = parse_with_starting_style(start, "a\x1b[41m");
+        let spans: Vec<_> = parsed.spans().map(|span| *span.attr).collect();
+        assert_eq!(spans, vec![start]);
+        assert_eq!(
+            end,
+            style(Some(BaseColor::Blue.dark()), Some(BaseColor::Red.dark()))
+        );
     }
 }

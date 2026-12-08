@@ -23,11 +23,15 @@
 - `Printer::on_window` no longer panics when the output window does not fit the backend buffer: the
   closure now gets the part that fits, which can be empty. This fixes a panic in off-screen
   `GradientView`s.
+- The `ansi` parser now uses `vte` instead of `ansi-parser`. Graphics sequences with more than 5
+  parameters (like `ESC[48;5;22;38;5;231m`) are applied, and other escape sequences (like
+  `ESC[0K`) are no longer shown as text.
 
 ### Breaking changes
 
 - `MouseEvent::grabs_focus` is now false for wheel events: containers that use it to focus the
   child under the pointer no longer do so on a wheel.
+- `reexports::ansi_parser` was removed, since the `ansi` feature no longer uses `ansi-parser`.
 - `Theme` has a new public field `glyphs`: struct literals need to set it.
 - `ColorType`, `StyleType` and `BorderStyle` have new variants (`Custom`, `Custom` and `Rounded`):
   exhaustive matches on them need a new arm.
