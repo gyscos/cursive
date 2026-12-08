@@ -46,9 +46,6 @@ pub mod reexports {
     #[cfg(feature = "toml")]
     pub use toml;
 
-    #[cfg(feature = "ansi")]
-    pub use ansi_parser;
-
     pub use serde_json;
 }
 
