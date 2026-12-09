@@ -1,7 +1,7 @@
 /// Event fired when the view is about to lose focus.
 use crate::{
     Printer, Vec2, With, direction,
-    event::{AnyCb, Event, EventResult, Key},
+    event::{AnyCb, Event, EventResult, Key, WheelPosition},
     rect::Rect,
     view::{
         CannotFocus, IntoBoxedView, Selector, View, ViewNotFound, combine_layout_key,
@@ -113,6 +113,13 @@ struct ChildItem<T> {
     child: T,
     offset: usize,
     length: usize,
+}
+
+/// The child found under a position.
+struct ChildHit {
+    index: usize,
+    /// Offset of the child along the layout's orientation.
+    offset: usize,
 }
 
 impl<T> ChildIterator<T> {
@@ -420,21 +427,9 @@ impl LinearLayout {
     /// `None` when `event` is not a wheel. Every wheel returns `Some`, so it is
     /// not also delivered to the focused child.
     fn on_wheel(&mut self, event: &Event) -> Option<EventResult> {
-        let Event::Mouse {
-            offset,
-            position,
-            event: mouse,
-        } = *event
-        else {
-            return None;
-        };
-        if !mouse.is_wheel() {
-            return None;
-        }
-        let Some(position) = position.checked_sub(offset) else {
+        let WheelPosition::At(position) = event.wheel_position()? else {
             return Some(EventResult::Ignored);
         };
-        let coord = *position.get(self.orientation);
 
         // `layout` has not run: there is no geometry to hit-test. Give the
         // event to the focused child, as other events do.
@@ -447,15 +442,30 @@ impl LinearLayout {
             return Some(child.view.on_event(event.relativized(Vec2::zero())));
         }
 
-        for item in ChildIterator::new(self.children.iter_mut(), self.orientation, usize::MAX) {
-            let child_size = *item.child.last_size.get(self.orientation);
-            if item.offset + child_size <= coord {
-                continue;
-            }
-            let child_offset = self.orientation.make_vec(item.offset, 0);
-            return Some(item.child.view.on_event(event.relativized(child_offset)));
-        }
-        Some(EventResult::Ignored)
+        let Some(hit) = self.child_at(position) else {
+            return Some(EventResult::Ignored);
+        };
+        let child_offset = self.orientation.make_vec(hit.offset, 0);
+        Some(
+            self.children[hit.index]
+                .view
+                .on_event(event.relativized(child_offset)),
+        )
+    }
+
+    /// Finds the child under `position`, relative to the layout.
+    ///
+    /// Only the coordinate along the layout's orientation is checked.
+    fn child_at(&self, position: Vec2) -> Option<ChildHit> {
+        let coord = *position.get(self.orientation);
+        // With unlimited room, child offsets come from their required sizes.
+        ChildIterator::new(self.children.iter(), self.orientation, usize::MAX)
+            .enumerate()
+            .find(|(_, item)| coord < item.offset + item.child.last_size.get(self.orientation))
+            .map(|(index, item)| ChildHit {
+                index,
+                offset: item.offset,
+            })
     }
 
     // Move the focus to the selected view if needed.
@@ -473,36 +483,12 @@ impl LinearLayout {
             }
 
             let position = position.checked_sub(offset)?;
-
-            // Find the selected child
-            // Let's only care about the coordinate for our orientation.
-            let position = *position.get(self.orientation);
-
-            // Iterate on the views and find the one
-            // We need a mutable ref to call take_focus later on.
-            for (i, item) in ChildIterator::new(
-                self.children.iter_mut(),
-                self.orientation,
-                // TODO: get actual width (not super important)
-                usize::MAX,
-            )
-            .enumerate()
-            {
-                // Get the child size:
-                // this will give us the allowed window for a click.
-                let child_size = item.child.last_size.get(self.orientation);
-
-                if item.offset + child_size <= position {
-                    continue;
-                }
-
-                return item
-                    .child
-                    .view
-                    .take_focus(direction::Direction::none())
-                    .ok()
-                    .map(|res| res.and(self.set_focus_unchecked(i)));
-            }
+            let hit = self.child_at(position)?;
+            return self.children[hit.index]
+                .view
+                .take_focus(direction::Direction::none())
+                .ok()
+                .map(|res| res.and(self.set_focus_unchecked(hit.index)));
         }
         None
     }

@@ -1,6 +1,6 @@
 use crate::{
     direction::{Absolute, Direction, Relative},
-    event::{AnyCb, Event, EventResult, Key},
+    event::{AnyCb, Event, EventResult, Key, WheelPosition},
     rect::Rect,
     view::{CannotFocus, IntoBoxedView, Selector, ViewNotFound},
     {Printer, Vec2, View, With},
@@ -231,18 +231,7 @@ impl FixedLayout {
 
     /// Forwards a wheel event to the child under the cursor, without `take_focus`.
     fn on_wheel(&mut self, event: &Event) -> Option<EventResult> {
-        let Event::Mouse {
-            offset,
-            position,
-            event: mouse,
-        } = *event
-        else {
-            return None;
-        };
-        if !mouse.is_wheel() {
-            return None;
-        }
-        let Some(position) = position.checked_sub(offset) else {
+        let WheelPosition::At(position) = event.wheel_position()? else {
             return Some(EventResult::Ignored);
         };
 

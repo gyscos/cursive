@@ -2,7 +2,7 @@ use crate::{
     Cursive, Printer, Vec2,
     align::HAlign,
     direction::{Absolute, Direction, Orientation, Relative},
-    event::{AnyCb, Event, EventResult, Key, MouseButton, MouseEvent},
+    event::{AnyCb, Event, EventResult, Key, MouseButton, MouseEvent, WheelPosition},
     rect::Rect,
     style::{PaletteStyle, StyleKey, StyleType},
     utils::markup::StyledString,
@@ -1653,14 +1653,13 @@ impl TabView {
         let (bar, content) = self.areas(self.last_size);
 
         // Scrolling the content must not select the tab or the bar.
-        if mouse.is_wheel() {
-            let Some(position) = position.checked_sub(offset) else {
-                return EventResult::Ignored;
+        if let Some(wheel) = event.wheel_position() {
+            return match wheel {
+                WheelPosition::At(position) if content.contains(position) => {
+                    self.forward(event, content)
+                }
+                _ => EventResult::Ignored,
             };
-            if content.contains(position) {
-                return self.forward(event, content);
-            }
-            return EventResult::Ignored;
         }
 
         if !mouse.grabs_focus() {

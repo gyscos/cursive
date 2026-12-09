@@ -2,7 +2,7 @@ use crate::{
     Cursive, Printer, Vec2, With,
     align::*,
     direction::{Absolute, Direction, Relative},
-    event::{AnyCb, Event, EventResult, Key},
+    event::{AnyCb, Event, EventResult, Key, WheelPosition},
     rect::Rect,
     style::PaletteStyle,
     utils::markup::StyledString,
@@ -781,26 +781,27 @@ impl Dialog {
     ///
     /// Buttons are not scrollable, and scrolling must not focus them.
     fn on_wheel(&mut self, event: &Event) -> Option<EventResult> {
-        let Event::Mouse {
-            offset,
-            position,
-            event: mouse,
-        } = *event
-        else {
-            return None;
-        };
-        if !mouse.is_wheel() {
-            return None;
-        }
-        let Some(position) = position.checked_sub(offset) else {
+        let WheelPosition::At(position) = event.wheel_position()? else {
             return Some(EventResult::Ignored);
         };
 
-        let origin = (self.padding + self.borders).top_left();
-        if position.fits_in_rect(origin, self.content.size) {
-            return Some(self.content.on_event(event.relativized(origin)));
+        if !self.is_over_content(position) {
+            return Some(EventResult::Ignored);
         }
-        Some(EventResult::Ignored)
+        Some(
+            self.content
+                .on_event(event.relativized(self.content_origin())),
+        )
+    }
+
+    /// Returns the top-left corner of the content, relative to the dialog.
+    fn content_origin(&self) -> Vec2 {
+        (self.padding + self.borders).top_left()
+    }
+
+    /// Returns `true` if `position`, relative to the dialog, is over the content.
+    fn is_over_content(&self, position: Vec2) -> bool {
+        position.fits_in_rect(self.content_origin(), self.content.size)
     }
 
     fn check_focus_grab(&mut self, event: &Event) -> Option<EventResult> {
@@ -824,8 +825,7 @@ impl Dialog {
                 position.fits_in_rect(*btn.offset.lock(), btn.button.size)
             }) {
                 return Some(self.set_focus(DialogFocus::Button(i)));
-            } else if position
-                .fits_in_rect((self.padding + self.borders).top_left(), self.content.size)
+            } else if self.is_over_content(position)
                 && let Ok(res) = self.content.take_focus(Direction::none())
             {
                 // Or did we click the content?
@@ -1272,8 +1272,8 @@ mod tests {
         assert_eq!(top_row(&mut dialog), "┌─ Hi ───────┐");
     }
 
-    // #649: in `examples/list_view`, scrolling over a checkbox focused that
-    // checkbox and the surrounding `ScrollView` never moved.
+    // In `examples/list_view`, scrolling over the checkbox must scroll the
+    // surrounding `ScrollView` rather than focus the checkbox.
     #[test]
     fn wheel_over_checkbox_scrolls_dialog_without_focusing_it() {
         use crate::event::MouseEvent;
