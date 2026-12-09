@@ -1,5 +1,7 @@
 use cursive::Cursive;
+use cursive::direction::Orientation;
 use cursive::traits::*;
+use cursive::view::SizeConstraint;
 use cursive::views::{Dialog, SliderView};
 
 fn main() {
@@ -12,8 +14,10 @@ fn main() {
     // And pressing "Enter" will show a new dialog.
     siv.add_layer(
         Dialog::around(
-            // We give the number of steps in the constructor
-            SliderView::horizontal(15)
+            // Values from 1 to 10: the end of the range is excluded.
+            SliderView::with_range(Orientation::Horizontal, 1..11)
+                // Spreads the 10 steps over 28 cells.
+                .length(SizeConstraint::Fixed(28))
                 // Sets the initial value
                 .value(7)
                 .on_change(|s, v| {
