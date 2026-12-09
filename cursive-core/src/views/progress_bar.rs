@@ -305,7 +305,11 @@ impl ProgressBar {
     /// [`set_source`](Self::set_source)), it stops, and keeps this value
     /// instead.
     pub fn set_value(&mut self, value: usize) {
-        self.counter().set(value);
+        match &self.value {
+            Progress::Counter(counter) => counter.set(value),
+            // Without reading the value it stops following.
+            Progress::Derived(_) => self.value = Progress::Counter(Counter::new(value)),
+        }
     }
 
     /// Sets the value to follow.
@@ -1206,5 +1210,24 @@ mod tests {
         following.set_value(5);
         done.set(0);
         assert_eq!(render(&following, 20), render(&with_counter(5), 20));
+    }
+
+    #[test]
+    fn set_value_does_not_read_the_source_it_stops_following() {
+        use crate::utils::shared::Shared;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let read = Arc::new(AtomicBool::new(false));
+        let mut following = bar(0, BarStyle::Solid).source(Shared::new(10).map({
+            let read = Arc::clone(&read);
+            move |v| {
+                read.store(true, Ordering::Relaxed);
+                *v
+            }
+        }));
+        following.set_value(5);
+        assert!(!read.load(Ordering::Relaxed));
+        assert_eq!(render(&following, 20), render(&bar(5, BarStyle::Solid), 20));
     }
 }

@@ -98,7 +98,8 @@
 //!
 //! The function given to [`Shared::update`] runs while the value is locked, and the function of
 //! a derived value while its result is locked. Using the same value from inside them (directly,
-//! or through a value derived from it) panics, rather than deadlocking.
+//! or through a value derived from it) panics, rather than deadlocking. If another thread reads
+//! a value derived from it at the same time, both threads can wait for each other instead.
 
 use parking_lot::{Mutex, MutexGuard};
 use std::cell::{Cell, RefCell};
@@ -287,10 +288,15 @@ struct RootState<T> {
 impl<T> RootState<T> {
     // Subscribes the notifier of the current scope, if any.
     fn track(&mut self) {
-        CURRENT.with_borrow(|current| {
-            let Some(current) = current else {
+        // `try_with` fails only while the thread exits, outside of any scope: nothing to track.
+        let _ = CURRENT.try_with(|current| {
+            let current = current.borrow();
+            let Some(current) = current.as_ref() else {
                 return;
             };
+            // Drop the subscriptions of the `Cursive` instances that are gone.
+            self.subscribers
+                .retain(|subscriber| subscriber.strong_count() > 0);
             let subscribed = self
                 .subscribers
                 .iter()
@@ -328,8 +334,9 @@ impl<T> Root<T> {
 /// when `T` is `Send + Sync`.
 ///
 /// Reading the value is cheap: it is kept in an [`Arc`], and changes replace that `Arc` (or
-/// clone its content first if someone still holds it). The lock is only held to swap it, never
-/// while the caller looks at the value.
+/// clone its content first if someone still holds it). Reading only holds the lock to clone the
+/// `Arc`, never while the caller looks at the value. [`update`](Self::update) holds it while its
+/// function runs.
 ///
 /// See the [module documentation](self) for how views follow it.
 pub struct Shared<T> {
@@ -402,33 +409,56 @@ impl<T: Send + Sync + 'static> Shared<T> {
 
     /// Changes the value in place, and returns what `f` returns.
     ///
-    /// The value is locked while `f` runs: changes from other threads wait, and none is lost.
-    /// `f` must not use this value, or values derived from it: that panics.
+    /// The value is locked while `f` runs: changes from other threads wait, and none is lost,
+    /// and so do reads, including the views' when the screen refreshes. `f` must not use this
+    /// value, or values derived from it: that panics, or deadlocks if another thread reads a
+    /// value derived from it at the same time.
     ///
-    /// This always counts as a change, even if `f` leaves the value as it was.
+    /// This always counts as a change, even if `f` leaves the value as it was, or panics after
+    /// changing it.
     pub fn update<R>(&self, f: impl FnOnce(&mut T) -> R) -> R
     where
         T: Clone,
     {
-        let mut state = self.root.lock();
-        let output = f(Arc::make_mut(&mut state.value));
-        let subscribers = state.bump();
-        drop(state);
-        notify(subscribers);
-        output
+        // Moves to a new version when dropped, even when `f` panics: it may have changed the
+        // value already.
+        struct Change<'a, T>(Option<LockGuard<'a, RootState<T>>>);
+
+        impl<T> Drop for Change<'_, T> {
+            fn drop(&mut self) {
+                if let Some(mut state) = self.0.take() {
+                    let subscribers = state.bump();
+                    drop(state);
+                    notify(subscribers);
+                }
+            }
+        }
+
+        let mut change = Change(Some(self.root.lock()));
+        let state = change
+            .0
+            .as_mut()
+            .expect("the lock is held until the change is dropped");
+        f(Arc::make_mut(&mut state.value))
     }
 
     /// Replaces the value without refreshing the screen.
     ///
     /// For a view writing, during layout, the content it is about to show: notifying would only
     /// refresh the screen again, and again if the content changes at every refresh. Other views
-    /// showing the value, laid out earlier in the same refresh, show it at the next one.
+    /// showing the value, laid out earlier in the same refresh, show it at the next one, whenever
+    /// something else triggers it.
     ///
-    /// Subscriptions stay, for the next change.
-    pub(crate) fn replace_quietly(&self, value: Arc<T>) {
+    /// Subscriptions stay, for the next change. Returns the new version.
+    pub(crate) fn replace_quietly(&self, value: Arc<T>) -> Version {
         let mut state = self.root.lock();
-        let _old = std::mem::replace(&mut state.value, value);
+        let old = std::mem::replace(&mut state.value, value);
         state.version = Version::next();
+        let version = state.version;
+        drop(state);
+        // Dropped once the lock is released.
+        drop(old);
+        version
     }
 
     /// Returns a value computed from this one by `f`.
@@ -954,5 +984,58 @@ mod tests {
         });
         assert_eq!(inside, "Shared { .. }");
         assert!(format!("{shared:?}").contains("[1, 2]"));
+    }
+
+    #[test]
+    fn a_panicking_update_still_counts_as_a_change() {
+        let Counted { notifier, calls } = counted_notifier();
+        let shared = Shared::new(1);
+        let doubled = shared.map(|v| v * 2);
+        notifier.scope(|| doubled.get());
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            shared.update(|v| {
+                *v = 10;
+                panic!("after changing the value");
+            })
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(*doubled.get(), 20);
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn reading_drops_the_subscriptions_of_dropped_notifiers() {
+        let shared = Shared::new(0);
+        for _ in 0..10 {
+            let Counted { notifier, .. } = counted_notifier();
+            notifier.scope(|| shared.get());
+        }
+        assert_eq!(shared.root.lock().subscribers.len(), 1);
+    }
+
+    #[test]
+    fn values_can_be_read_while_the_thread_exits() {
+        // Destroyed when the thread exits, possibly after the current scope.
+        struct ReadOnDrop(Shared<i32>);
+
+        impl Drop for ReadOnDrop {
+            fn drop(&mut self) {
+                self.0.get();
+            }
+        }
+
+        thread_local! {
+            static READER: RefCell<Option<ReadOnDrop>> = const { RefCell::new(None) };
+        }
+
+        let shared = Shared::new(1);
+        std::thread::spawn(move || {
+            // Registered before the current scope, so destroyed after it.
+            READER.with_borrow_mut(|reader| *reader = Some(ReadOnDrop(shared.clone())));
+            shared.get();
+        })
+        .join()
+        .unwrap();
     }
 }
