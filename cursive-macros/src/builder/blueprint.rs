@@ -554,6 +554,12 @@ fn find_parameters(expr: &syn::Expr, parameters: &mut HashSet<String>) {
             }
         }
         syn::Expr::Reference(syn::ExprReference { expr, .. }) => find_parameters(expr, parameters),
+        // Handle `var1..var2`
+        syn::Expr::Range(syn::ExprRange { start, end, .. }) => {
+            for bound in [start, end].into_iter().flatten() {
+                find_parameters(bound, parameters);
+            }
+        }
         _ => (),
     }
 }

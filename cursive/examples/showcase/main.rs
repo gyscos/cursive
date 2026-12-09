@@ -26,6 +26,7 @@ use std::time::Duration;
 
 use cursive::Cursive;
 use cursive::align::HAlign;
+use cursive::direction::Orientation;
 use cursive::event::{Event, Key};
 use cursive::menu;
 use cursive::style::chart::Fill;
@@ -479,11 +480,11 @@ fn deploy_dialog(siv: &mut Cursive) {
             "Replicas",
             LinearLayout::horizontal()
                 .child(
-                    SliderView::horizontal(12)
-                        .value(3)
+                    SliderView::with_range(Orientation::Horizontal, 1..13)
+                        .value(4)
                         .on_change(|s, value| {
                             s.call_on_name("deploy_replicas", |text: &mut TextView| {
-                                text.set_content(format!(" {}", value + 1));
+                                text.set_content(format!(" {value}"));
                             });
                         })
                         .with_name("deploy_slider"),
@@ -512,7 +513,7 @@ fn deploy_dialog(siv: &mut Cursive) {
                     .call_on_name("deploy_version", |v: &mut EditView| v.get_content())
                     .unwrap();
                 let replicas = s
-                    .call_on_name("deploy_slider", |v: &mut SliderView| v.get_value() + 1)
+                    .call_on_name("deploy_slider", |v: &mut SliderView| v.get_value())
                     .unwrap();
                 let migrations = s
                     .call_on_name("deploy_migrations", |v: &mut Checkbox| v.is_checked())
