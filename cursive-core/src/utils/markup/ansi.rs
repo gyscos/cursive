@@ -347,8 +347,9 @@ impl Iterator for Parser<'_> {
             if self.state == State::Ground {
                 // A DCS string can end on a byte inside a multi-byte character (`0x9c`):
                 // skip the rest of that character.
-                while !self.input.is_char_boundary(self.position) {
+                if !self.input.is_char_boundary(self.position) {
                     self.position += 1;
+                    continue;
                 }
 
                 // `vte` only leaves the ground state on `ESC`: everything until then is text
@@ -522,6 +523,8 @@ mod tests {
             spans("a\x1bPq\u{1700}b"),
             vec![span("a", Style::default()), span("b", Style::default())]
         );
+        // Same, with that character at the end of the input.
+        assert_eq!(spans("a\x1bPq\u{1700}"), vec![span("a", Style::default())]);
         // Unterminated sequence at the end of the input.
         assert_eq!(spans("a\x1b[31"), vec![span("a", Style::default())]);
     }
