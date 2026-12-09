@@ -656,6 +656,33 @@ impl Event {
         result.relativize(top_left);
         result
     }
+
+    /// Returns where the pointer is, if `self` is a mouse wheel event.
+    pub(crate) fn wheel_position(&self) -> Option<WheelPosition> {
+        let Event::Mouse {
+            offset,
+            position,
+            event,
+        } = *self
+        else {
+            return None;
+        };
+        if !event.is_wheel() {
+            return None;
+        }
+        Some(match position.checked_sub(offset) {
+            Some(position) => WheelPosition::At(position),
+            None => WheelPosition::BeforeView,
+        })
+    }
+}
+
+/// Where the pointer of a mouse wheel event is, seen from the view that receives it.
+pub(crate) enum WheelPosition {
+    /// Relative to the view's top-left corner.
+    At(Vec2),
+    /// Above or left of the view.
+    BeforeView,
 }
 
 /// Error returned when a string cannot be parsed as a [`Key`] or an [`Event`].

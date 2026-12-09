@@ -6,9 +6,9 @@
 - Mouse wheel events no longer move focus. The view under the cursor receives the
   wheel, and a parent `ScrollView` scrolls when that view does not use it. This
   stops form controls such as `Checkbox` and `EditView` from taking focus and
-  swallowing the scroll.
-- `MouseEvent::grabs_focus` is now false for wheel events. `MouseEvent::is_wheel`
-  reports a wheel movement.
+  swallowing the scroll. A wheel over the menubar row no longer selects the menubar,
+  and a wheel over an empty part of a layout no longer reaches its focused child.
+- Add `MouseEvent::is_wheel`.
 - Add `TextArea::set_style` and `TextArea::style` to customize the text style.
 - Support tuple structs in `wrap_impl!`.
 - `Cursive::cb_sink` now returns a `CbSink` instead of a reference to one.
@@ -26,6 +26,8 @@
 
 ### Breaking changes
 
+- `MouseEvent::grabs_focus` is now false for wheel events: containers that use it to focus the
+  child under the pointer no longer do so on a wheel.
 - `Theme` has a new public field `glyphs`: struct literals need to set it.
 - `ColorType`, `StyleType` and `BorderStyle` have new variants (`Custom`, `Custom` and `Rounded`):
   exhaustive matches on them need a new arm.

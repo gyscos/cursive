@@ -1,7 +1,7 @@
 use crate::builder::{Config, Context, Error, Resolvable};
 use crate::{
     Cursive, Printer, Vec2, With, direction,
-    event::{AnyCb, Callback, Event, EventResult, Key},
+    event::{AnyCb, Callback, Event, EventResult, Key, WheelPosition},
     rect::Rect,
     view::{CannotFocus, IntoBoxedView, Selector, View, ViewNotFound},
 };
@@ -467,19 +467,7 @@ impl ListView {
     /// `None` when `event` is not a wheel. `Some` for every wheel, including
     /// `Ignored`, so the event is not also given to the focused row.
     fn on_wheel(&mut self, event: &Event) -> Option<EventResult> {
-        let Event::Mouse {
-            offset,
-            position,
-            event: mouse,
-        } = *event
-        else {
-            return None;
-        };
-        if !mouse.is_wheel() {
-            return None;
-        }
-
-        let Some(position) = position.checked_sub(offset) else {
+        let WheelPosition::At(position) = event.wheel_position()? else {
             return Some(EventResult::Ignored);
         };
 
@@ -506,17 +494,16 @@ impl ListView {
 
     /// Locates the row at a y coordinate inside the list.
     fn row_at(&self, mut y: usize) -> RowHit {
-        if self.children_heights.len() != self.children.len()
-            || self.children_heights.iter().all(|height| *height == 0)
-        {
-            return RowHit::Unknown;
+        let heights =
+            &self.children_heights[..self.children_heights.len().min(self.children.len())];
+        for (i, &height) in heights.iter().enumerate() {
+            let Some(rest) = y.checked_sub(height) else {
+                return RowHit::Child(i);
+            };
+            y = rest;
         }
-        for (i, &height) in self.children_heights.iter().enumerate() {
-            if let Some(rest) = y.checked_sub(height) {
-                y = rest;
-                continue;
-            }
-            return RowHit::Child(i);
+        if heights.len() != self.children.len() || heights.iter().all(|&height| height == 0) {
+            return RowHit::Unknown;
         }
         RowHit::Miss
     }
@@ -541,36 +528,19 @@ impl ListView {
                 return None;
             }
 
-            let mut position = position.checked_sub(offset)?;
+            let position = position.checked_sub(offset)?;
 
             let checked = self.recheck_focus();
             let lost = self.focus_state == FocusState::Lost;
 
-            // eprintln!("Rel pos: {:?}", position);
-
-            // Now that we have a relative position, checks for buttons?
-            for (i, (child, &height)) in self
-                .children
-                .iter_mut()
-                .zip(&self.children_heights)
-                .enumerate()
+            let RowHit::Child(i) = self.row_at(position.y) else {
+                return None;
+            };
+            if let ListChild::Row(_, view) = &mut self.children[i]
+                && let Ok(res) = view.take_focus(direction::Direction::none())
             {
-                // Keep trying to remove the child height to the position
-                if let Some(y) = position.y.checked_sub(height) {
-                    // Not this child. Move on.
-                    position.y = y;
-                    continue;
-                }
-
-                // We found the correct target, try to focus it.
-                if let ListChild::Row(_, view) = child
-                    && let Ok(res) = view.take_focus(direction::Direction::none())
-                {
-                    let res = self.set_focus_unchecked(i).and(res);
-                    return Some(checked.and(self.notify_if(lost, res)));
-                }
-                // We found the target, but we can't focus it.
-                break;
+                let res = self.set_focus_unchecked(i).and(res);
+                return Some(checked.and(self.notify_if(lost, res)));
             }
         }
         None
@@ -697,7 +667,7 @@ impl View for ListView {
 
         // A wheel selects nothing. It goes to the row under the cursor, and
         // if that row does not use it the result stays `Ignored` so a parent
-        // `ScrollView` can scroll. See issue #649.
+        // `ScrollView` can scroll.
         if let Some(result) = self.on_wheel(&event) {
             return result;
         }
@@ -1171,7 +1141,7 @@ mod focus_tests {
         assert_eq!(*scans.lock().unwrap(), 9);
     }
 
-    // #649: scrolling over a row must not select it. The wheel is delivered to
+    // Scrolling over a row must not select it. The wheel is delivered to
     // that row, and ignored when the row does not use it, so a parent
     // ScrollView can scroll.
     #[test]
