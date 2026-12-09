@@ -29,11 +29,12 @@
 //! A [`Derived<T>`] is a read-only value computed from others, with [`Shared::map`],
 //! [`Derived::map`] or [`map2`](Derived::map2). It is computed when read, and only if a source
 //! changed since the last time. Use one when a value is computed once for several views, or
-//! give one to a view that follows it, such as [`TextView::live`](crate::views::TextView::live):
+//! give one to a view that follows it, such as [`TextView::live`](crate::views::TextView::live)
+//! or [`ProgressBar::source`](crate::views::ProgressBar::source):
 //!
 //! ```rust
 //! use cursive_core::utils::shared::Shared;
-//! use cursive_core::views::{LinearLayout, TextView};
+//! use cursive_core::views::{LinearLayout, ProgressBar, TextView};
 //!
 //! #[derive(Clone, Default)]
 //! struct Stats {
@@ -46,9 +47,7 @@
 //!     .child(TextView::live(
 //!         stats.map(|s| format!("Copying {}", s.current)),
 //!     ))
-//!     .child(TextView::live(
-//!         stats.map(|s| format!("{} files copied", s.done)),
-//!     ));
+//!     .child(ProgressBar::new().max(10).source(stats.map(|s| s.done)));
 //!
 //! // In a worker thread:
 //! stats.update(|s| {

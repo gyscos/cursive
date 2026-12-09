@@ -2,6 +2,7 @@ use crate::align::HAlign;
 use crate::style::chart::{AXIS, Fill};
 use crate::style::{ColorType, PaletteColor};
 use crate::utils::Counter;
+use crate::utils::shared::Derived;
 use crate::view::View;
 use crate::views::bar::{Bar, BarStyle, LabelPosition};
 use crate::{Printer, With};
@@ -10,6 +11,21 @@ use std::thread;
 use unicode_width::UnicodeWidthStr;
 
 // pub type CbPromise = Option<Box<Fn(&mut Cursive) + Send>>;
+
+// Where the value of a progress bar comes from.
+enum Progress {
+    Counter(Counter),
+    Derived(Derived<usize>),
+}
+
+impl Progress {
+    fn get(&self) -> usize {
+        match self {
+            Progress::Counter(counter) => counter.get(),
+            Progress::Derived(derived) => *derived.get(),
+        }
+    }
+}
 
 /// Animated bar showing a progress value.
 ///
@@ -45,6 +61,23 @@ use unicode_width::UnicodeWidthStr;
 /// });
 /// ```
 ///
+/// Following a [`Shared`](crate::utils::shared::Shared) value, which refreshes the screen when
+/// it changes, without [`Cursive::set_fps`](crate::Cursive::set_fps):
+///
+/// ```
+/// # use cursive_core::views::ProgressBar;
+/// use cursive_core::utils::shared::Shared;
+///
+/// let downloaded = Shared::new(0);
+/// let bar = ProgressBar::new().max(1000).source(&downloaded);
+///
+/// std::thread::spawn(move || {
+///     for _ in 0..1000 {
+///         downloaded.update(|bytes| *bytes += 1);
+///     }
+/// });
+/// ```
+///
 /// A thin bar, green and then red as it fills up:
 ///
 /// ```
@@ -60,7 +93,7 @@ use unicode_width::UnicodeWidthStr;
 pub struct ProgressBar {
     min: usize,
     max: usize,
-    value: Counter,
+    value: Progress,
     fill: Fill,
     track: ColorType,
     style: BarStyle,
@@ -120,7 +153,7 @@ impl ProgressBar {
         ProgressBar {
             min: 0,
             max: 100,
-            value: Counter::new(0),
+            value: Progress::Counter(Counter::new(0)),
             fill: Fill::solid(PaletteColor::Highlight),
             track: ColorType::from(&AXIS),
             style: BarStyle::Solid,
@@ -144,8 +177,12 @@ impl ProgressBar {
     ///
     /// This does not reset the value, so it can be called several times
     /// to advance the progress in multiple sessions.
+    ///
+    /// If the bar follows a [`Derived`] value (see
+    /// [`set_source`](Self::set_source)), it stops, and the counter starts
+    /// from its current value.
     pub fn start<F: FnOnce(Counter) + Send + 'static>(&mut self, f: F) {
-        let counter: Counter = self.value.clone();
+        let counter = self.counter();
 
         thread::spawn(move || {
             f(counter);
@@ -263,8 +300,12 @@ impl ProgressBar {
     /// Sets the current value.
     ///
     /// Value is clamped between `min` and `max`.
+    ///
+    /// If the bar follows a [`Derived`] value (see
+    /// [`set_source`](Self::set_source)), it stops, and keeps this value
+    /// instead.
     pub fn set_value(&mut self, value: usize) {
-        self.value.set(value);
+        self.counter().set(value);
     }
 
     /// Sets the value to follow.
@@ -272,7 +313,37 @@ impl ProgressBar {
     /// Use this to manually control the progress to display
     /// by directly modifying the value pointed to by `value`.
     pub fn set_counter(&mut self, value: Counter) {
-        self.value = value;
+        self.value = Progress::Counter(value);
+    }
+
+    /// Sets the value to follow: a [`Derived`] value, or a
+    /// [`Shared`](crate::utils::shared::Shared) one.
+    ///
+    /// Unlike a [`Counter`], changing a `Shared` value (or a value it is
+    /// derived from) refreshes the screen, even without
+    /// [`Cursive::set_fps`](crate::Cursive::set_fps).
+    pub fn set_source(&mut self, value: impl Into<Derived<usize>>) {
+        self.value = Progress::Derived(value.into());
+    }
+
+    /// Sets the value to follow: a [`Derived`] value, or a
+    /// [`Shared`](crate::utils::shared::Shared) one.
+    ///
+    /// Chainable variant of [`set_source`](Self::set_source).
+    #[must_use]
+    pub fn source(self, value: impl Into<Derived<usize>>) -> Self {
+        self.with(|s| s.set_source(value))
+    }
+
+    // The counter this bar follows. If it follows a `Derived` value instead,
+    // it switches to a new counter, starting from the current value.
+    fn counter(&mut self) -> Counter {
+        let counter = match &self.value {
+            Progress::Counter(counter) => return counter.clone(),
+            Progress::Derived(derived) => Counter::new(*derived.get()),
+        };
+        self.value = Progress::Counter(counter.clone());
+        counter
     }
 
     /// Sets the color of the filled part of the bar.
@@ -1117,5 +1188,23 @@ mod tests {
         let config: crate::builder::Config =
             crate::reexports::serde_json::from_str(r#"{"ProgressBar": {"style": "x"}}"#).unwrap();
         assert!(crate::builder::Context::new().build(&config).is_err());
+    }
+
+    #[test]
+    fn follows_a_derived_value() {
+        use crate::utils::shared::Shared;
+
+        let done = Shared::new(10);
+        let mut following = bar(0, BarStyle::Solid).source(done.map(|d| d * 2));
+        let with_counter = |value| bar(value, BarStyle::Solid);
+        assert_eq!(render(&following, 20), render(&with_counter(20), 20));
+
+        done.set(40);
+        assert_eq!(render(&following, 20), render(&with_counter(80), 20));
+
+        // Setting a value stops following.
+        following.set_value(5);
+        done.set(0);
+        assert_eq!(render(&following, 20), render(&with_counter(5), 20));
     }
 }
