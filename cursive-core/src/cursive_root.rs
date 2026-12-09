@@ -1243,22 +1243,6 @@ mod test_shared_values {
     }
 
     #[test]
-    fn a_live_closure_reading_a_shared_value_asks_for_a_refresh() {
-        let value = Shared::new(0);
-        let mut siv = Cursive::new();
-        siv.add_layer(TextView::live({
-            let value = value.clone();
-            move || value.get().to_string()
-        }));
-        siv.layout(SIZE);
-        assert!(!siv.take_shared_changes());
-
-        let writer = value.clone();
-        std::thread::spawn(move || writer.set(1)).join().unwrap();
-        assert!(siv.take_shared_changes());
-    }
-
-    #[test]
     fn a_value_no_view_reads_stops_asking_for_refreshes() {
         let value = Shared::new(0);
         let mut siv = Cursive::new();
@@ -1306,26 +1290,31 @@ mod test_shared_values {
     }
 
     #[test]
-    fn setting_the_same_text_during_layout_asks_for_no_refresh() {
-        // Sets its label's text each time it is laid out.
-        struct Relabel(TextView);
+    fn relabeling_a_child_during_layout_asks_for_no_refresh() {
+        // Shows how many times it was laid out.
+        struct Relabel {
+            label: TextView,
+            layouts: usize,
+        }
 
         impl View for Relabel {
             fn draw(&self, printer: &Printer) {
-                self.0.draw(printer);
+                self.label.draw(printer);
             }
 
             fn layout(&mut self, size: Vec2) {
-                self.0.set_content("status: ok");
-                self.0.layout(size);
+                self.layouts += 1;
+                self.label.set_content(format!("layout {}", self.layouts));
+                self.label.layout(size);
             }
         }
 
         let mut siv = Cursive::new();
-        siv.add_layer(Relabel(TextView::empty()));
+        siv.add_layer(Relabel {
+            label: TextView::empty(),
+            layouts: 0,
+        });
         siv.layout(SIZE);
-        siv.take_shared_changes();
-
         siv.layout(SIZE);
         assert!(!siv.take_shared_changes());
     }

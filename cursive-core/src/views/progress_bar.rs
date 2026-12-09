@@ -182,7 +182,7 @@ impl ProgressBar {
     /// [`set_source`](Self::set_source)), it stops, and the counter starts
     /// from its current value.
     pub fn start<F: FnOnce(Counter) + Send + 'static>(&mut self, f: F) {
-        let counter = self.counter();
+        let counter = self.switch_to_counter();
 
         thread::spawn(move || {
             f(counter);
@@ -339,9 +339,9 @@ impl ProgressBar {
         self.with(|s| s.set_source(value))
     }
 
-    // The counter this bar follows. If it follows a `Derived` value instead,
-    // it switches to a new counter, starting from the current value.
-    fn counter(&mut self) -> Counter {
+    // Returns the counter this bar follows. If it follows a `Derived` value
+    // instead, it stops, and follows a new counter starting from its value.
+    fn switch_to_counter(&mut self) -> Counter {
         let counter = match &self.value {
             Progress::Counter(counter) => return counter.clone(),
             Progress::Derived(derived) => Counter::new(*derived.get()),
@@ -1229,5 +1229,17 @@ mod tests {
         following.set_value(5);
         assert!(!read.load(Ordering::Relaxed));
         assert_eq!(render(&following, 20), render(&bar(5, BarStyle::Solid), 20));
+    }
+
+    #[test]
+    fn start_continues_from_the_derived_value() {
+        use crate::utils::shared::Shared;
+
+        let mut following = bar(0, BarStyle::Solid).source(Shared::new(40));
+        following.start(|_| ());
+        assert_eq!(
+            render(&following, 20),
+            render(&bar(40, BarStyle::Solid), 20)
+        );
     }
 }
