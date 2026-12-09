@@ -28,10 +28,12 @@
 //!
 //! A [`Derived<T>`] is a read-only value computed from others, with [`Shared::map`],
 //! [`Derived::map`] or [`map2`](Derived::map2). It is computed when read, and only if a source
-//! changed since the last time: use one when a value is computed once for several views.
+//! changed since the last time. Use one when a value is computed once for several views, or
+//! give one to a view that follows it, such as [`TextView::live`](crate::views::TextView::live):
 //!
 //! ```rust
 //! use cursive_core::utils::shared::Shared;
+//! use cursive_core::views::{LinearLayout, TextView};
 //!
 //! #[derive(Clone, Default)]
 //! struct Stats {
@@ -40,15 +42,19 @@
 //! }
 //!
 //! let stats = Shared::new(Stats::default());
-//! let status = stats.map(|s| format!("Copying {}", s.current));
+//! let dashboard = LinearLayout::vertical()
+//!     .child(TextView::live(
+//!         stats.map(|s| format!("Copying {}", s.current)),
+//!     ))
+//!     .child(TextView::live(
+//!         stats.map(|s| format!("{} files copied", s.done)),
+//!     ));
 //!
 //! // In a worker thread:
 //! stats.update(|s| {
 //!     s.done += 1;
 //!     s.current = String::from("b.txt");
 //! });
-//!
-//! assert_eq!(*status.get(), "Copying b.txt");
 //! ```
 //!
 //! # How it works
@@ -387,10 +393,9 @@ impl<T: Send + Sync + 'static> Shared<T> {
     /// Views following it show the new value at the next refresh, which this triggers (see the
     /// [module documentation](self)).
     pub fn set(&self, value: T) {
-        let value = Arc::new(value);
         let mut state = self.root.lock();
         // Dropping the old value can wait until the lock is released.
-        let _old = std::mem::replace(&mut state.value, value);
+        let _old = std::mem::replace(&mut state.value, Arc::new(value));
         let subscribers = state.bump();
         drop(state);
         notify(subscribers);
@@ -412,6 +417,19 @@ impl<T: Send + Sync + 'static> Shared<T> {
         drop(state);
         notify(subscribers);
         output
+    }
+
+    /// Replaces the value without refreshing the screen.
+    ///
+    /// For a view writing, during layout, the content it is about to show: notifying would only
+    /// refresh the screen again, and again if the content changes at every refresh. Other views
+    /// showing the value, laid out earlier in the same refresh, show it at the next one.
+    ///
+    /// Subscriptions stay, for the next change.
+    pub(crate) fn replace_quietly(&self, value: Arc<T>) {
+        let mut state = self.root.lock();
+        let _old = std::mem::replace(&mut state.value, value);
+        state.version = Version::next();
     }
 
     /// Returns a value computed from this one by `f`.
