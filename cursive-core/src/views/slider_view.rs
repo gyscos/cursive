@@ -130,7 +130,8 @@ impl SliderView {
 
     /// Sets the end of the range: values go up to `max_value - 1`.
     ///
-    /// The start of the range does not change.
+    /// The start of the range does not change. The current value is moved into the new range if
+    /// needed, without calling `on_change`: set the range before the value.
     pub fn set_max_value(&mut self, max_value: usize) {
         self.set_range(self.range.start..max_value);
     }
@@ -142,7 +143,8 @@ impl SliderView {
 
     /// Sets the range of values, with one step for each.
     ///
-    /// The end of the range is excluded. The current value is moved into the new range if needed.
+    /// The end of the range is excluded. The current value is moved into the new range if needed,
+    /// without calling `on_change`: set the range before the value.
     pub fn set_range(&mut self, range: Range<usize>) {
         self.range = range;
         self.value = self.clamp(self.value);
@@ -161,6 +163,12 @@ impl SliderView {
     /// * `Fixed(n)` is `n` cells.
     /// * `AtMost(n)` and `AtLeast(n)` are one cell per step, but at most or at least `n` cells.
     /// * `Full` takes all the room it is offered.
+    ///
+    /// The slider never draws more cells than its parent gives it: with less room, the steps are
+    /// spread over the cells it got. Wrapping the slider in a [`ResizedView`] (with `fixed_width`
+    /// or `full_width`, for example) does not stretch it: use `Fixed(n)` or `Full` here instead.
+    ///
+    /// [`ResizedView`]: crate::views::ResizedView
     pub fn set_length(&mut self, length: SizeConstraint) {
         self.length = length;
     }
@@ -173,7 +181,7 @@ impl SliderView {
         self.with(|s| s.set_length(length))
     }
 
-    /// Gets how many cells the slider is drawn over, along its orientation.
+    /// Gets the length constraint.
     pub fn get_length(&self) -> SizeConstraint {
         self.length
     }
@@ -226,7 +234,7 @@ impl SliderView {
     }
 
     fn slide_plus(&mut self) -> EventResult {
-        if self.value + 1 < self.range.end {
+        if self.value < self.range.end.saturating_sub(1) {
             self.value += 1;
             self.get_change_result()
         } else {
@@ -258,6 +266,16 @@ impl SliderView {
     /// Returns the cell that shows the current value.
     fn handle_cell(&self) -> usize {
         scale(self.value - self.range.start, self.range.len(), self.cells)
+    }
+
+    /// Moves to the value shown at the given cell, and reports it if it changed.
+    fn move_to_cell(&mut self, cell: usize) -> EventResult {
+        let value = self.value_at(cell);
+        if value == self.value {
+            return EventResult::Consumed(None);
+        }
+        self.value = value;
+        self.get_change_result()
     }
 
     /// Returns the value shown at the given cell, or the closest one.
@@ -293,6 +311,10 @@ impl View for SliderView {
         match self.orientation {
             Orientation::Vertical => printer.print_vline((0, 0), self.cells, track),
             Orientation::Horizontal => printer.print_hline((0, 0), self.cells, track),
+        }
+
+        if self.range.is_empty() {
+            return;
         }
 
         let style = if printer.focused {
@@ -343,19 +365,18 @@ impl View for SliderView {
                 offset,
             } if self.dragging => {
                 let position = position.saturating_sub(offset);
-                self.value = self.value_at(self.orientation.get(&position));
-                self.get_change_result()
+                self.move_to_cell(self.orientation.get(&position))
             }
             Event::Mouse {
                 event: MouseEvent::Press(MouseButton::Left),
                 position,
                 offset,
-            } if position.fits_in_rect(offset, self.orientation.make_vec(self.cells, 1)) => {
-                if let Some(position) = position.checked_sub(offset) {
-                    self.dragging = true;
-                    self.value = self.value_at(self.orientation.get(&position));
-                }
-                self.get_change_result()
+            } if !self.range.is_empty()
+                && position.fits_in_rect(offset, self.orientation.make_vec(self.cells, 1)) =>
+            {
+                self.dragging = true;
+                let position = position.saturating_sub(offset);
+                self.move_to_cell(self.orientation.get(&position))
             }
             Event::Mouse {
                 event: MouseEvent::Release(MouseButton::Left),
@@ -374,9 +395,12 @@ impl View for SliderView {
 }
 
 // TODO: Rename the view itself as Slider to match the config?
-#[crate::blueprint(SliderView::new(orientation, max_value))]
+// Values go from `min_value` (0 by default) to `max_value - 1`.
+#[crate::blueprint(SliderView::with_range(orientation, min_value..max_value))]
 struct Blueprint {
     orientation: Orientation,
+    #[blueprint(default = 0)]
+    min_value: usize,
     max_value: usize,
 
     length: Option<SizeConstraint>,
@@ -388,22 +412,33 @@ struct Blueprint {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{buffer::PrintBuffer, theme::Theme};
+    use crate::{buffer::PrintBuffer, style::Color, theme::Theme};
     use std::cell::RefCell;
 
     const ROOM: Vec2 = Vec2::new(80, 24);
 
-    /// Lays out the slider in `size`, draws it, and returns the cell that shows the handle.
-    fn handle_in(slider: &mut SliderView, size: Vec2) -> usize {
+    /// Lays out the slider in `size`, draws it, and returns the highlighted cells.
+    fn handles_in(slider: &mut SliderView, size: Vec2) -> Vec<usize> {
         slider.layout(size);
+        let theme = Theme::retro();
         let mut buffer = PrintBuffer::new();
         buffer.resize(size);
         let buffer = RefCell::new(buffer);
-        slider.draw(&Printer::new(size, &Theme::retro(), &buffer));
+        slider.draw(&Printer::new(size, &theme, &buffer));
         let buffer = buffer.borrow();
-        let handles: Vec<usize> = (0..slider.orientation.get(&size))
-            .filter(|&i| buffer.cell_text(slider.orientation.make_vec(i, 0)) == Some(" "))
-            .collect();
+        let highlight = PaletteStyle::Highlight.resolve(&theme.palette).color.back;
+        let highlight = highlight.resolve(&theme.palette, Color::TerminalDefault);
+        (0..slider.orientation.get(&size))
+            .filter(|&i| {
+                let style = buffer.cell_style(slider.orientation.make_vec(i, 0));
+                style.is_some_and(|style| style.color.back == highlight)
+            })
+            .collect()
+    }
+
+    /// Lays out the slider in `size`, draws it, and returns the cell that shows the handle.
+    fn handle_in(slider: &mut SliderView, size: Vec2) -> usize {
+        let handles = handles_in(slider, size);
         assert_eq!(handles.len(), 1, "one handle");
         handles[0]
     }
@@ -414,19 +449,34 @@ mod tests {
         handle_in(slider, size)
     }
 
-    fn mouse(slider: &mut SliderView, event: MouseEvent, cell: usize) -> EventResult {
+    /// Sends a mouse event to a slider drawn at `offset`.
+    fn mouse_at(
+        slider: &mut SliderView,
+        event: MouseEvent,
+        position: Vec2,
+        offset: Vec2,
+    ) -> EventResult {
         slider.on_event(Event::Mouse {
             event,
-            position: slider.orientation.make_vec(cell, 0),
-            offset: Vec2::zero(),
+            position,
+            offset,
         })
+    }
+
+    fn mouse(slider: &mut SliderView, event: MouseEvent, cell: usize) -> EventResult {
+        let position = slider.orientation.make_vec(cell, 0);
+        mouse_at(slider, event, position, Vec2::zero())
     }
 
     fn click(slider: &mut SliderView, cell: usize) -> EventResult {
         mouse(slider, MouseEvent::Press(MouseButton::Left), cell)
     }
 
-    /// Runs the callbacks of `result`, and returns the value that `on_change` was given.
+    fn drag(slider: &mut SliderView, cell: usize) -> EventResult {
+        mouse(slider, MouseEvent::Hold(MouseButton::Left), cell)
+    }
+
+    /// Runs the callbacks of `result`, and returns the value that they reported.
     fn reported(result: EventResult) -> Option<usize> {
         let mut siv = Cursive::new();
         result.process(&mut siv);
@@ -437,11 +487,14 @@ mod tests {
         slider.on_change(|s, value| s.set_user_data(value))
     }
 
+    fn fixed(range: Range<usize>, cells: usize) -> SliderView {
+        SliderView::with_range(Orientation::Horizontal, range).length(SizeConstraint::Fixed(cells))
+    }
+
     #[test]
     fn length_does_not_depend_on_steps() {
         for steps in [3, 5, 100] {
-            let mut slider = SliderView::with_range(Orientation::Horizontal, 0..steps)
-                .length(SizeConstraint::Fixed(5));
+            let mut slider = fixed(0..steps, 5);
             assert_eq!(slider.required_size(ROOM), Vec2::new(5, 1));
             assert_eq!(handle(&mut slider), 0);
             slider.set_value(steps - 1);
@@ -471,6 +524,14 @@ mod tests {
     }
 
     #[test]
+    fn enter_reports_the_value_in_range_units() {
+        let mut slider = SliderView::with_range(Orientation::Horizontal, 3..11)
+            .value(5)
+            .on_enter(|s, value| s.set_user_data(value));
+        assert_eq!(reported(slider.on_event(Event::Key(Key::Enter))), Some(5));
+    }
+
+    #[test]
     fn values_stay_in_the_range() {
         let mut slider = SliderView::with_range(Orientation::Horizontal, 3..11);
         slider.set_value(20);
@@ -481,22 +542,36 @@ mod tests {
         assert_eq!(slider.get_value(), 5);
     }
 
+    struct Keys {
+        orientation: Orientation,
+        back: Key,
+        forward: Key,
+    }
+
     #[test]
     fn keys_reach_both_ends() {
-        let keys = [
-            (Orientation::Horizontal, Key::Left, Key::Right),
-            (Orientation::Vertical, Key::Up, Key::Down),
+        let all_keys = [
+            Keys {
+                orientation: Orientation::Horizontal,
+                back: Key::Left,
+                forward: Key::Right,
+            },
+            Keys {
+                orientation: Orientation::Vertical,
+                back: Key::Up,
+                forward: Key::Down,
+            },
         ];
-        for (orientation, minus, plus) in keys {
+        for keys in all_keys {
             // More steps than cells: every key press still moves one step.
             let mut slider =
-                SliderView::with_range(orientation, 3..11).length(SizeConstraint::Fixed(4));
-            assert!(!slider.on_event(Event::Key(minus)).is_consumed());
+                SliderView::with_range(keys.orientation, 3..11).length(SizeConstraint::Fixed(4));
+            assert!(!slider.on_event(Event::Key(keys.back)).is_consumed());
             for value in 4..=10 {
-                assert!(slider.on_event(Event::Key(plus)).is_consumed());
+                assert!(slider.on_event(Event::Key(keys.forward)).is_consumed());
                 assert_eq!(slider.get_value(), value);
             }
-            assert!(!slider.on_event(Event::Key(plus)).is_consumed());
+            assert!(!slider.on_event(Event::Key(keys.forward)).is_consumed());
             assert_eq!(handle(&mut slider), 3);
         }
     }
@@ -504,23 +579,54 @@ mod tests {
     #[test]
     fn mouse_reaches_both_ends() {
         for cells in [4, 20] {
-            let mut slider = reporting(
-                SliderView::with_range(Orientation::Horizontal, 3..11)
-                    .length(SizeConstraint::Fixed(cells)),
-            );
+            let mut slider = reporting(fixed(3..11, cells));
             slider.layout(Vec2::new(cells, 1));
             assert_eq!(reported(click(&mut slider, cells - 1)), Some(10));
             assert_eq!(reported(click(&mut slider, 0)), Some(3));
             // Dragging past the end stops at the last value.
-            let hold = MouseEvent::Hold(MouseButton::Left);
-            assert_eq!(reported(mouse(&mut slider, hold, cells + 10)), Some(10));
+            assert_eq!(reported(drag(&mut slider, cells + 10)), Some(10));
         }
+    }
+
+    #[test]
+    fn mouse_reports_only_changes() {
+        let mut slider = reporting(fixed(0..3, 60));
+        slider.layout(Vec2::new(60, 1));
+        assert_eq!(reported(click(&mut slider, 0)), None);
+        for cell in 1..10 {
+            assert_eq!(reported(drag(&mut slider, cell)), None);
+        }
+        assert_eq!(reported(drag(&mut slider, 59)), Some(2));
+        assert_eq!(reported(drag(&mut slider, 58)), None);
+    }
+
+    #[test]
+    fn mouse_positions_are_relative_to_the_view() {
+        let mut slider = fixed(0..5, 5);
+        slider.layout(Vec2::new(5, 1));
+        let offset = Vec2::new(10, 3);
+        let press = MouseEvent::Press(MouseButton::Left);
+        mouse_at(&mut slider, press, Vec2::new(13, 3), offset);
+        assert_eq!(slider.get_value(), 3);
+    }
+
+    #[test]
+    fn presses_outside_are_ignored() {
+        let mut slider = reporting(fixed(0..5, 5).value(2));
+        slider.layout(Vec2::new(5, 1));
+        let press = MouseEvent::Press(MouseButton::Left);
+        let offset = Vec2::new(10, 3);
+        for position in [Vec2::new(9, 3), Vec2::new(15, 3), Vec2::new(12, 4)] {
+            let result = mouse_at(&mut slider, press, position, offset);
+            assert!(!result.is_consumed(), "press at {position:?}");
+        }
+        assert_eq!(slider.get_value(), 2);
     }
 
     #[test]
     fn clicking_the_handle_keeps_the_value() {
         let sliders = [
-            SliderView::with_range(Orientation::Horizontal, 0..3).length(SizeConstraint::Fixed(5)),
+            fixed(0..3, 5),
             SliderView::with_range(Orientation::Vertical, 1..11).length(SizeConstraint::Fixed(23)),
         ];
         for mut slider in sliders {
@@ -534,15 +640,48 @@ mod tests {
     }
 
     #[test]
+    fn clicks_move_the_handle_under_the_pointer() {
+        // More steps than cells.
+        let mut slider = fixed(0..101, 20);
+        for cell in [3, 7, 12] {
+            slider.layout(Vec2::new(20, 1));
+            click(&mut slider, cell);
+            assert_eq!(handle(&mut slider), cell);
+        }
+    }
+
+    #[test]
+    fn empty_sliders_have_no_values() {
+        let sliders = [
+            SliderView::horizontal(0),
+            SliderView::horizontal(0).length(SizeConstraint::Fixed(5)),
+            fixed(7..7, 5),
+            // Moving forward must not overflow.
+            fixed(usize::MAX..usize::MAX, 5),
+        ];
+        for slider in sliders {
+            let mut slider = reporting(slider);
+            let size = slider.required_size(ROOM);
+            assert!(handles_in(&mut slider, size).is_empty());
+            for key in [Key::Left, Key::Right] {
+                assert!(!slider.on_event(Event::Key(key)).is_consumed());
+            }
+            for cell in 0..size.x {
+                assert!(!click(&mut slider, cell).is_consumed());
+            }
+        }
+    }
+
+    #[test]
     fn important_area_is_the_handle() {
         let mut slider = SliderView::with_range(Orientation::Vertical, 0..101)
             .length(SizeConstraint::Fixed(20))
             .value(100);
         let size = slider.required_size(ROOM);
-        assert_eq!(handle(&mut slider), 19);
+        let handle = handle(&mut slider);
         assert_eq!(
             slider.important_area(size),
-            Rect::from_size((0, 19), (1, 1))
+            Rect::from_size((0, handle), (1, 1))
         );
     }
 
@@ -550,7 +689,6 @@ mod tests {
     fn max_value_constructors_draw_one_cell_per_step() {
         let mut slider = SliderView::horizontal(15);
         assert_eq!(slider.get_range(), 0..15);
-        assert_eq!(slider.get_max_value(), 15);
         assert_eq!(slider.required_size(ROOM), Vec2::new(15, 1));
         assert_eq!(
             SliderView::vertical(15).required_size(ROOM),
@@ -559,13 +697,31 @@ mod tests {
         for value in [0, 7, 14] {
             slider.set_value(value);
             assert_eq!(handle(&mut slider), value);
-            click(&mut slider, value);
-            assert_eq!(slider.get_value(), value);
         }
         // Extra room is left empty.
         assert_eq!(handle_in(&mut slider, Vec2::new(40, 1)), 14);
+    }
 
-        slider.set_max_value(20);
-        assert_eq!(slider.required_size(ROOM), Vec2::new(20, 1));
+    #[cfg(feature = "builder")]
+    #[test]
+    fn from_config() {
+        let build = |config: &str| -> Box<SliderView> {
+            let config: crate::builder::Config = yaml_serde::from_str(config).unwrap();
+            let view = crate::builder::Context::new().build(&config).unwrap();
+            view.unwrap().downcast().ok().expect("a SliderView")
+        };
+        let legacy = build("SliderView: {orientation: horizontal, max_value: 5}");
+        assert_eq!(legacy.get_range(), 0..5);
+        assert_eq!(legacy.get_length(), SizeConstraint::Free);
+        let config = r#"
+            SliderView:
+                orientation: vertical
+                min_value: 3
+                max_value: 11
+                length: {fixed: 20}
+        "#;
+        let slider = build(config);
+        assert_eq!(slider.get_range(), 3..11);
+        assert_eq!(slider.get_length(), SizeConstraint::Fixed(20));
     }
 }

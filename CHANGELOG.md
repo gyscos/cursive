@@ -5,8 +5,10 @@
 - `SliderView` no longer has to be drawn one cell per step: `SliderView::length` takes a
   `SizeConstraint` (`Fixed(n)`, `Full`...), and spreads the steps evenly over the cells. With more
   steps than cells, the arrow keys still move one step at a time and a click picks the closest
-  value. Add `SliderView::with_range` for values in a range such as `3..11`, with `set_range` and
-  `get_range`, and `length` in the slider blueprint. `SliderView::important_area` is now the handle.
+  value. Also `length` in the slider blueprint.
+- Add `SliderView::with_range` for values in a range such as `3..11`, with `set_range` and
+  `get_range`, and `min_value` in the slider blueprint.
+- Blueprint constructors can use range expressions, such as `min_value..max_value`.
 - `Dialog` can put its buttons in a column to the right of the content, with
   `Dialog::button_orientation(Orientation::Vertical)` (also `button_orientation` in blueprints).
   Add `set_button_orientation` and `get_button_orientation`, and `v_align` and `get_v_align` to
@@ -47,6 +49,8 @@
 
 - `SliderView::set_value` and `set_max_value` keep the value in the range, and a slider given less
   room than it asked for spreads its steps over the cells it got instead of being cut off.
+- `SliderView::important_area` is now the handle: a scroll view around a slider follows the handle.
+- `SliderView` only calls `on_change` on clicks and drags that change the value.
 - `MouseEvent::grabs_focus` is now false for wheel events: containers that use it to focus the
   child under the pointer no longer do so on a wheel.
 - `reexports::ansi_parser` was removed, since the `ansi` feature no longer uses `ansi-parser`.
