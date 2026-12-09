@@ -82,6 +82,10 @@ name = "ansi"
 required-features = ["ansi"]
 
 [[example]]
+name = "markdown"
+required-features = ["markdown"]
+
+[[example]]
 name = "colored_text"
 required-features = ["ansi", "crossterm-backend"]
 

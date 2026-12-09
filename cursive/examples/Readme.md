@@ -75,6 +75,10 @@ This example uses a `TextArea`, where the user can input a block of text.
 
 This example prints a text with markup decorations.
 
+## [`markdown`](./markdown.rs)
+
+This example renders Markdown text in a `TextView`.
+
 ## [`theme`](./theme.rs)
 
 This loads a theme file at runtime to change default colors.
