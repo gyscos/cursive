@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `Dialog` can put its buttons in a column to the right of the content, with
+  `Dialog::button_orientation(Orientation::Vertical)` (also `button_orientation` in blueprints).
+  Add `set_button_orientation` and `get_button_orientation`, and `v_align` and `get_v_align` to
+  align that column.
 - Improve Markdown rendering: headings are bold, quotes are italic with `> ` on each line, lists
   show their bullets and numbers, and links show their URL after their text. Blocks are separated by
   a blank line, the output no longer starts or ends with blank lines, and lines in a paragraph are

@@ -1,7 +1,7 @@
 use crate::{
     Cursive, Printer, Vec2, With,
     align::*,
-    direction::{Absolute, Direction, Relative},
+    direction::{Absolute, Direction, Orientation, Relative},
     event::{AnyCb, Event, EventResult, Key, WheelPosition},
     rect::Rect,
     style::PaletteStyle,
@@ -79,7 +79,42 @@ impl ChildButton {
     }
 }
 
-/// Popup-like view with a main content, and optional buttons under it.
+/// Keys and directions that move focus between the content and the buttons.
+struct Navigation {
+    /// Side of the content where the buttons are.
+    buttons_side: Absolute,
+    /// Moves focus from the content to the buttons.
+    to_buttons: Key,
+    /// Moves focus from the buttons back to the content.
+    to_content: Key,
+    /// Focuses the previous button.
+    previous: Key,
+    /// Focuses the next button.
+    next: Key,
+}
+
+impl Navigation {
+    fn new(button_orientation: Orientation) -> Self {
+        match button_orientation {
+            Orientation::Horizontal => Navigation {
+                buttons_side: Absolute::Down,
+                to_buttons: Key::Down,
+                to_content: Key::Up,
+                previous: Key::Left,
+                next: Key::Right,
+            },
+            Orientation::Vertical => Navigation {
+                buttons_side: Absolute::Right,
+                to_buttons: Key::Right,
+                to_content: Key::Left,
+                previous: Key::Up,
+                next: Key::Down,
+            },
+        }
+    }
+}
+
+/// Popup-like view with a main content, and optional buttons under it or to its right.
 ///
 /// # Examples
 ///
@@ -100,9 +135,12 @@ pub struct Dialog {
     // The actual inner view.
     content: LastSizeView<BoxedView>,
 
-    // Optional list of buttons under the main view.
+    // Optional list of buttons, under or to the right of the main view.
     // Include the top-left corner.
     buttons: Vec<ChildButton>,
+
+    // `Horizontal` for a row of buttons under the content, `Vertical` for a column to its right.
+    button_orientation: Orientation,
 
     // Padding around the inner view.
     padding: Margins,
@@ -138,6 +176,7 @@ impl Dialog {
         Dialog {
             content: LastSizeView::new(BoxedView::boxed(view)),
             buttons: Vec::new(),
+            button_orientation: Orientation::Horizontal,
             title: StyledString::new(),
             title_position: HAlign::Center,
             title_delimiters: true,
@@ -313,7 +352,8 @@ impl Dialog {
 
     /// Sets the horizontal alignment for the buttons, if any.
     ///
-    /// Only works if the buttons are as a row at the bottom of the dialog.
+    /// Only works if the buttons are as a row under the content, which is the default
+    /// [`button_orientation`](Self::button_orientation).
     #[must_use]
     pub fn h_align(mut self, h: HAlign) -> Self {
         self.align.h = h;
@@ -326,19 +366,58 @@ impl Dialog {
         self.align.h
     }
 
-    /*
-     * Commented out because currently un-implemented.
-     *
     /// Sets the vertical alignment for the buttons, if any.
     ///
-    /// Only works if the buttons are as a column to the right of the dialog.
+    /// Only works if the buttons are as a column to the right of the content, with
+    /// [`button_orientation(Orientation::Vertical)`](Self::button_orientation).
     #[must_use]
     pub fn v_align(mut self, v: VAlign) -> Self {
         self.align.v = v;
 
         self
     }
-    */
+
+    /// Gets the vertical alignment for the buttons.
+    pub fn get_v_align(&self) -> VAlign {
+        self.align.v
+    }
+
+    /// Sets how the buttons are laid out.
+    ///
+    /// `Horizontal`, the default, puts them in a row under the content. `Vertical` puts them in a
+    /// column to the right of the content, all as wide as the widest one.
+    ///
+    /// Chainable variant.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cursive_core::direction::Orientation;
+    /// use cursive_core::views::{Dialog, TextView};
+    ///
+    /// let dialog = Dialog::around(TextView::new("Save the changes?"))
+    ///     .button("Save", |s| s.quit())
+    ///     .button("Discard", |s| s.quit())
+    ///     .button_orientation(Orientation::Vertical);
+    /// ```
+    #[must_use]
+    pub fn button_orientation(self, orientation: Orientation) -> Self {
+        self.with(|s| s.set_button_orientation(orientation))
+    }
+
+    /// Sets how the buttons are laid out.
+    ///
+    /// `Horizontal`, the default, puts them in a row under the content. `Vertical` puts them in a
+    /// column to the right of the content, all as wide as the widest one.
+    pub fn set_button_orientation(&mut self, orientation: Orientation) {
+        self.button_orientation = orientation;
+        self.invalidate();
+    }
+
+    /// Gets how the buttons are laid out.
+    pub fn get_button_orientation(&self) -> Orientation {
+        self.button_orientation
+    }
 
     /// Shortcut method to add a button that will dismiss the dialog.
     ///
@@ -574,8 +653,10 @@ impl Dialog {
                     EventResult::Ignored
                 } else {
                     match event {
-                        Event::Key(Key::Down) | Event::Key(Key::Tab) => {
-                            // Default to leftmost button when going down.
+                        Event::Key(key)
+                            if key == Key::Tab || key == self.navigation().to_buttons =>
+                        {
+                            // Start from the first button.
                             self.focus = DialogFocus::Button(0);
 
                             // Return the content's FocusLost trigger, but also make sure it is
@@ -598,12 +679,15 @@ impl Dialog {
                 .button
                 .on_event(event.relativized(*button.offset.lock()))
         };
+        let navigation = self.navigation();
         match result {
             EventResult::Ignored => {
                 match event {
-                    // Up goes back to the content
-                    Event::Key(Key::Up) => {
-                        if let Ok(res) = self.content.take_focus(Direction::down()) {
+                    Event::Key(key) if key == navigation.to_content => {
+                        if let Ok(res) = self
+                            .content
+                            .take_focus(Direction::Abs(navigation.buttons_side))
+                        {
                             self.focus = DialogFocus::Content;
                             res
                         } else {
@@ -642,12 +726,13 @@ impl Dialog {
                         }
                         EventResult::Consumed(None)
                     }
-                    // Left and Right move to other buttons
-                    Event::Key(Key::Right) if button_id + 1 < self.buttons.len() => {
+                    Event::Key(key)
+                        if key == navigation.next && button_id + 1 < self.buttons.len() =>
+                    {
                         self.focus = DialogFocus::Button(button_id + 1);
                         EventResult::Consumed(None)
                     }
-                    Event::Key(Key::Left) if button_id > 0 => {
+                    Event::Key(key) if key == navigation.previous && button_id > 0 => {
                         self.focus = DialogFocus::Button(button_id - 1);
                         EventResult::Consumed(None)
                     }
@@ -658,35 +743,96 @@ impl Dialog {
         }
     }
 
-    fn draw_buttons(&self, printer: &Printer) -> Option<usize> {
-        let mut buttons_height = 0;
-        // Current horizontal position of the next button we'll draw.
+    fn navigation(&self) -> Navigation {
+        Navigation::new(self.button_orientation)
+    }
 
-        // Sum of the sizes + len-1 for margins
-        let width = self
+    /// Does focus coming from `source` start on the buttons, rather than on the content?
+    ///
+    /// It does when it comes from the side of the buttons, from the right, where the buttons end,
+    /// or backward.
+    fn is_buttons_first(&self, source: Direction) -> bool {
+        match source {
+            Direction::Rel(Relative::Back) | Direction::Abs(Absolute::Right) => true,
+            Direction::Abs(side) => side == self.navigation().buttons_side,
+            Direction::Rel(Relative::Front) => false,
+        }
+    }
+
+    /// Blank cells between two buttons.
+    fn buttons_gap(&self) -> usize {
+        match self.button_orientation {
+            Orientation::Horizontal => 1,
+            // Buttons on separate lines are already apart.
+            Orientation::Vertical => 0,
+        }
+    }
+
+    /// Blank cells between the content and the buttons.
+    fn content_gap(&self) -> usize {
+        match self.button_orientation {
+            Orientation::Horizontal => 1,
+            // Cells are about twice as tall as they are wide.
+            Orientation::Vertical => 2,
+        }
+    }
+
+    /// Size of the laid-out buttons across their orientation.
+    fn buttons_thickness(&self) -> usize {
+        let across = self.button_orientation.swap();
+        self.buttons
+            .iter()
+            .map(|button| across.get(&button.button.size))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Room that the laid-out buttons take after the content, across their orientation.
+    fn buttons_room(&self) -> usize {
+        if self.buttons.is_empty() {
+            0
+        } else {
+            self.buttons_thickness() + self.content_gap()
+        }
+    }
+
+    /// Returns the offset of the buttons along their orientation, to align `length` cells in
+    /// `available` cells.
+    fn buttons_offset(&self, length: usize, available: usize) -> usize {
+        match self.button_orientation {
+            Orientation::Horizontal => self.align.h.get_offset(length, available),
+            Orientation::Vertical => self.align.v.get_offset(length, available),
+        }
+    }
+
+    /// Draws the buttons, and returns the room they take after the content, across their
+    /// orientation.
+    fn draw_buttons(&self, printer: &Printer) -> Option<usize> {
+        let orientation = self.button_orientation;
+        let across = orientation.swap();
+        let overhead = self.padding + self.borders;
+
+        // Sum of the sizes, plus the gaps between buttons.
+        let length = self
             .buttons
             .iter()
-            .map(|button| button.button.size.x)
+            .map(|button| orientation.get(&button.button.size))
             .sum::<usize>()
-            + self.buttons.len().saturating_sub(1);
-        let overhead = self.padding + self.borders;
-        if printer.size.x < overhead.horizontal() {
-            return None;
-        }
-        let mut offset = overhead.left
-            + self
-                .align
-                .h
-                .get_offset(width, printer.size.x - overhead.horizontal());
+            + self.buttons.len().saturating_sub(1) * self.buttons_gap();
+        let available = orientation
+            .get(&printer.size)
+            .checked_sub(orientation.get(&overhead.combined()))?;
+        let mut offset =
+            orientation.get(&overhead.top_left()) + self.buttons_offset(length, available);
 
-        let overhead_bottom = self.padding.bottom + self.borders.bottom + 1;
-
-        let y = printer.size.y.checked_sub(overhead_bottom)?;
+        // The buttons end where the padding starts.
+        let start = across
+            .get(&printer.size)
+            .checked_sub(across.get(&overhead.bot_right()) + self.buttons_thickness())?;
 
         for (i, button) in self.buttons.iter().enumerate() {
             let size = button.button.size;
-            // Add some special effect to the focused button
-            let position = Vec2::new(offset, y);
+            let position = Vec2::from_major_minor(orientation, offset, start);
             *button.offset.lock() = position;
             button.button.draw(
                 &printer
@@ -694,19 +840,18 @@ impl Dialog {
                     .cropped(size)
                     .focused(self.focus == DialogFocus::Button(i)),
             );
-            // Keep 1 blank between two buttons
-            offset += size.x + 1;
-            // Also keep 1 blank above the buttons
-            buttons_height = max(buttons_height, size.y + 1);
+            offset += orientation.get(&size) + self.buttons_gap();
         }
 
-        Some(buttons_height)
+        Some(self.buttons_room())
     }
 
-    fn draw_content(&self, printer: &Printer, buttons_height: usize) {
+    /// Draws the content, in the room that `buttons_room` cells of buttons leave.
+    fn draw_content(&self, printer: &Printer, buttons_room: usize) {
         // What do we have left?
-        let taken =
-            Vec2::new(0, buttons_height) + self.borders.combined() + self.padding.combined();
+        let taken = Vec2::from_major_minor(self.button_orientation.swap(), buttons_room, 0)
+            + self.borders.combined()
+            + self.padding.combined();
 
         let inner_size = match printer.size.checked_sub(taken) {
             Some(s) => s,
@@ -847,6 +992,7 @@ impl View for Dialog {
             crate::view::layout_key_seed::<Self>(),
             &(
                 self.content.layout_key(),
+                self.button_orientation,
                 self.padding,
                 self.borders,
                 self.title.width(),
@@ -858,13 +1004,12 @@ impl View for Dialog {
     }
 
     fn draw(&self, printer: &Printer) {
-        // This will be the buttons_height used by the buttons.
-        let buttons_height = match self.draw_buttons(printer) {
-            Some(height) => height,
+        let buttons_room = match self.draw_buttons(printer) {
+            Some(room) => room,
             None => return,
         };
 
-        self.draw_content(printer, buttons_height);
+        self.draw_content(printer, buttons_room);
 
         // Print the borders
         printer.print_box(Vec2::new(0, 0), printer.size, false);
@@ -873,23 +1018,26 @@ impl View for Dialog {
     }
 
     fn required_size(&mut self, req: Vec2) -> Vec2 {
+        let orientation = self.button_orientation;
+        let across = orientation.swap();
+
         // Padding and borders are not available for kids.
         let nomans_land = self.padding.combined() + self.borders.combined();
 
         // Buttons are not flexible, so their size doesn't depend on ours.
-        let mut buttons_size = Vec2::new(0, 0);
-
-        // Start with the inter-button space.
-        buttons_size.x += self.buttons.len().saturating_sub(1);
-
-        for button in &mut self.buttons {
-            let s = button.button.view.required_size(req);
-            buttons_size.x += s.x;
-            buttons_size.y = max(buttons_size.y, s.y + 1);
+        let mut buttons_size = orientation.stack(
+            self.buttons
+                .iter_mut()
+                .map(|button| button.button.view.required_size(req)),
+        );
+        if !self.buttons.is_empty() {
+            // Add the gaps between buttons, and between the content and the buttons.
+            *buttons_size.get_mut(orientation) += (self.buttons.len() - 1) * self.buttons_gap();
+            *buttons_size.get_mut(across) += self.content_gap();
         }
 
-        // We also remove one row for the buttons.
-        let taken = nomans_land + Vec2::new(0, buttons_size.y);
+        // The content does not get the room that the buttons take across their orientation.
+        let taken = nomans_land + buttons_size.with_axis(orientation, 0);
 
         let content_req = match req.checked_sub(taken) {
             Some(r) => r,
@@ -899,13 +1047,9 @@ impl View for Dialog {
 
         let content_size = self.content.required_size(content_req);
 
-        // On the Y axis, we add buttons and content.
-        // On the X axis, we take the max.
-        let mut inner_size = Vec2::new(
-            max(content_size.x, buttons_size.x),
-            content_size.y + buttons_size.y,
-        ) + self.padding.combined()
-            + self.borders.combined();
+        // Across the buttons, we add buttons and content.
+        // Along them, we take the max.
+        let mut inner_size = across.stack([content_size, buttons_size].into_iter()) + nomans_land;
 
         if !self.title.is_empty() {
             // If we have a title, we have to fit it too!
@@ -916,26 +1060,35 @@ impl View for Dialog {
     }
 
     fn layout(&mut self, mut size: Vec2) {
+        let across = self.button_orientation.swap();
+
         // Padding and borders are taken, sorry.
         // TODO: handle border-less themes?
         let taken = self.borders.combined() + self.padding.combined();
         size = size.saturating_sub(taken);
 
         // Buttons are kings, we give them everything they want.
-        let mut buttons_height = 0;
-        for button in self.buttons.iter_mut().rev() {
-            let size = button.button.required_size(size);
-            buttons_height = max(buttons_height, size.y + 1);
-            button.button.layout(size);
+        // They all get the size of the largest one across their orientation.
+        let sizes: Vec<Vec2> = self
+            .buttons
+            .iter_mut()
+            .map(|button| button.button.required_size(size))
+            .collect();
+        let thickness = sizes
+            .iter()
+            .map(|button_size| across.get(button_size))
+            .max()
+            .unwrap_or(0);
+        for (button, button_size) in self.buttons.iter_mut().zip(sizes) {
+            button
+                .button
+                .layout(button_size.with_axis(across, thickness));
         }
 
         // Poor content will have to make do with what's left.
-        if buttons_height > size.y {
-            buttons_height = size.y;
-        }
-
+        let buttons_room = min(self.buttons_room(), across.get(&size));
         self.content
-            .layout(size.saturating_sub((0, buttons_height)));
+            .layout(size.saturating_sub(Vec2::from_major_minor(across, buttons_room, 0)));
 
         self.invalidated = false;
     }
@@ -956,8 +1109,7 @@ impl View for Dialog {
         let dismiss = self.dismiss_events.contains(&event);
 
         let handled = res.and(match self.focus {
-            // If we are on the content, we can only go down.
-            // TODO: Careful if/when we add buttons elsewhere on the dialog!
+            // If we are on the content, we can only go to the buttons.
             DialogFocus::Content => self.on_event_content(event),
             // If we are on a button, we have more choice
             DialogFocus::Button(i) => self.on_event_button(event, i),
@@ -970,8 +1122,6 @@ impl View for Dialog {
     }
 
     fn take_focus(&mut self, source: Direction) -> Result<EventResult, CannotFocus> {
-        // TODO: This may depend on button position relative to the content?
-        //
         match source {
             Direction::Abs(Absolute::None) => {
                 // Only reject focus if no buttons and no focus-taking content.
@@ -1004,9 +1154,7 @@ impl View for Dialog {
                     }
                 }
             }
-            Direction::Rel(Relative::Front)
-            | Direction::Abs(Absolute::Left)
-            | Direction::Abs(Absolute::Up) => {
+            source if !self.is_buttons_first(source) => {
                 // Forward focus: content, then buttons
                 if let Ok(res) = self.content.take_focus(source) {
                     self.focus = DialogFocus::Content;
@@ -1023,9 +1171,7 @@ impl View for Dialog {
                     Ok(result)
                 }
             }
-            Direction::Rel(Relative::Back)
-            | Direction::Abs(Absolute::Right)
-            | Direction::Abs(Absolute::Down) => {
+            _ => {
                 // Back focus: first buttons, then content
                 if !self.buttons.is_empty() {
                     let mut result = EventResult::consumed();
@@ -1116,6 +1262,7 @@ struct Blueprint {
 
     padding: Option<Margins>,
     focus: Option<DialogFocus>,
+    button_orientation: Option<Orientation>,
 }
 
 /*
@@ -1329,5 +1476,144 @@ mod tests {
                 );
             })
             .expect("scroll");
+    }
+
+    /// Draws `dialog` at its required size, and returns its rows.
+    fn render(dialog: &mut Dialog) -> Vec<String> {
+        let size = dialog.required_size(Vec2::new(80, 24));
+        dialog.layout(size);
+
+        let theme = Theme::retro();
+        let mut buffer = PrintBuffer::new();
+        buffer.resize(size);
+        let buffer = RefCell::new(buffer);
+        dialog.draw(&Printer::new(size, &theme, &buffer));
+
+        let buffer = buffer.borrow();
+        (0..size.y)
+            .map(|y| {
+                (0..size.x)
+                    .map(|x| buffer.cell_text(Vec2::new(x, y)).unwrap_or(" "))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Returns where `text` starts in `rows`.
+    fn find(rows: &[String], text: &str) -> Vec2 {
+        rows.iter()
+            .enumerate()
+            .find_map(|(y, row)| Some(Vec2::new(row.find(text)?, y)))
+            .unwrap_or_else(|| panic!("{text:?} is not in {rows:#?}"))
+    }
+
+    fn vertical_dialog() -> Dialog {
+        Dialog::around(TextView::new("Pick one\nof these\nitems"))
+            .button("Ok", |_| {})
+            .button("Cancel", |_| {})
+            .button_orientation(Orientation::Vertical)
+    }
+
+    #[test]
+    fn vertical_buttons_form_a_column_right_of_the_content() {
+        let rows = render(&mut vertical_dialog());
+
+        let content = find(&rows, "Pick one");
+        let ok = find(&rows, "<Ok>");
+        let cancel = find(&rows, "<Cancel>");
+        assert!(ok.x > content.x + "Pick one".len(), "{rows:#?}");
+        assert_eq!(cancel.y, ok.y + 1, "{rows:#?}");
+        // The labels are centered in one column.
+        assert_eq!(
+            ok.x + "<Ok>".len() / 2,
+            cancel.x + "<Cancel>".len() / 2,
+            "{rows:#?}"
+        );
+    }
+
+    #[test]
+    fn v_align_moves_vertical_buttons() {
+        let rows = render(&mut vertical_dialog());
+        assert_eq!(find(&rows, "<Ok>").y, find(&rows, "Pick one").y);
+
+        let rows = render(&mut vertical_dialog().v_align(VAlign::Bottom));
+        assert_eq!(find(&rows, "<Cancel>").y, find(&rows, "items").y);
+    }
+
+    /// A dialog around a checkbox, which ignores arrow keys, laid out at its required size.
+    fn checkbox_dialog(orientation: Orientation) -> Dialog {
+        use crate::views::Checkbox;
+
+        let mut dialog = Dialog::around(Checkbox::new())
+            .button("Ok", |_| {})
+            .button("Cancel", |_| {})
+            .button_orientation(orientation);
+        let size = dialog.required_size(Vec2::new(80, 24));
+        dialog.layout(size);
+        dialog
+    }
+
+    /// Sends `key` to `dialog`, and returns the new focus.
+    fn press(dialog: &mut Dialog, key: Key) -> DialogFocus {
+        dialog.on_event(Event::Key(key));
+        dialog.focus()
+    }
+
+    #[test]
+    fn arrows_follow_horizontal_buttons() {
+        let mut dialog = checkbox_dialog(Orientation::Horizontal);
+        assert_eq!(press(&mut dialog, Key::Right), DialogFocus::Content);
+        assert_eq!(press(&mut dialog, Key::Down), DialogFocus::Button(0));
+        assert_eq!(press(&mut dialog, Key::Right), DialogFocus::Button(1));
+        assert_eq!(press(&mut dialog, Key::Left), DialogFocus::Button(0));
+        assert_eq!(press(&mut dialog, Key::Up), DialogFocus::Content);
+    }
+
+    #[test]
+    fn arrows_follow_vertical_buttons() {
+        let mut dialog = checkbox_dialog(Orientation::Vertical);
+        // Up and Down stay with the content, as in a list.
+        assert_eq!(press(&mut dialog, Key::Down), DialogFocus::Content);
+        assert_eq!(press(&mut dialog, Key::Right), DialogFocus::Button(0));
+        assert_eq!(press(&mut dialog, Key::Down), DialogFocus::Button(1));
+        assert_eq!(press(&mut dialog, Key::Up), DialogFocus::Button(0));
+        assert_eq!(press(&mut dialog, Key::Left), DialogFocus::Content);
+        assert_eq!(press(&mut dialog, Key::Tab), DialogFocus::Button(0));
+    }
+
+    #[test]
+    fn focus_enters_vertical_dialogs_from_the_buttons_side() {
+        let mut dialog = checkbox_dialog(Orientation::Vertical);
+        dialog.take_focus(Direction::right()).unwrap();
+        assert!(matches!(dialog.focus(), DialogFocus::Button(_)));
+
+        // The content spans the bottom of the dialog: focus coming from below starts there.
+        dialog.take_focus(Direction::down()).unwrap();
+        assert_eq!(dialog.focus(), DialogFocus::Content);
+    }
+
+    #[test]
+    fn clicks_focus_vertical_buttons() {
+        use crate::event::{MouseButton, MouseEvent};
+
+        let mut dialog = vertical_dialog();
+        let rows = render(&mut dialog);
+
+        dialog.on_event(Event::Mouse {
+            offset: Vec2::zero(),
+            position: find(&rows, "<Cancel>"),
+            event: MouseEvent::Press(MouseButton::Left),
+        });
+        assert_eq!(dialog.focus(), DialogFocus::Button(1));
+    }
+
+    #[test]
+    fn changing_button_orientation_relayouts() {
+        let mut dialog = vertical_dialog();
+        dialog.layout(Vec2::new(30, 8));
+        assert!(!dialog.needs_relayout());
+
+        dialog.set_button_orientation(Orientation::Horizontal);
+        assert!(dialog.needs_relayout());
     }
 }
