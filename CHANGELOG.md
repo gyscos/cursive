@@ -9,7 +9,7 @@
   it without naming views, sending callbacks or `set_fps`. Add a `dashboard` example.
 - `TextView::live`, `source` and `set_source` also take a `Derived` value. `TextContent` now wraps a
   `Shared<StyledString>`, and converts to and from one: changing it from another thread now
-  refreshes the screen. `TextView::new_with_content` takes either.
+  refreshes the screen.
 - `ProgressBar::source` and `set_source` follow a `Derived` or `Shared` value, and refresh the
   screen when it changes, unlike a `Counter`.
 - `SliderView` no longer has to be drawn one cell per step: `SliderView::length` takes a

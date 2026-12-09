@@ -233,13 +233,9 @@ impl<T> Lock<T> {
         }
     }
 
-    fn try_lock(&self) -> Option<LockGuard<'_, T>> {
-        let guard = self.mutex.try_lock()?;
-        self.holder.store(thread_key(), Ordering::Relaxed);
-        Some(LockGuard {
-            guard,
-            holder: &self.holder,
-        })
+    // Whether the current thread holds the mutex.
+    fn is_held_here(&self) -> bool {
+        self.holder.load(Ordering::Relaxed) == thread_key()
     }
 }
 
@@ -362,7 +358,8 @@ impl<T: Send + Sync + 'static> Shared<T> {
                         version: Version::next(),
                         subscribers: Vec::new(),
                     },
-                    "a `Shared` value was used inside its own `update`, directly or through a \
+                    "a `Shared` value was used while it was being changed (inside \
+                     `Shared::update`, or `TextContent::with_content`), directly or through a \
                      value derived from it",
                 ),
             }),
@@ -503,10 +500,11 @@ impl<T: Default + Send + Sync + 'static> Default for Shared<T> {
 
 impl<T: fmt::Debug> fmt::Debug for Shared<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Not `lock`: this may be called while the value is locked, such as inside `update`.
-        let Some(state) = self.root.state.try_lock() else {
+        // Inside `update`, the value is locked by this very thread.
+        if self.root.state.is_held_here() {
             return f.debug_struct("Shared").finish_non_exhaustive();
-        };
+        }
+        let state = self.root.lock();
         f.debug_struct("Shared")
             .field("value", &state.value)
             .field("version", &state.version)
@@ -553,14 +551,17 @@ impl<K: PartialEq, T> MapCache<K, T> {
         )
     }
 
-    // Moves to new source versions, dropping the value computed for the previous ones.
-    fn follow(&mut self, sources: K) {
+    // Moves to new source versions, forgetting the value computed for the previous ones.
+    //
+    // Returns that value, for the caller to drop once the cache is unlocked: its destructor may
+    // read this derived value.
+    fn follow(&mut self, sources: K) -> Option<Arc<T>> {
         if self.sources.as_ref() == Some(&sources) {
-            return;
+            return None;
         }
         self.sources = Some(sources);
         self.version = Version::next();
-        self.value = None;
+        self.value.take()
     }
 
     // The value at the current version, computed by `compute` if needed.
@@ -582,15 +583,21 @@ where
     fn version(&self) -> Version {
         // Locks are always taken from derived values to their sources: no deadlock.
         let mut cache = self.cache.lock();
-        cache.follow(self.source.version());
-        cache.version
+        let stale = cache.follow(self.source.version());
+        let version = cache.version;
+        drop(cache);
+        drop(stale);
+        version
     }
 
     fn snapshot(&self) -> Snapshot<T> {
         let mut cache = self.cache.lock();
         let source = self.source.snapshot();
-        cache.follow(source.version);
-        cache.snapshot(|| (self.f)(&source.value))
+        let stale = cache.follow(source.version);
+        let snapshot = cache.snapshot(|| (self.f)(&source.value));
+        drop(cache);
+        drop(stale);
+        snapshot
     }
 }
 
@@ -603,16 +610,22 @@ where
 {
     fn version(&self) -> Version {
         let mut cache = self.cache.lock();
-        cache.follow([self.first.version(), self.second.version()]);
-        cache.version
+        let stale = cache.follow([self.first.version(), self.second.version()]);
+        let version = cache.version;
+        drop(cache);
+        drop(stale);
+        version
     }
 
     fn snapshot(&self) -> Snapshot<T> {
         let mut cache = self.cache.lock();
         let first = self.first.snapshot();
         let second = self.second.snapshot();
-        cache.follow([first.version, second.version]);
-        cache.snapshot(|| (self.f)(&first.value, &second.value))
+        let stale = cache.follow([first.version, second.version]);
+        let snapshot = cache.snapshot(|| (self.f)(&first.value, &second.value));
+        drop(cache);
+        drop(stale);
+        snapshot
     }
 }
 
@@ -675,6 +688,10 @@ impl<T: Send + Sync + 'static> Derived<T> {
     /// Reading the version of a derived value reads the versions of all its sources, and of
     /// theirs: a value reached through several paths (such as `a.map2(&a.map(f), g)`, nested
     /// again and again) is checked once per path.
+    ///
+    /// The two values are read one after the other: if a value reached through both paths
+    /// changes in between, `f` sees its old version on one side and its new one on the other.
+    /// The change itself triggers another refresh, which shows a consistent result.
     ///
     /// # Examples
     ///
@@ -955,7 +972,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "used inside its own `update`")]
+    #[should_panic(expected = "used while it was being changed")]
     fn update_using_a_value_derived_from_itself_panics() {
         let shared = Shared::new(1);
         let doubled = shared.map(|v| v * 2);
@@ -1037,5 +1054,34 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn an_outdated_result_can_read_its_derived_value_when_dropped() {
+        type Slot = Arc<Mutex<Option<Derived<ReadOnDrop>>>>;
+
+        // Reads the derived value that computed it, when dropped.
+        struct ReadOnDrop(Slot);
+
+        impl Drop for ReadOnDrop {
+            fn drop(&mut self) {
+                if let Some(derived) = self.0.lock().as_ref() {
+                    derived.version();
+                }
+            }
+        }
+
+        let slot: Slot = Arc::default();
+        let source = Shared::new(0);
+        let derived = source.map({
+            let slot = Arc::clone(&slot);
+            move |_| ReadOnDrop(Arc::clone(&slot))
+        });
+        *slot.lock() = Some(derived.clone());
+        derived.get();
+
+        source.set(1);
+        derived.version();
+        slot.lock().take();
     }
 }

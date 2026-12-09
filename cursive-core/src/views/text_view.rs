@@ -34,7 +34,7 @@ type InnerContentType = Arc<StyledString>;
 /// assert!(view.get_content().source().contains("new"));
 /// ```
 ///
-/// It is a [`Shared<StyledString>`](Shared), and converts to and from one sharing the same
+/// It wraps a [`Shared<StyledString>`](Shared), and converts to and from one sharing the same
 /// text. Like any `Shared` value, a change made from another thread refreshes the screen (see
 /// [`shared`](crate::utils::shared)).
 ///
@@ -43,7 +43,7 @@ type InnerContentType = Arc<StyledString>;
 /// # use cursive_core::utils::shared::Shared;
 /// # use cursive_core::views::TextView;
 /// let log: Shared<StyledString> = Shared::new("first line".into());
-/// let view = TextView::new_with_content(log.clone());
+/// let view = TextView::new_with_content(log.clone().into());
 ///
 /// let lines = log.map(|log| log.source().lines().count());
 /// ```
@@ -358,9 +358,9 @@ impl TextView {
     /// content.set_content("new content");
     /// assert!(view.get_content().source().contains("new"));
     /// ```
-    pub fn new_with_content(content: impl Into<TextContent>) -> Self {
+    pub fn new_with_content(content: TextContent) -> Self {
         TextView {
-            content: content.into(),
+            content,
             style: StyleType::default(),
             snapshot: Arc::new(StyledString::default()),
             snapshot_version: None,
@@ -659,12 +659,21 @@ impl TextView {
     ///
     /// On a [live](Self::live) view, this stops using the closure: the given
     /// content stays.
+    ///
+    /// During a layout (from the `layout` of a parent view), this doesn't
+    /// refresh the screen again: the view shows the new text when it is laid
+    /// out. Other views sharing its content show it at the next refresh.
     pub fn set_content<S>(&mut self, content: S)
     where
         S: Into<StyledString>,
     {
         self.source = None;
-        self.content.set_content(content);
+        let content = content.into();
+        if current_pass().is_some() {
+            self.publish(Arc::new(content));
+        } else {
+            self.content.set_content(content);
+        }
     }
 
     /// Append `content` to the end of a `TextView`.
@@ -1733,6 +1742,14 @@ mod tests {
     }
 
     #[test]
+    fn setting_the_same_content_is_not_a_change() {
+        let content = TextContent::new("same");
+        let version = content.version();
+        content.set_content("same");
+        assert_eq!(content.version(), version);
+    }
+
+    #[test]
     fn a_derived_source_overwrites_changes_made_through_a_handle() {
         let markup = Shared::new(String::from("one"));
         let mut view = TextView::live(markup.map(|m| m.to_uppercase()));
@@ -1746,7 +1763,7 @@ mod tests {
     #[test]
     fn text_content_shares_its_text_with_a_shared_value() {
         let shared: Shared<StyledString> = Shared::new("a".into());
-        let mut view = TextView::new_with_content(shared.clone());
+        let mut view = TextView::new_with_content(shared.clone().into());
         let size = Vec2::new(3, 1);
         assert_eq!(frame(&mut view, size), ["a.."]);
 
