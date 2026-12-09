@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Improve Markdown rendering: headings are bold, quotes are italic with `> ` on each line, lists
+  show their bullets and numbers, and links show their URL after their text. Blocks are separated by
+  a blank line, the output no longer starts or ends with blank lines, and lines in a paragraph are
+  joined like in Markdown. Fix a panic on some indented HTML and code blocks. Add a `markdown`
+  example.
+- Add `IndexedCow::try_from_str`.
 - Fix Esc not closing an empty `MenuPopup`, such as the popup of an empty menubar subtree.
 - Mouse wheel events no longer move focus. The view under the cursor receives the
   wheel, and a parent `ScrollView` scrolls when that view does not use it. This

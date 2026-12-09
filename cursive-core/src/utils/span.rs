@@ -662,24 +662,34 @@ impl IndexedCow {
 
     /// Returns an indexed view of the given string.
     ///
-    /// **Note**: it is assumed `cow`, if borrowed, is a substring of `source`.
+    /// # Panics
+    ///
+    /// If `value` is not a slice of `source`.
     pub fn from_str(value: &str, source: &str) -> Self {
-        let source_pos = source.as_ptr() as usize;
-        let value_pos = value.as_ptr() as usize;
+        Self::try_from_str(value, source).expect("`value` should be a slice of `source`")
+    }
 
-        // Make sure `value` is indeed a substring of `source`
-        assert!(value_pos >= source_pos);
-        assert!(value_pos + value.len() <= source_pos + source.len());
+    /// Returns an indexed view of `value`, or `None` if it is not a slice of `source`.
+    ///
+    /// `value` must borrow from `source` itself: equal text elsewhere in memory is not a slice.
+    pub fn try_from_str(value: &str, source: &str) -> Option<Self> {
+        let value_range = value.as_bytes().as_ptr_range();
+        let source_range = source.as_bytes().as_ptr_range();
+        if value_range.start < source_range.start || value_range.end > source_range.end {
+            return None;
+        }
 
-        let start = value_pos - source_pos;
+        let start = value_range.start as usize - source_range.start as usize;
         let end = start + value.len();
 
-        IndexedCow::Borrowed { start, end }
+        Some(IndexedCow::Borrowed { start, end })
     }
 
     /// Returns an indexed view of the given item.
     ///
-    /// **Note**: it is assumed `cow`, if borrowed, is a substring of `source`.
+    /// # Panics
+    ///
+    /// If `cow` is borrowed and is not a slice of `source`.
     pub fn from_cow(cow: Cow<'_, str>, source: &str) -> Self {
         match cow {
             Cow::Owned(value) => IndexedCow::Owned(value),
