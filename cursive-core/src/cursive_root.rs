@@ -1304,4 +1304,29 @@ mod test_shared_values {
         value.set(1);
         assert!(siv.take_shared_changes());
     }
+
+    #[test]
+    fn setting_the_same_text_during_layout_asks_for_no_refresh() {
+        // Sets its label's text each time it is laid out.
+        struct Relabel(TextView);
+
+        impl View for Relabel {
+            fn draw(&self, printer: &Printer) {
+                self.0.draw(printer);
+            }
+
+            fn layout(&mut self, size: Vec2) {
+                self.0.set_content("status: ok");
+                self.0.layout(size);
+            }
+        }
+
+        let mut siv = Cursive::new();
+        siv.add_layer(Relabel(TextView::empty()));
+        siv.layout(SIZE);
+        siv.take_shared_changes();
+
+        siv.layout(SIZE);
+        assert!(!siv.take_shared_changes());
+    }
 }

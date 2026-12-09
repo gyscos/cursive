@@ -7,7 +7,7 @@
   Values read while the views are laid out or drawn refresh the screen when they change, at most
   once per poll of the event loop: a `TextView::live` closure that reads a `Shared` value follows
   it without naming views, sending callbacks or `set_fps`. Add a `dashboard` example.
-- `TextView::live`, `source` and `set_source` also take a `Derived` value. `TextContent` is now a
+- `TextView::live`, `source` and `set_source` also take a `Derived` value. `TextContent` now wraps a
   `Shared<StyledString>`, and converts to and from one: changing it from another thread now
   refreshes the screen. `TextView::new_with_content` takes either.
 - `ProgressBar::source` and `set_source` follow a `Derived` or `Shared` value, and refresh the

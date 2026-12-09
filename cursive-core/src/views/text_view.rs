@@ -99,11 +99,16 @@ impl Deref for TextContentRef {
 
 impl TextContent {
     /// Replaces the content with the given value.
+    ///
+    /// Setting the content it already has changes nothing, and doesn't refresh the screen.
     pub fn set_content<S>(&self, content: S)
     where
         S: Into<StyledString>,
     {
-        self.content.set(content.into());
+        let content = content.into();
+        if *self.content.get() != content {
+            self.content.set(content);
+        }
     }
 
     /// Append `content` to the end of a `TextView`.
@@ -136,9 +141,9 @@ impl TextContent {
     }
 
     // Replaces the content, without refreshing the screen: for a view writing the content it is
-    // about to show.
-    fn replace_quietly(&self, content: InnerContentType) {
-        self.content.replace_quietly(content);
+    // about to show. Returns the new version.
+    fn replace_quietly(&self, content: InnerContentType) -> Version {
+        self.content.replace_quietly(content)
     }
 
     fn snapshot(&self) -> Snapshot<StyledString> {
@@ -239,8 +244,16 @@ struct Source {
 struct SourceState {
     // The layout pass the source was last read in (unset outside of any pass).
     read_in: Option<u64>,
-    // The version of the `Derived` value last read.
-    copied: Option<Version>,
+    // What a `Derived` source last published.
+    published: Option<Published>,
+}
+
+// The versions of a `Derived` source and of the content, just after the first was published to
+// the second.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Published {
+    source: Version,
+    content: Version,
 }
 
 // Public, but not reachable from outside the crate: `IntoTextSource` can't be implemented
@@ -472,7 +485,9 @@ impl TextView {
     /// If this view shares its content (see
     /// [`new_with_content`](Self::new_with_content)), the source writes into
     /// the shared content, so the other views sharing it follow. The ones
-    /// laid out before this view show it at the next refresh.
+    /// laid out before this view show it at the next refresh, which only
+    /// happens when something else triggers it (an event, a change to a
+    /// shared value, or [`Cursive::set_fps`](crate::Cursive::set_fps)).
     pub fn set_source(&mut self, source: impl IntoTextSource) {
         self.source = Some(Source::new(source.into_kind()));
     }
@@ -521,22 +536,30 @@ impl TextView {
             }
             SourceKind::Derived(derived) => {
                 let snapshot = derived.snapshot();
-                if state.copied == Some(snapshot.version) {
+                // Unless the content changed since, through a shared handle.
+                let unchanged = Published {
+                    source: snapshot.version,
+                    content: self.content.version(),
+                };
+                if state.published == Some(unchanged) {
                     return;
                 }
-                state.copied = Some(snapshot.version);
-                drop(state);
-                self.publish(snapshot.value);
+                state.published = Some(Published {
+                    source: snapshot.version,
+                    content: self.publish(snapshot.value),
+                });
             }
         }
     }
 
-    // Replaces the content with `text`, if it's different.
-    fn publish(&self, text: InnerContentType) {
+    // Replaces the content with `text`, if it's different, and returns the content's version.
+    fn publish(&self, text: InnerContentType) -> Version {
+        let current = self.content.snapshot();
         // Equal text is not a change: don't invalidate every cached layout.
-        if *self.content.get_content() != *text {
-            self.content.replace_quietly(text);
+        if *current.value == *text {
+            return current.version;
         }
+        self.content.replace_quietly(text)
     }
 
     /// Sets the effect for the entire content.
@@ -1707,6 +1730,17 @@ mod tests {
         view.set_content("own");
         markup.set(String::from("four"));
         assert_eq!(frame(&mut view, size), ["own.."]);
+    }
+
+    #[test]
+    fn a_derived_source_overwrites_changes_made_through_a_handle() {
+        let markup = Shared::new(String::from("one"));
+        let mut view = TextView::live(markup.map(|m| m.to_uppercase()));
+        let size = Vec2::new(5, 1);
+        assert_eq!(frame(&mut view, size), ["ONE.."]);
+
+        view.get_shared_content().set_content("other");
+        assert_eq!(frame(&mut view, size), ["ONE.."]);
     }
 
     #[test]
