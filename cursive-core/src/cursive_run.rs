@@ -179,6 +179,7 @@ where
         let observed_changed = self.take_observed_changes();
         if observed_changed {
             self.run_observers();
+            self.process_pending_backend_calls();
         }
 
         // Taken after the `Refresh` event and the observers, so that the changes they make show
@@ -743,6 +744,29 @@ mod test_shared_values {
         assert!(!runner.process_events());
         runner.post_events(false);
         assert_eq!(seen.get(), 1);
+    }
+
+    #[test]
+    fn backend_calls_from_an_observer_run_when_it_does() {
+        let title = Shared::new(String::from("Draft"));
+        let shown = Arc::new(AtomicBool::new(false));
+        let mut siv = Cursive::new();
+        siv.observe(&title, {
+            let shown = Arc::clone(&shown);
+            move |siv, _| {
+                // Like `set_window_title`.
+                let shown = Arc::clone(&shown);
+                siv.backend_calls
+                    .push(Box::new(move |_| shown.store(true, Ordering::Relaxed)));
+            }
+        });
+        let backend = Box::new(WigglyBackend::new(vec![Vec2::new(10, 5)]));
+        let mut runner = CursiveRunner::new(siv, backend);
+
+        title.set(String::from("Saved"));
+        // No input, and no `set_fps`.
+        runner.step();
+        assert!(shown.load(Ordering::Relaxed));
     }
 
     #[derive(Clone)]

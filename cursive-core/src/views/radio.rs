@@ -4,12 +4,16 @@ use crate::{
     direction::Direction,
     event::{Event, EventResult, Key, MouseButton, MouseEvent},
     style::PaletteStyle,
-    utils::{markup::StyledString, shared::Writable},
+    utils::{
+        markup::StyledString,
+        shared::{Version, Writable},
+    },
     view::{CannotFocus, View},
     views::shared_write::SharedSelection,
 };
 use std::any::Any;
 use std::any::TypeId;
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -32,6 +36,23 @@ struct SharedState<T> {
 
     // Set with `set_shared_selection`.
     shared: Option<SharedSelection<T>>,
+    // The last result of `shown_id` with a shared selection: each button asks when drawn.
+    shown: Cell<Option<Shown>>,
+}
+
+// The button shown as selected, if any, for a state of the group.
+#[derive(Clone, Copy)]
+struct Shown {
+    state: ShownState,
+    id: Option<usize>,
+}
+
+// What the button shown as selected depends on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ShownState {
+    version: Version,
+    selection: usize,
+    buttons: usize,
 }
 
 impl<T: Send + Sync + 'static> SharedState<T> {
@@ -48,11 +69,23 @@ impl<T: Send + Sync + 'static> SharedState<T> {
         let Some(shared) = &self.shared else {
             return Some(self.selection);
         };
-        let value = shared.value().get();
-        let matches = |id: &usize| shared.matches(&self.values[*id], &value);
-        Some(self.selection)
+        let snapshot = shared.value().snapshot();
+        let state = ShownState {
+            version: snapshot.version(),
+            selection: self.selection,
+            buttons: self.values.len(),
+        };
+        if let Some(shown) = self.shown.get()
+            && shown.state == state
+        {
+            return shown.id;
+        }
+        let matches = |id: &usize| shared.matches(&self.values[*id], snapshot.value());
+        let id = Some(self.selection)
             .filter(|id| *id < self.values.len() && matches(id))
-            .or_else(|| (0..self.values.len()).find(matches))
+            .or_else(|| (0..self.values.len()).find(matches));
+        self.shown.set(Some(Shown { state, id }));
+        id
     }
 
     fn selected_id(&self) -> usize {
@@ -106,6 +139,7 @@ impl<T: 'static + Send + Sync> RadioGroup<T> {
                 values: Vec::new(),
                 on_change: None,
                 shared: None,
+                shown: Cell::new(None),
             })),
         }
     }
@@ -220,7 +254,9 @@ impl<T: 'static + Send + Sync> RadioGroup<T> {
         W: Into<Writable<T>>,
         T: PartialEq + Clone,
     {
-        self.state.lock().shared = Some(SharedSelection::new(selection.into()));
+        let mut state = self.state.lock();
+        state.shared = Some(SharedSelection::new(selection.into()));
+        state.shown.set(None);
     }
 
     /// Shares the selection of this group with `selection`.

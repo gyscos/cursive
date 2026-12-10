@@ -147,10 +147,16 @@ impl<V: View> ViewWrapper for BoundView<V> {
     // Read before `required_size`: a new version makes caching parents measure again, which
     // applies it.
     fn wrap_layout_key(&self) -> u64 {
+        // The view isn't read before the value is applied: applying it would then change a value
+        // read in this scope, which lays the screen out again (see `Cursive::layout`).
+        if !self.binding.is_applied() {
+            return crate::view::fresh_layout_key();
+        }
         combine_layout_key(self.view.layout_key(), &self.binding.version())
     }
 
     fn wrap_needs_relayout(&self) -> bool {
-        self.view.needs_relayout() || !self.binding.is_applied()
+        // Same as for the layout key.
+        !self.binding.is_applied() || self.view.needs_relayout()
     }
 }

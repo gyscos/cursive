@@ -32,6 +32,21 @@ struct Unmatched {
     items: u64,
 }
 
+/// A shared selection, with the value of it that the focus last moved to, or that the view set:
+/// while the value stays equal, the focus may stay on a later item that has it too.
+struct Binding<T> {
+    selection: SharedSelection<T>,
+    followed: Option<Arc<T>>,
+}
+
+impl<T: Send + Sync + 'static> Binding<T> {
+    // Sets the shared selection to a copy of `value`.
+    fn select(&mut self, value: &Arc<T>) {
+        self.selection.select(value);
+        self.followed = Some(Arc::clone(value));
+    }
+}
+
 /// View to select an item among a list.
 ///
 /// It contains a list of values of type T, with associated labels.
@@ -102,8 +117,9 @@ pub struct SelectView<T = String> {
     // Changes whenever `last_required_size` is invalidated.
     version: u64,
 
-    // Set with `set_shared_selection`.
-    shared_selection: Option<SharedSelection<T>>,
+    // Set with `set_shared_selection`. Shared with the open popup, if any, which changes the
+    // current one.
+    shared_selection: Arc<parking_lot::Mutex<Option<Binding<T>>>>,
     unmatched: parking_lot::Mutex<Option<Unmatched>>,
 }
 
@@ -133,7 +149,7 @@ impl<T: 'static + Send + Sync> SelectView<T> {
             last_size: Vec2::zero(),
             last_required_size: None,
             version: crate::view::fresh_layout_key(),
-            shared_selection: None,
+            shared_selection: Arc::default(),
             unmatched: parking_lot::Mutex::new(None),
         }
     }
@@ -682,7 +698,10 @@ impl<T: 'static + Send + Sync> SelectView<T> {
         W: Into<Writable<T>>,
         T: PartialEq + Clone,
     {
-        self.shared_selection = Some(SharedSelection::new(selection.into()));
+        *self.shared_selection.lock() = Some(Binding {
+            selection: SharedSelection::new(selection.into()),
+            followed: None,
+        });
         *self.unmatched.get_mut() = None;
     }
 
@@ -706,8 +725,9 @@ impl<T: 'static + Send + Sync> SelectView<T> {
     /// to start from, and the items need not be `PartialEq` and `Clone` otherwise.
     pub fn get_shared_selection(&self) -> Option<Writable<T>> {
         self.shared_selection
+            .lock()
             .as_ref()
-            .map(|shared| shared.value().clone())
+            .map(|binding| binding.selection.value().clone())
     }
 
     /// Stops sharing the selection: see [`set_shared_selection`](Self::set_shared_selection).
@@ -715,18 +735,24 @@ impl<T: 'static + Send + Sync> SelectView<T> {
     /// The selected item stays selected.
     pub fn clear_shared_selection(&mut self) {
         self.follow_shared_selection();
-        self.shared_selection = None;
+        *self.shared_selection.lock() = None;
     }
 
     // Moves the focus to the item that the shared selection, if any, has the value of.
     fn follow_shared_selection(&self) {
-        let Some(shared) = &self.shared_selection else {
+        let mut binding = self.shared_selection.lock();
+        let Some(binding) = binding.as_mut() else {
             return;
         };
+        let shared = &binding.selection;
         let snapshot = shared.value().snapshot();
         let focus = self.focus.load(std::sync::atomic::Ordering::Relaxed);
         let matches = |item: &Item<T>| shared.matches(&item.value, snapshot.value());
-        if self.items.get(focus).is_some_and(matches) {
+        let is_followed = binding
+            .followed
+            .as_ref()
+            .is_some_and(|followed| shared.matches(followed, snapshot.value()));
+        if is_followed && self.items.get(focus).is_some_and(matches) {
             return;
         }
         let versions = Unmatched {
@@ -738,26 +764,37 @@ impl<T: 'static + Send + Sync> SelectView<T> {
             return;
         }
         match self.items.iter().position(matches) {
-            Some(i) => self.focus.store(i, std::sync::atomic::Ordering::Relaxed),
-            None => *unmatched = Some(versions),
+            Some(i) => {
+                self.focus.store(i, std::sync::atomic::Ordering::Relaxed);
+                binding.followed = Some(Arc::clone(snapshot.value()));
+            }
+            None => {
+                *unmatched = Some(versions);
+                binding.followed = None;
+            }
         }
     }
 
     // Whether the item at `index` has the value of the shared selection.
     fn has_shared_selection(&self, index: usize) -> bool {
         self.shared_selection
+            .lock()
             .as_ref()
-            .is_some_and(|shared| shared.matches(&self.items[index].value, &shared.value().get()))
+            .is_some_and(|binding| {
+                let shared = &binding.selection;
+                shared.matches(&self.items[index].value, &shared.value().get())
+            })
     }
 
     // Sets the shared selection, if any, to the value of the focused item.
     fn share_selection(&self) {
-        let Some(shared) = &self.shared_selection else {
+        let mut binding = self.shared_selection.lock();
+        let Some(binding) = binding.as_mut() else {
             return;
         };
         let focus = self.focus.load(std::sync::atomic::Ordering::Relaxed);
         if let Some(item) = self.items.get(focus) {
-            shared.select(&item.value);
+            binding.select(&item.value);
         }
     }
 
@@ -918,8 +955,6 @@ impl<T: 'static + Send + Sync> SelectView<T> {
             }
         };
 
-        self.set_focus(i);
-        // Apply modulo in case we have a hit from the chained iterator
         let cb = self.set_selection(i);
         EventResult::Consumed(Some(cb))
     }
@@ -986,12 +1021,13 @@ impl<T: 'static + Send + Sync> SelectView<T> {
             let focus = Arc::clone(&self.focus);
             let on_submit = self.on_submit.as_ref().cloned();
             let value = Arc::clone(&item.value);
-            let shared = self.shared_selection.clone();
+            let shared = Arc::clone(&self.shared_selection);
             tree.add_leaf(item.label.source(), move |s| {
                 // TODO: What if an item was removed in the meantime?
                 focus.store(i, std::sync::atomic::Ordering::Relaxed);
-                if let Some(shared) = &shared {
-                    shared.select(&value);
+                // The view's binding when the item is chosen.
+                if let Some(binding) = shared.lock().as_mut() {
+                    binding.select(&value);
                 }
                 if let Some(ref on_submit) = on_submit {
                     on_submit(s, &value);
@@ -1312,7 +1348,7 @@ impl<T: 'static + Send + Sync> View for SelectView<T> {
         (self.enabled && !self.items.is_empty())
             .then(|| {
                 // A shared selection stays on its value.
-                if !self.popup && self.shared_selection.is_none() {
+                if !self.popup && self.shared_selection.lock().is_none() {
                     match source {
                         direction::Direction::Abs(direction::Absolute::Up) => {
                             self.set_focus(0);

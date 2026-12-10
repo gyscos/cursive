@@ -521,7 +521,8 @@ impl EditView {
             self.content = Arc::clone(value);
             outcome
         };
-        self.version = super::shared_write::edit(&shared, apply);
+        let version = super::shared_write::edit(&shared, apply);
+        self.version = version;
         if outcome == Edit::Unchanged {
             self.pull();
             return outcome;
@@ -531,7 +532,12 @@ impl EditView {
             return outcome;
         };
         let stored = self.shared.snapshot();
-        self.version = stored.version();
+        if stored.version() != version {
+            // Changed elsewhere since the edit: what it stored is gone.
+            self.version = stored.version();
+            self.adopt(stored.into_value());
+            return outcome;
+        }
         let stored = stored.into_value();
         if stored == self.content {
             self.content = stored;
@@ -1048,6 +1054,31 @@ mod tests {
         for ch in text.chars() {
             view.on_event(Event::Char(ch));
         }
+    }
+
+    #[test]
+    fn a_change_made_elsewhere_right_after_typing_keeps_the_cursor() {
+        // Another thread appends to the content between the edit, under the lock, and the view
+        // reading back what the lens stored: the notifier runs in that window.
+        let content = Shared::new(String::from("abcdef"));
+        let appender = content.clone();
+        let notifier = crate::utils::shared::Notifier::new(move || {
+            // Once only.
+            if !appender.get().ends_with('X') {
+                std::thread::scope(|s| {
+                    s.spawn(|| appender.update(|c| c.push('X')));
+                });
+            }
+        });
+        let mut view = EditView::new()
+            .shared_content(content.lens(|c| c.clone(), |c, typed: String| *c = typed));
+        view.set_cursor(3);
+        // Subscribes the notifier.
+        notifier.scope(|| content.get());
+        type_text(&mut view, "_");
+        assert_eq!(*content.get(), "abc_defX");
+        // Right after the typed character.
+        assert_eq!(view.get_cursor(), 4);
     }
 
     #[test]

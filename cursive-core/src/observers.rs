@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Identifies an observer added with [`Cursive::observe`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ObserverId(u64);
 
 impl ObserverId {
@@ -67,6 +67,7 @@ struct Entry {
 
 /// The observers of a `Cursive` instance.
 pub(crate) struct Observers {
+    // Sorted by id: ids grow with each observer added.
     entries: Vec<Entry>,
     // Set when a value that an observer read changed: see `take_changes`.
     changed: Arc<AtomicBool>,
@@ -143,10 +144,11 @@ impl Observers {
 
     /// Returns an observer, to run it with the `Cursive` that holds it.
     pub(crate) fn get(&self, id: ObserverId) -> Option<Rc<Observer>> {
-        self.entries
-            .iter()
-            .find(|entry| entry.id == id)
-            .map(|entry| Rc::clone(&entry.observer))
+        let index = self
+            .entries
+            .binary_search_by_key(&id, |entry| entry.id)
+            .ok()?;
+        Some(Rc::clone(&self.entries[index].observer))
     }
 }
 

@@ -9,7 +9,7 @@ use crate::{
     style::GlyphSet,
     theme::Theme,
     utils::shared::Shared,
-    view::{Bindable, View},
+    view::{Bindable, Nameable, View},
     views::{
         Checkbox, Dialog, LinearLayout, RadioGroup, SelectView, SliderView, TextContent, TextView,
     },
@@ -83,6 +83,15 @@ fn a_slider_shares_its_value_in_the_units_of_its_range() {
     width.set(100);
     assert_eq!(slider.get_value(), 20);
     assert_eq!(*width.get(), 100);
+}
+
+#[test]
+fn narrowing_the_range_of_a_slider_moves_its_shared_value_into_it() {
+    let width = Shared::new(15);
+    let mut slider =
+        SliderView::with_range(Orientation::Horizontal, 5..21).shared_value(width.clone());
+    slider.set_range(5..11);
+    assert_eq!(*width.get(), 10);
 }
 
 #[test]
@@ -177,6 +186,23 @@ fn a_shared_selection_that_no_item_has_stays_until_an_item_is_submitted() {
 }
 
 #[test]
+fn an_outside_change_selects_the_first_item_with_the_value() {
+    let size = Shared::new(3);
+    let mut select = SelectView::new()
+        .with_all([("Small", 1), ("Large", 3), ("Default", 1)])
+        .shared_selection(&size);
+    select.set_selection(2);
+    assert_eq!(*size.get(), 1);
+    assert_eq!(select.selected_id(), Some(2));
+
+    // No item has it: the selection stays.
+    size.set(5);
+    assert_eq!(select.selected_id(), Some(2));
+    size.set(1);
+    assert_eq!(select.selected_id(), Some(0));
+}
+
+#[test]
 fn enter_submits_a_shared_selection_changed_since_the_last_draw() {
     let city = Shared::new(String::from("a"));
     let submitted = Shared::new(String::new());
@@ -223,6 +249,34 @@ fn a_shared_selection_stays_on_its_item_when_the_items_change() {
 }
 
 #[test]
+fn jumping_to_an_item_by_its_first_letter_selects_it_once() {
+    // Counts its changes, and keeps the city in capitals.
+    #[derive(Clone)]
+    struct Form {
+        city: String,
+        changes: usize,
+    }
+
+    let form = Shared::new(Form {
+        city: String::from("PARIS"),
+        changes: 0,
+    });
+    let mut select = SelectView::new()
+        .with_all_str(["Paris", "Lyon", "Nice"])
+        .autojump()
+        .shared_selection(form.lens(
+            |form| form.city.clone(),
+            |form, city: String| {
+                form.city = city.to_uppercase();
+                form.changes += 1;
+            },
+        ));
+    select.on_event(Event::Char('n'));
+    assert_eq!(form.get().city, "NICE");
+    assert_eq!(form.get().changes, 1);
+}
+
+#[test]
 fn choosing_in_a_popup_select_view_changes_its_shared_selection() {
     let city = Shared::new(String::from("Paris"));
     let mut siv = Cursive::new();
@@ -242,6 +296,51 @@ fn choosing_in_a_popup_select_view_changes_its_shared_selection() {
 }
 
 #[test]
+fn a_selection_that_stops_being_shared_stays_selected() {
+    let city = Shared::new(String::from("Lyon"));
+    let mut select = SelectView::new()
+        .with_all_str(["Paris", "Lyon", "Nice"])
+        .shared_selection(&city);
+    city.set(String::from("Nice"));
+    select.clear_shared_selection();
+    city.set(String::from("Paris"));
+    assert_eq!(select.selected_id(), Some(2));
+
+    let size = Shared::new(1);
+    let mut group = RadioGroup::new().shared_selection(&size);
+    let _small = group.button(1, "S");
+    let _large = group.button(2, "L");
+    size.set(2);
+    group.clear_shared_selection();
+    size.set(1);
+    assert_eq!(group.selected_id(), 1);
+}
+
+#[test]
+fn an_open_popup_changes_the_current_shared_selection() {
+    let city = Shared::new(String::from("Paris"));
+    let mut siv = Cursive::new();
+    siv.add_layer(
+        SelectView::new()
+            .with_all_str(["Paris", "Lyon"])
+            .popup()
+            .shared_selection(city.clone())
+            .with_name("city"),
+    );
+    siv.layout(Vec2::new(20, 10));
+
+    siv.on_event(Event::Key(Key::Enter));
+    // While the popup is open.
+    siv.call_on_name("city", |select: &mut SelectView| {
+        select.clear_shared_selection();
+    });
+    for key in [Key::Down, Key::Enter] {
+        siv.on_event(Event::Key(key));
+    }
+    assert_eq!(*city.get(), "Paris");
+}
+
+#[test]
 fn a_radio_group_follows_its_shared_selection_and_changes_it() {
     let size = Shared::new(2);
     let mut group = RadioGroup::new().shared_selection(size.clone());
@@ -256,6 +355,45 @@ fn a_radio_group_follows_its_shared_selection_and_changes_it() {
 
     large.on_event(Event::Char(' '));
     assert_eq!(*size.get(), 2);
+}
+
+#[test]
+fn drawing_radio_buttons_finds_the_selected_one_once() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Counts the comparisons of sizes.
+    #[derive(Clone)]
+    struct Size {
+        value: usize,
+        comparisons: Arc<AtomicUsize>,
+    }
+
+    impl PartialEq for Size {
+        fn eq(&self, other: &Self) -> bool {
+            self.comparisons.fetch_add(1, Ordering::Relaxed);
+            self.value == other.value
+        }
+    }
+
+    const BUTTONS: usize = 100;
+    let comparisons = Arc::new(AtomicUsize::new(0));
+    let size = |value| Size {
+        value,
+        comparisons: Arc::clone(&comparisons),
+    };
+    // The last button.
+    let shared = Shared::new(size(BUTTONS - 1));
+    let mut group = RadioGroup::new().shared_selection(&shared);
+    let mut buttons: Vec<_> = (0..BUTTONS)
+        .map(|value| group.button(size(value), ""))
+        .collect();
+
+    comparisons.store(0, Ordering::Relaxed);
+    for button in &mut buttons {
+        render(button);
+    }
+    assert!(comparisons.load(Ordering::Relaxed) <= BUTTONS + 1);
 }
 
 #[test]
@@ -338,4 +476,34 @@ fn views_reading_a_value_that_a_bound_view_changes_show_it_in_the_same_refresh()
         ["City: Berlin", "Berlin", "Bonn", "City: Berlin"]
     );
     assert!(!siv.take_shared_changes());
+}
+
+#[test]
+fn a_bound_text_view_is_laid_out_once_per_change() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // A live closure runs once per layout pass.
+    let passes = Arc::new(AtomicUsize::new(0));
+    let title = Shared::new(String::from("ab"));
+    let mut siv = Cursive::new();
+    siv.add_fullscreen_layer(
+        LinearLayout::vertical()
+            .child(TextView::live({
+                let passes = Arc::clone(&passes);
+                move || {
+                    passes.fetch_add(1, Ordering::Relaxed);
+                    String::new()
+                }
+            }))
+            .child(TextView::empty().bound(&title, |view, title| view.set_content(title.as_str()))),
+    );
+    let size = Vec2::new(20, 5);
+    siv.layout(size);
+    let first = passes.swap(0, Ordering::Relaxed);
+    siv.layout(size);
+    let unchanged = passes.swap(0, Ordering::Relaxed);
+    title.set(String::from("abcd"));
+    siv.layout(size);
+    let changed = passes.swap(0, Ordering::Relaxed);
+    assert_eq!((first, unchanged, changed), (1, 1, 1));
 }
