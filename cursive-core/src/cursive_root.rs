@@ -196,6 +196,11 @@ impl Cursive {
     /// it again at the next poll. Like a change of a value that the views show, a change runs
     /// the observers and refreshes the screen at most once per poll.
     ///
+    /// `f` runs for each new [`Version`](crate::utils::shared::Version) of `source`, which may
+    /// hold an equal value: a value derived from a larger one, or a part of one, gets a new
+    /// version whenever the larger one changes. Compare with the previous value in `f` if only
+    /// some changes matter.
+    ///
     /// Each run of the observers is followed by a redraw. Observing a value that a view changes
     /// at every layout, such as the content of a view whose parent sets a new text in it at each
     /// layout, therefore redraws the screen at every poll.

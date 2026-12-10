@@ -58,10 +58,13 @@
 //!
 //! # Views that change a value
 //!
-//! An [`EditView`](crate::views::EditView) can share its content with a `Shared<String>` (see
-//! [`EditView::shared_content`](crate::views::EditView::shared_content)): typing changes the
-//! value, and views following it show the change. Changing the value elsewhere changes what the
-//! `EditView` shows.
+//! Input views can share their state with a value: an [`EditView`](crate::views::EditView) its
+//! content ([`shared_content`](crate::views::EditView::shared_content)), a
+//! [`Checkbox`](crate::views::Checkbox) its state, a [`SliderView`](crate::views::SliderView)
+//! its value, a [`SelectView`](crate::views::SelectView) or a
+//! [`RadioGroup`](crate::views::RadioGroup) the value of its selected item. Using the view
+//! changes the value, and views following it show the change. Changing the value elsewhere
+//! changes what the view shows.
 //!
 //! ```rust
 //! use cursive_core::utils::shared::Shared;
@@ -75,6 +78,37 @@
 //! // From a button, for example: the `EditView` shows it.
 //! name.set(String::from("Ferris"));
 //! ```
+//!
+//! These views take a [`Writable`] value: a `Shared` one, or a part of one from
+//! [`Shared::lens`]. A form can keep all its fields in one value, which a "Reset" button sets.
+//!
+//! # Making any view follow a value
+//!
+//! [`Bindable::bound`](crate::view::Bindable::bound) wraps any view in a
+//! [`BoundView`](crate::views::BoundView), which calls a function with the view and the new
+//! value whenever the value changes: use it to call any setter, such as a title, a visibility
+//! or an enabled state.
+//!
+//! ```rust
+//! use cursive_core::utils::shared::Shared;
+//! use cursive_core::view::Bindable;
+//! use cursive_core::views::{Dialog, TextView};
+//!
+//! let unread = Shared::new(0);
+//! let inbox = Dialog::around(TextView::new("...")).bound(&unread, |dialog, unread| {
+//!     dialog.set_title(format!("Inbox ({unread})"))
+//! });
+//! ```
+//!
+//! # Running code when a value changes
+//!
+//! For effects that no view shows, such as saving a setting or opening a dialog,
+//! [`Cursive::observe`](crate::Cursive::observe) runs a function on the UI thread after a value
+//! changes. It runs at the next poll of the event loop, once for the changes made since: never
+//! inside [`Shared::set`].
+//!
+//! A thread producing a value can hold a [`WeakShared`] (see [`Shared::downgrade`]), and stop
+//! once no view shows the value anymore.
 //!
 //! # How it works
 //!
