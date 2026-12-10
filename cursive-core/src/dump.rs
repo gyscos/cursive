@@ -1,4 +1,4 @@
-use crate::{Cursive, theme::Theme, views};
+use crate::{Cursive, observers::Observers, theme::Theme, views};
 use crossbeam_channel::{Receiver, Sender};
 use std::any::Any;
 use std::num::NonZeroU32;
@@ -20,4 +20,6 @@ pub struct Dump {
     pub(crate) theme: Theme,
 
     pub(crate) user_data: Box<dyn Any>,
+
+    pub(crate) observers: Observers,
 }
