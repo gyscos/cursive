@@ -1452,19 +1452,92 @@ impl<T: PartialEq> Cache<Version, T> {
 /// A value following the derived value that `selected` holds.
 struct Switch<T> {
     selected: Derived<Derived<T>>,
-    // Held while reading the selected value, to panic if that reads this value again.
-    reading: Lock<()>,
+}
+
+impl<T: Send + Sync + 'static> Switch<T> {
+    // Reads the selected value during `read`, with `read_selected`.
+    fn read<R>(&self, read: Read, read_selected: &impl Fn(&Derived<T>, Read) -> R) -> R {
+        let mut read = read;
+        let mut selected = self.selected.node.snapshot(read).value;
+        if SwitchRead::count(self.selection(&selected)) > 0 {
+            // This thread is already reading this switch with this selection: the read may have
+            // seen selections from before and after a change made by another thread. A new read
+            // sees them all after.
+            read = Read::start();
+            selected = self.selected.node.snapshot(read).value;
+        }
+        let _reading = SwitchRead::start(self.selection(&selected));
+        read_selected(&selected, read)
+    }
+
+    fn selection(&self, selected: &Derived<T>) -> SwitchSelection {
+        SwitchSelection {
+            switch: self as *const Self as usize,
+            selected: Arc::as_ptr(&selected.node) as *const () as usize,
+        }
+    }
 }
 
 impl<T: Send + Sync + 'static> Node<T> for Switch<T> {
     fn version(&self, read: Read) -> Version {
-        let _reading = self.reading.lock();
-        self.selected.node.snapshot(read).value.node.version(read)
+        self.read(read, &|selected, read| selected.node.version(read))
     }
 
     fn snapshot(&self, read: Read) -> Snapshot<T> {
-        let _reading = self.reading.lock();
-        self.selected.node.snapshot(read).value.node.snapshot(read)
+        self.read(read, &|selected, read| selected.node.snapshot(read))
+    }
+}
+
+// A switch, and the value it selected, by the addresses of their nodes. Both stay alive while
+// the switch reads the selected value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SwitchSelection {
+    switch: usize,
+    selected: usize,
+}
+
+thread_local! {
+    // The switches that this thread is reading.
+    static SWITCHES_READ: RefCell<Vec<SwitchSelection>> = const { RefCell::new(Vec::new()) };
+}
+
+// How many times a thread can be reading one switch with one selection. More is a cycle: each
+// time, the switch selected the value that leads back to it, even in a new read.
+const MAX_SWITCH_READS: usize = 16;
+
+// A switch that this thread is reading, with its selection, until dropped.
+//
+// Unlike a lock, it never makes another thread wait: as switches select each other dynamically,
+// two threads could lock them in both orders.
+struct SwitchRead;
+
+impl SwitchRead {
+    fn start(selection: SwitchSelection) -> Self {
+        assert!(
+            Self::count(selection) < MAX_SWITCH_READS,
+            "a switched value was read while it was being read: it selects itself"
+        );
+        // Fails only while the thread exits: nothing is checked then, and `drop` fails too.
+        let _ = SWITCHES_READ.try_with(|read| read.borrow_mut().push(selection));
+        SwitchRead
+    }
+
+    // How many times this thread is reading this switch with this selection.
+    fn count(selection: SwitchSelection) -> usize {
+        SWITCHES_READ
+            .try_with(|read| {
+                read.borrow()
+                    .iter()
+                    .filter(|other| **other == selection)
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+}
+
+impl Drop for SwitchRead {
+    fn drop(&mut self) {
+        let _ = SWITCHES_READ.try_with(|read| read.borrow_mut().pop());
     }
 }
 
@@ -1697,6 +1770,12 @@ impl<T: Send + Sync + 'static> Derived<T> {
     /// notes[1].set(String::from("Call Alice"));
     /// assert_eq!(*detail.get(), "Call Alice");
     /// ```
+    ///
+    /// # Panics
+    ///
+    /// Reading the result panics if the selected value leads back to it, by selecting it or a
+    /// value derived from it: the read would never end. Through a computed value, such as a
+    /// [`map`](Self::map) of the result, the panic is the one of that value reading itself.
     pub fn switch<U, D, F>(&self, f: F) -> Derived<U>
     where
         U: Send + Sync + 'static,
@@ -1706,10 +1785,6 @@ impl<T: Send + Sync + 'static> Derived<T> {
         Derived {
             node: Arc::new(Switch {
                 selected: self.map(move |value| f(value).into()),
-                reading: Lock::new(
-                    (),
-                    "a switched value was read while it was being read: it selects itself",
-                ),
             }),
         }
     }
@@ -2228,16 +2303,22 @@ mod tests {
     // tests running in parallel then don't make derived values check their inputs again, which
     // would hide a bug in how they skip that check.
     //
-    // Reads and changes must all count on the same counter: a test using it keeps its values on
-    // its own thread. Tests that use several threads count on `WRITES`.
+    // Reads and changes must all count on the same counter: the other threads of the test use
+    // `count_on` with its `counter`.
     struct OwnWrites {
+        counter: &'static AtomicU64,
         previous: &'static AtomicU64,
     }
 
     impl OwnWrites {
         fn install() -> Self {
-            let counter = Box::leak(Box::new(AtomicU64::new(0)));
+            Self::count_on(Box::leak(Box::new(AtomicU64::new(0))))
+        }
+
+        // Makes the current thread count on `counter`, until dropped.
+        fn count_on(counter: &'static AtomicU64) -> Self {
             OwnWrites {
+                counter,
                 previous: TEST_WRITES.replace(counter),
             }
         }
@@ -2651,6 +2732,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "it selects itself")]
     fn a_switched_value_selecting_itself_panics() {
+        let _writes = OwnWrites::install();
         let fallback = Derived::from(Shared::new(0));
         let selected: Shared<Option<Derived<i32>>> = Shared::new(None);
         let shown =
@@ -2658,6 +2740,310 @@ mod tests {
         shown.get();
         selected.set(Some(shown.clone()));
         shown.get();
+    }
+
+    // How long a test waits for another thread, which may have panicked.
+    const THREAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+    // The steps of a test that several threads go through in turn.
+    struct Steps<S> {
+        current: Mutex<S>,
+        changed: parking_lot::Condvar,
+    }
+
+    impl<S: Copy + PartialEq + std::fmt::Debug> Steps<S> {
+        fn new(first: S) -> Arc<Self> {
+            Arc::new(Steps {
+                current: Mutex::new(first),
+                changed: parking_lot::Condvar::new(),
+            })
+        }
+
+        // Waits for another thread to move to `step`, and panics if it doesn't in time.
+        fn wait_for(&self, step: S) {
+            let mut current = self.current.lock();
+            while *current != step {
+                let wait = self.changed.wait_for(&mut current, THREAD_TIMEOUT);
+                assert!(!wait.timed_out(), "the test never moved to {step:?}");
+            }
+        }
+
+        fn move_to(&self, step: S) {
+            *self.current.lock() = step;
+            self.changed.notify_all();
+        }
+    }
+
+    // A value that selects the value in `selection`, or `fallback` if there is none.
+    fn select_or(
+        selection: &Shared<Option<Derived<i32>>>,
+        fallback: &Derived<i32>,
+    ) -> Derived<i32> {
+        let fallback = fallback.clone();
+        selection.switch(move |selected| selected.clone().unwrap_or_else(|| fallback.clone()))
+    }
+
+    #[test]
+    fn threads_reading_switches_that_change_selections_dont_wait_for_each_other() {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Step {
+            Start,
+            FirstSelecting,
+            Rewired,
+        }
+
+        let writes = OwnWrites::install();
+        let steps = Steps::new(Step::Start);
+        let leaf = Derived::from(Shared::new(0));
+        let first_selection: Shared<Option<Derived<i32>>> = Shared::new(None);
+        let second_selection: Shared<Option<Derived<i32>>> = Shared::new(None);
+        let second = select_or(&second_selection, &leaf);
+        let first = first_selection.switch({
+            let (leaf, steps) = (leaf.clone(), Arc::clone(&steps));
+            move |selected| {
+                if selected.is_some() {
+                    // Lets the main thread change the selections while this thread reads.
+                    steps.move_to(Step::FirstSelecting);
+                    steps.wait_for(Step::Rewired);
+                }
+                selected.clone().unwrap_or_else(|| leaf.clone())
+            }
+        });
+        // `first` selects `second`, which selects `leaf`.
+        first_selection.set(Some(second.clone()));
+
+        // Not joined: if they wait for each other, they never end.
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn({
+            let (first, done, counter) = (first.clone(), done.clone(), writes.counter);
+            move || {
+                let _writes = OwnWrites::count_on(counter);
+                first.version();
+                done.send(()).unwrap();
+            }
+        });
+        steps.wait_for(Step::FirstSelecting);
+        // `first` selects `leaf`, then `second` selects `first`: never a cycle.
+        first_selection.set(None);
+        second_selection.set(Some(first.clone()));
+        std::thread::spawn({
+            let counter = writes.counter;
+            move || {
+                let _writes = OwnWrites::count_on(counter);
+                second.version();
+                done.send(()).unwrap();
+            }
+        });
+        // Lets the second reader start reading `first`.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        steps.move_to(Step::Rewired);
+        for _ in 0..2 {
+            assert!(
+                finished.recv_timeout(THREAD_TIMEOUT).is_ok(),
+                "a reader didn't finish its read"
+            );
+        }
+    }
+
+    #[test]
+    fn a_selection_changed_and_changed_back_during_a_read_isnt_a_cycle() {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Step {
+            Start,
+            FirstSelecting,
+            FirstRewired,
+            SecondSelecting,
+            SecondRewired,
+        }
+
+        let writes = OwnWrites::install();
+        let steps = Steps::new(Step::Start);
+        let leaf = Derived::from(Shared::new(7));
+        let first_selection: Shared<Option<Derived<i32>>> = Shared::new(None);
+        let second_selection: Shared<Option<Derived<i32>>> = Shared::new(None);
+        let second = second_selection.switch({
+            let (leaf, steps) = (leaf.clone(), Arc::clone(&steps));
+            move |selected| {
+                if selected.is_some() {
+                    steps.move_to(Step::SecondSelecting);
+                    steps.wait_for(Step::SecondRewired);
+                }
+                selected.clone().unwrap_or_else(|| leaf.clone())
+            }
+        });
+        let is_first_selection = AtomicBool::new(true);
+        let first = first_selection.switch({
+            let (leaf, steps) = (leaf.clone(), Arc::clone(&steps));
+            move |selected| {
+                if selected.is_some() && is_first_selection.swap(false, Ordering::SeqCst) {
+                    steps.move_to(Step::FirstSelecting);
+                    steps.wait_for(Step::FirstRewired);
+                }
+                selected.clone().unwrap_or_else(|| leaf.clone())
+            }
+        });
+        // `first` selects `second`, which selects `leaf`.
+        first_selection.set(Some(second.clone()));
+
+        let reader = std::thread::spawn({
+            let (first, counter) = (first.clone(), writes.counter);
+            move || {
+                let _writes = OwnWrites::count_on(counter);
+                *first.get()
+            }
+        });
+        steps.wait_for(Step::FirstSelecting);
+        // `first` selects `leaf`, then `second` selects `first`.
+        first_selection.set(None);
+        second_selection.set(Some(first.clone()));
+        steps.move_to(Step::FirstRewired);
+        steps.wait_for(Step::SecondSelecting);
+        // `second` selects `leaf`, then `first` selects `second`, as at the start.
+        second_selection.set(None);
+        first_selection.set(Some(second.clone()));
+        steps.move_to(Step::SecondRewired);
+        assert_eq!(reader.join().unwrap(), 7);
+    }
+
+    // Holds the switched value that selects the value computing a `ReadsSwitchOnDrop`.
+    type SwitchSlot = Arc<Mutex<Option<Derived<ReadsSwitchOnDrop>>>>;
+
+    // Reads the switched value in its slot when dropped.
+    struct ReadsSwitchOnDrop(SwitchSlot);
+
+    impl Drop for ReadsSwitchOnDrop {
+        fn drop(&mut self) {
+            let shown = self.0.lock().clone();
+            if let Some(shown) = shown {
+                shown.version();
+            }
+        }
+    }
+
+    #[test]
+    fn an_outdated_result_can_read_the_switch_selecting_its_value_when_dropped() {
+        let _writes = OwnWrites::install();
+        let slot = SwitchSlot::default();
+        let source = Shared::new(0);
+        let computed = source.map({
+            let slot = Arc::clone(&slot);
+            move |_| ReadsSwitchOnDrop(Arc::clone(&slot))
+        });
+        let shown = Shared::new(()).switch(move |()| computed.clone());
+        shown.get();
+        *slot.lock() = Some(shown.clone());
+
+        source.set(1);
+        // `computed` drops its outdated result once unlocked, while `shown` reads it.
+        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(shown.get())));
+        slot.lock().take();
+        assert!(read.is_ok());
+    }
+
+    // Holds a selection, which `Selection` reads.
+    type SelectionCell = Arc<Mutex<Option<Derived<i32>>>>;
+
+    // A selection that changes without any `Shared` value changing: after each read, it runs
+    // `then`, as another thread could.
+    struct Selection {
+        cell: SelectionCell,
+        then: Box<dyn Fn() + Send + Sync>,
+    }
+
+    impl Source<Option<Derived<i32>>> for Selection {
+        fn version(&self) -> Version {
+            self.snapshot().version()
+        }
+
+        fn snapshot(&self) -> Snapshot<Option<Derived<i32>>> {
+            let value = self.cell.lock().clone();
+            (self.then)();
+            Snapshot::new(Arc::new(value), Version::new())
+        }
+    }
+
+    #[test]
+    fn selections_from_sources_changing_during_a_read_arent_a_cycle() {
+        let _writes = OwnWrites::install();
+        let leaf = Derived::from(Shared::new(7));
+        let first_cell = SelectionCell::default();
+        let second_cell = SelectionCell::default();
+        // Set once `first` exists.
+        let first_slot = SelectionCell::default();
+        let first = Derived::from_source(Selection {
+            cell: Arc::clone(&first_cell),
+            then: Box::new({
+                let (first_cell, second_cell, first_slot) = (
+                    Arc::clone(&first_cell),
+                    Arc::clone(&second_cell),
+                    Arc::clone(&first_slot),
+                );
+                move || {
+                    // `first` selects `leaf`, then `second` selects `first`.
+                    *first_cell.lock() = None;
+                    let first = first_slot.lock().clone();
+                    *second_cell.lock() = first;
+                }
+            }),
+        })
+        .switch({
+            let leaf = leaf.clone();
+            move |selected| selected.clone().unwrap_or_else(|| leaf.clone())
+        });
+        let second = Derived::from_source(Selection {
+            cell: Arc::clone(&second_cell),
+            then: Box::new(|| ()),
+        })
+        .switch({
+            let leaf = leaf.clone();
+            move |selected| selected.clone().unwrap_or_else(|| leaf.clone())
+        });
+        // `first` selects `second`, which selects `leaf`.
+        *first_cell.lock() = Some(second);
+        *first_slot.lock() = Some(first.clone());
+
+        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| *first.get()));
+        // Breaks the cycle of references.
+        first_slot.lock().take();
+        second_cell.lock().take();
+        assert_eq!(read.ok(), Some(7));
+    }
+
+    #[test]
+    fn a_cycle_of_switches_panics_while_another_thread_writes() {
+        let writes = OwnWrites::install();
+        let leaf = Derived::from(Shared::new(1));
+        let first_selection: Shared<Option<Derived<i32>>> = Shared::new(None);
+        let second_selection: Shared<Option<Derived<i32>>> = Shared::new(None);
+        let first = select_or(&first_selection, &leaf);
+        // A switch rather than a computed value: no lock stops the cycle.
+        let second = select_or(&second_selection, &leaf);
+        second_selection.set(Some(first.clone()));
+        first_selection.set(Some(second));
+
+        let is_done = Arc::new(AtomicBool::new(false));
+        let writer = std::thread::spawn({
+            let (is_done, counter) = (Arc::clone(&is_done), writes.counter);
+            move || {
+                let _writes = OwnWrites::count_on(counter);
+                let unrelated = Shared::new(0);
+                while !is_done.load(Ordering::Relaxed) {
+                    unrelated.set(1);
+                }
+            }
+        });
+        const READS: usize = 2000;
+        for _ in 0..READS {
+            let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| first.version()));
+            let panic = read.expect_err("a cycle can't be read");
+            let message = panic
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| panic.downcast_ref::<String>().map(String::as_str));
+            assert!(message.is_some_and(|message| message.contains("it selects itself")));
+        }
+        is_done.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
     }
 
     #[test]
@@ -2772,6 +3158,7 @@ mod tests {
         const ROUNDS: u64 = 1000;
         const LEVELS: usize = 6;
         const CHANGES_PER_WRITER: usize = 200;
+        let writes = OwnWrites::install();
         for round in 0..ROUNDS {
             let inputs = StressInputs {
                 values: (0..4).map(Shared::new).collect(),
@@ -2821,8 +3208,9 @@ mod tests {
             let lasts: Vec<u64> = std::thread::scope(|scope| {
                 let writers: Vec<_> = (0..3)
                     .map(|w| {
-                        let inputs = &inputs;
+                        let (inputs, counter) = (&inputs, writes.counter);
                         scope.spawn(move || {
+                            let _writes = OwnWrites::count_on(counter);
                             let mut rng = Rng(round * 977 + w * 31 + 1);
                             for _ in 0..CHANGES_PER_WRITER {
                                 inputs.change(&mut rng);
@@ -2836,8 +3224,9 @@ mod tests {
                     .zip(0..)
                     .map(|((wakes, waker), k)| {
                         let (result, base, selected) = (&result, &base, &selected);
-                        let waker = waker.clone();
+                        let (waker, counter) = (waker.clone(), writes.counter);
                         scope.spawn(move || {
+                            let _writes = OwnWrites::count_on(counter);
                             let notifier = Notifier::new(move || {
                                 // Fails if the reader panicked: joining it fails the test.
                                 let _ = waker.send(Wake::Notified);
