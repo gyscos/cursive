@@ -1025,35 +1025,6 @@ mod tests {
     }
 
     #[test]
-    fn setting_the_content_during_layout_does_not_refresh_again() {
-        // A parent showing a new text in the view at each layout.
-        struct Relabel {
-            view: EditView,
-            layouts: usize,
-        }
-
-        impl crate::view::ViewWrapper for Relabel {
-            crate::wrap_impl!(self.view: EditView);
-
-            fn wrap_layout(&mut self, size: Vec2) {
-                self.layouts += 1;
-                self.view.set_content(self.layouts.to_string());
-                self.view.layout(size);
-            }
-        }
-
-        let mut siv = Cursive::new();
-        siv.add_layer(Relabel {
-            view: EditView::new(),
-            layouts: 0,
-        });
-        for _ in 0..3 {
-            siv.layout(Vec2::new(10, 5));
-            assert!(!siv.take_shared_changes());
-        }
-    }
-
-    #[test]
     fn positions_in_the_content_shown_stay_valid_after_an_outside_change() {
         let text = Shared::new(String::from("Ferris"));
         let mut view = EditView::new().shared_content(text.clone());

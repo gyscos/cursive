@@ -140,7 +140,7 @@ use parking_lot::{Mutex, MutexGuard};
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 /// Identifies one state of one shared or derived value.
@@ -197,6 +197,11 @@ impl<T> Clone for Snapshot<T> {
 /// `Cursive` uses one to know when to refresh the screen.
 pub(crate) struct Notifier {
     notify: Box<dyn Fn() + Send + Sync>,
+    // How many times a scope of this notifier was entered: tells reads made in the current scope
+    // from older ones.
+    scopes: AtomicU64,
+    // Set when a value read in a scope is changed quietly later in the same scope.
+    stale: AtomicBool,
 }
 
 thread_local! {
@@ -238,7 +243,17 @@ impl Notifier {
     pub(crate) fn new(notify: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Notifier {
             notify: Box::new(notify),
+            scopes: AtomicU64::new(0),
+            stale: AtomicBool::new(false),
         })
+    }
+
+    /// Returns whether, since the last call, a value read in a scope of this notifier was changed
+    /// quietly (see [`Shared::edit_quietly`]) later in the same scope.
+    ///
+    /// What the scope computed from that value before the change is then out of date.
+    pub(crate) fn take_stale(&self) -> bool {
+        self.stale.swap(false, Ordering::AcqRel)
     }
 
     /// Runs `f` in the scope of this notifier.
@@ -255,6 +270,7 @@ impl Notifier {
             }
         }
 
+        self.scopes.fetch_add(1, Ordering::Relaxed);
         let previous = CURRENT.with_borrow_mut(|current| current.replace(Arc::clone(self)));
         let _restore = Restore(previous);
         f()
@@ -358,8 +374,21 @@ struct Root<T> {
 struct RootState<T> {
     value: Arc<T>,
     version: Version,
-    // Notifiers to call at the next change. Weak, so that a value never keeps a `Cursive` alive.
-    subscribers: Vec<Weak<Notifier>>,
+    // Notifiers to call at the next change.
+    subscribers: Vec<Subscriber>,
+}
+
+struct Subscriber {
+    // Weak, so that a value never keeps a `Cursive` alive.
+    notifier: Weak<Notifier>,
+    // The scope of `notifier` that last read the value (see `Notifier::scopes`).
+    scope: u64,
+}
+
+impl Subscriber {
+    fn is(&self, notifier: &Arc<Notifier>) -> bool {
+        std::ptr::eq(self.notifier.as_ptr(), Arc::as_ptr(notifier))
+    }
 }
 
 impl<T> RootState<T> {
@@ -367,50 +396,65 @@ impl<T> RootState<T> {
     fn track(&mut self) {
         // `try_with` fails only while the thread exits, outside of any scope: nothing to track.
         let _ = CURRENT.try_with(|current| {
-            let current = current.borrow();
-            let Some(current) = current.as_ref() else {
-                return;
-            };
-            // Drop the subscriptions of the `Cursive` instances that are gone.
-            self.subscribers
-                .retain(|subscriber| subscriber.strong_count() > 0);
-            let subscribed = self
-                .subscribers
-                .iter()
-                .any(|subscriber| std::ptr::eq(subscriber.as_ptr(), Arc::as_ptr(current)));
-            if !subscribed {
-                self.subscribers.push(Arc::downgrade(current));
+            if let Some(current) = current.borrow().as_ref() {
+                self.subscribe(current);
             }
         });
     }
 
+    // Subscribes `notifier`, or records that its current scope read the value.
+    fn subscribe(&mut self, notifier: &Arc<Notifier>) {
+        // Drop the subscriptions of the `Cursive` instances that are gone.
+        self.subscribers
+            .retain(|subscriber| subscriber.notifier.strong_count() > 0);
+        let scope = notifier.scopes.load(Ordering::Relaxed);
+        match self.subscribers.iter_mut().find(|s| s.is(notifier)) {
+            Some(subscriber) => subscriber.scope = scope,
+            None => self.subscribers.push(Subscriber {
+                notifier: Arc::downgrade(notifier),
+                scope,
+            }),
+        }
+    }
+
     // Moves to a new version, and returns the subscribers to notify: subscriptions end with the
     // change they wait for.
-    fn bump(&mut self) -> Vec<Weak<Notifier>> {
+    fn bump(&mut self) -> Vec<Subscriber> {
         self.version = Version::next();
         std::mem::take(&mut self.subscribers)
     }
 
     // Moves to a new version, like `bump`, except for the notifier of the current scope: it is
-    // not returned, and stays subscribed for the next change.
-    fn bump_quietly(&mut self) -> Vec<Weak<Notifier>> {
+    // not returned, and stays subscribed for the next change. If the value was read earlier in
+    // the current scope, that notifier is marked stale (see `Notifier::take_stale`).
+    fn bump_quietly(&mut self) -> Vec<Subscriber> {
         self.version = Version::next();
         // Fails only while the thread exits, outside of any scope.
         let current = CURRENT
-            .try_with(|current| current.borrow().as_ref().map(Arc::as_ptr))
+            .try_with(|current| current.borrow().clone())
             .ok()
             .flatten();
-        let (kept, others) = std::mem::take(&mut self.subscribers)
+        let Some(current) = current else {
+            return std::mem::take(&mut self.subscribers);
+        };
+        let (kept, others): (Vec<_>, _) = std::mem::take(&mut self.subscribers)
             .into_iter()
-            .partition(|subscriber| Some(subscriber.as_ptr()) == current);
+            .partition(|subscriber| subscriber.is(&current));
+        let scope = current.scopes.load(Ordering::Relaxed);
+        if kept.iter().any(|subscriber| subscriber.scope == scope) {
+            current.stale.store(true, Ordering::Release);
+        }
         self.subscribers = kept;
         others
     }
 }
 
 // Calls the subscribers, once the lock is released.
-fn notify(subscribers: Vec<Weak<Notifier>>) {
-    for notifier in subscribers.iter().filter_map(Weak::upgrade) {
+fn notify(subscribers: Vec<Subscriber>) {
+    for notifier in subscribers
+        .iter()
+        .filter_map(|subscriber| subscriber.notifier.upgrade())
+    {
         (notifier.notify)();
     }
 }
@@ -616,7 +660,12 @@ impl<T: Send + Sync + 'static> Shared<T> {
 
     /// Like [`edit`](Self::edit), without refreshing the screen of the current scope.
     ///
-    /// See [`replace_quietly`](Self::replace_quietly).
+    /// For a view writing, during layout, the content it is about to show: refreshing that screen
+    /// would only lay it out again, and again if the content changes at every refresh. If the
+    /// value was read earlier in the same scope, by a view laid out before, the notifier is
+    /// marked stale instead (see [`Notifier::take_stale`]): `Cursive` then lays the screen out
+    /// once more before drawing it, and refreshes it at the next poll if that pass is stale too
+    /// (a few times in a row at most). Other screens refresh as usual.
     pub(crate) fn edit_quietly(&self, f: impl FnOnce(&mut Arc<T>) -> Edit) -> Version {
         let mut change = Change::start(&self.root);
         match f(change.value()) {
@@ -625,29 +674,9 @@ impl<T: Send + Sync + 'static> Shared<T> {
         }
     }
 
-    /// Replaces the value without refreshing the screen of the current scope.
-    ///
-    /// For a view writing, during layout, the content it is about to show: refreshing that screen
-    /// would only lay it out again, and again if the content changes at every refresh. Other
-    /// views of that screen showing the value, laid out earlier in the same refresh, show it at
-    /// the next one, whenever something else triggers it. Other screens refresh as usual.
-    ///
-    /// Returns the new version.
-    pub(crate) fn replace_quietly(&self, value: Arc<T>) -> Version {
-        let mut state = self.root.lock();
-        let old = std::mem::replace(&mut state.value, value);
-        let subscribers = state.bump_quietly();
-        let version = state.version;
-        drop(state);
-        // Dropped once the lock is released.
-        drop(old);
-        notify(subscribers);
-        version
-    }
-
     /// Changes the value in place, without refreshing the screen of the current scope.
     ///
-    /// See [`replace_quietly`](Self::replace_quietly).
+    /// See [`edit_quietly`](Self::edit_quietly).
     pub(crate) fn update_quietly(&self, f: impl FnOnce(&mut T))
     where
         T: Clone,
@@ -1231,6 +1260,25 @@ mod tests {
         assert!(panicked.is_err());
         assert_eq!(*doubled.get(), 20);
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn a_quiet_change_after_a_read_in_the_same_scope_marks_it_stale() {
+        let shared = Shared::new(0);
+        let Counted { notifier, calls } = counted_notifier();
+        notifier.scope(|| shared.get());
+
+        // Read in an earlier scope only: what this scope reads comes after the change.
+        notifier.scope(|| shared.update_quietly(|value| *value = 1));
+        assert!(!notifier.take_stale());
+
+        notifier.scope(|| {
+            shared.get();
+            shared.update_quietly(|value| *value = 2);
+        });
+        assert!(notifier.take_stale());
+        assert!(!notifier.take_stale());
+        assert_eq!(calls.get(), 0);
     }
 
     #[test]

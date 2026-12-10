@@ -8,7 +8,7 @@ use crate::align::*;
 use crate::style::{Effect, StyleType};
 use crate::utils::lines::spans::{LinesIterator, Row};
 use crate::utils::markup::StyledString;
-use crate::utils::shared::{Derived, Shared, Snapshot, Version};
+use crate::utils::shared::{Derived, Edit, Shared, Snapshot, Version};
 use crate::view::layout_pass::current_pass;
 use crate::view::{View, combine_layout_key, layout_key_seed};
 use crate::{Printer, Vec2, With};
@@ -140,10 +140,21 @@ impl TextContent {
         self.content.update(f)
     }
 
-    // Replaces the content, without refreshing the screen being laid out: for a view writing
-    // the content it is about to show. Returns the new version.
-    fn replace_quietly(&self, content: InnerContentType) -> Version {
-        self.content.replace_quietly(content)
+    // Replaces the content unless it is equal, without refreshing the screen being laid out: for
+    // a view writing the content it is about to show. Returns the version of the content.
+    //
+    // Doesn't read the content in the current scope: a view reading it before, in the same
+    // layout, makes the screen be laid out again (see `Shared::edit_quietly`), but not this
+    // one.
+    fn publish(&self, content: InnerContentType) -> Version {
+        self.content.edit_quietly(|current| {
+            // Equal text is not a change: don't invalidate every cached layout.
+            if **current == *content {
+                return Edit::Unchanged;
+            }
+            *current = content;
+            Edit::Changed
+        })
     }
 
     // Appends to the content, without refreshing the screen being laid out.
@@ -426,9 +437,10 @@ impl TextView {
     /// # When the content is read
     ///
     /// The source is read at most once per layout pass, which is once per
-    /// screen refresh: the first time during a refresh that a parent asks
+    /// screen refresh, or twice when the screen is laid out again (see
+    /// [`set_content`](Self::set_content)): the first time that a parent asks
     /// this view for its layout key, whether it needs a relayout, its size,
-    /// or lays it out. The result is kept until the next refresh, so the text
+    /// or lays it out. The result is kept until the next pass, so the text
     /// that is drawn is the text that was measured, and parents see a
     /// consistent size for the whole pass. If the text is different from last
     /// time, the layout key changes, so containers that cache sizes (such as
@@ -521,10 +533,9 @@ impl TextView {
     ///
     /// If this view shares its content (see
     /// [`new_with_content`](Self::new_with_content)), the source writes into
-    /// the shared content, so the other views sharing it follow. The ones
-    /// laid out before this view show it at the next refresh, which only
-    /// happens when something else triggers it (an event, a change to a
-    /// shared value, or [`Cursive::set_fps`](crate::Cursive::set_fps)).
+    /// the shared content, so the other views sharing it follow, in the
+    /// same refresh: when the ones laid out before this view read the
+    /// content, the screen is laid out once more before it is drawn.
     pub fn set_source<T, S>(&mut self, source: T)
     where
         T: IntoTextSource<S>,
@@ -575,34 +586,25 @@ impl TextView {
         match &source.kind {
             SourceKind::Closure(f) => {
                 drop(state);
-                self.publish(Arc::new(f()));
+                self.content.publish(Arc::new(f()));
             }
             SourceKind::Derived(derived) => {
                 let snapshot = derived.snapshot();
-                // Unless the content changed since, through a shared handle.
-                let unchanged = Published {
-                    source: snapshot.version(),
-                    content: self.content.version(),
-                };
-                if state.published == Some(unchanged) {
+                // The content is only read when the source didn't change: see `publish`.
+                let is_published = state.published.is_some_and(|published| {
+                    published.source == snapshot.version()
+                        // Unless the content changed since, through a shared handle.
+                        && published.content == self.content.version()
+                });
+                if is_published {
                     return;
                 }
                 state.published = Some(Published {
                     source: snapshot.version(),
-                    content: self.publish(snapshot.into_value()),
+                    content: self.content.publish(snapshot.into_value()),
                 });
             }
         }
-    }
-
-    // Replaces the content with `text`, if it's different, and returns the content's version.
-    fn publish(&self, text: InnerContentType) -> Version {
-        let current = self.content.snapshot();
-        // Equal text is not a change: don't invalidate every cached layout.
-        if **current.value() == *text {
-            return current.version();
-        }
-        self.content.replace_quietly(text)
     }
 
     /// Sets the effect for the entire content.
@@ -705,7 +707,12 @@ impl TextView {
     ///
     /// During a layout (from the `layout` of a parent view), this doesn't
     /// refresh the screen again: the view shows the new text when it is laid
-    /// out. Other views sharing its content show it at the next refresh.
+    /// out. Other views sharing its content show it in the same refresh. If
+    /// a view read the content earlier in the same layout, such as this view
+    /// when its parent measured it, the screen is laid out a second time
+    /// before it is drawn: a parent setting a different text at each layout
+    /// lays the screen out twice per refresh, and refreshes the screen a few
+    /// more times after a change.
     pub fn set_content<S>(&mut self, content: S)
     where
         S: Into<StyledString>,
@@ -713,7 +720,7 @@ impl TextView {
         self.source = None;
         let content = content.into();
         if current_pass().is_some() {
-            self.publish(Arc::new(content));
+            self.content.publish(Arc::new(content));
         } else {
             self.content.set_content(content);
         }
@@ -1889,6 +1896,65 @@ mod tests {
         printed.lock().clear();
         runner.step();
         assert!(printed.lock().contains("changed"));
+    }
+
+    #[test]
+    fn a_view_laid_out_before_a_live_view_sharing_its_content_shows_its_text() {
+        let status = Shared::new("offline");
+        let content = TextContent::new("");
+        let mut siv = Cursive::new();
+        // The layers are laid out from the back.
+        siv.add_fullscreen_layer(TextView::new_with_content(content.clone()));
+        siv.add_layer(TextView::new_with_content(content).source(status.map(|s| s.to_string())));
+        let size = Vec2::new(12, 5);
+        let first_row = |siv: &mut Cursive| {
+            siv.layout(size);
+            let printed = buffer(size);
+            siv.draw(&printed);
+            lines(&printed).swap_remove(0)
+        };
+        assert_eq!(first_row(&mut siv), "offline.....");
+        siv.take_shared_changes();
+
+        status.set("online");
+        assert!(siv.take_shared_changes());
+        assert_eq!(first_row(&mut siv), "online......");
+        assert!(!siv.take_shared_changes());
+    }
+
+    #[test]
+    fn live_views_writing_contents_read_behind_them_show_the_last_text() {
+        let status = Shared::new("off");
+        let first = TextContent::new("");
+        let second = TextContent::new("");
+        let mut siv = Cursive::new();
+        // The layers are laid out from the back: each live view writes a content that a view
+        // behind it read.
+        siv.add_fullscreen_layer(TextView::new_with_content(second.clone()));
+        siv.add_layer(TextView::new_with_content(second).source({
+            let first = first.clone();
+            move || format!("{}!", first.get_content().source())
+        }));
+        siv.add_layer(TextView::new_with_content(first).source(status.map(|s| s.to_string())));
+        let size = Vec2::new(12, 5);
+        let first_row = |siv: &mut Cursive| {
+            siv.layout(size);
+            let printed = buffer(size);
+            siv.draw(&printed);
+            lines(&printed).swap_remove(0)
+        };
+        for _ in 0..2 {
+            first_row(&mut siv);
+        }
+        siv.take_shared_changes();
+
+        status.set("on");
+        assert!(siv.take_shared_changes());
+        first_row(&mut siv);
+        // Two passes were not enough: the next poll refreshes again.
+        assert!(siv.take_shared_changes());
+        assert_eq!(first_row(&mut siv), "on!.........");
+        assert!(!siv.take_shared_changes());
     }
 
     #[test]
