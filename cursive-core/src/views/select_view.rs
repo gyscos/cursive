@@ -712,12 +712,9 @@ impl<T: 'static + Send + Sync> SelectView<T> {
         // The rows shown before the first build didn't come from the list: its key function may
         // not read them. An empty list stands for the one before it, so its selection can come
         // back.
-        let shown: &[Item<T>] = if source.shown.is_none() {
-            &[]
-        } else {
-            &self.items
-        };
-        let previous = if source.shown.is_none() {
+        let from_list = source.shown.is_some();
+        let shown: &[Item<T>] = if from_list { &self.items } else { &[] };
+        let previous = if !from_list {
             None
         } else if focus < self.items.len() {
             Some(Previous {
@@ -733,7 +730,7 @@ impl<T: 'static + Send + Sync> SelectView<T> {
         let rebuilt = source.list.rebuild(shown, previous);
         source.shown = Some(rebuilt.version);
         let mut old = std::mem::replace(&mut self.items, rebuilt.items);
-        if self.items.is_empty() && focus < old.len() {
+        if self.items.is_empty() && from_list && focus < old.len() {
             source.emptied = Some(old.swap_remove(focus));
         } else if !self.items.is_empty() {
             source.emptied = None;
@@ -1473,11 +1470,11 @@ struct KeyedList<L, K, S, KeyFn, LabelFn> {
 }
 
 impl<L, K, S, KeyFn, LabelFn> KeyedList<L, K, S, KeyFn, LabelFn> {
-    // Where to select, in `items`, the item that `previous` selected.
+    // Where to select, among the items with the keys `keys`, the item that `previous` selected.
     //
     // If it's gone, selects the closest one of those before it that are still there, else of
     // those after it.
-    fn reselect<T>(&self, previous: Option<Previous<'_, T>>, items: &[Item<T>]) -> usize
+    fn reselect<T>(&self, previous: Option<Previous<'_, T>>, keys: &[K]) -> usize
     where
         K: Eq + Hash,
         KeyFn: Fn(&T) -> K,
@@ -1489,27 +1486,27 @@ impl<L, K, S, KeyFn, LabelFn> KeyedList<L, K, S, KeyFn, LabelFn> {
         else {
             return 0;
         };
-        if items.is_empty() {
+        if keys.is_empty() {
             return 0;
         }
         let key = (self.key)(&shown[selected].value);
-        if let Some(index) = items.iter().position(|item| (self.key)(&item.value) == key) {
+        if let Some(index) = keys.iter().position(|other| *other == key) {
             return index;
         }
 
         // A map rather than a scan per item: when a block before the selection goes, the scan
         // would cost the size of the block times that of the list.
-        let mut indices = HashMap::with_capacity(items.len());
-        for (index, item) in items.iter().enumerate() {
+        let mut indices = HashMap::with_capacity(keys.len());
+        for (index, key) in keys.iter().enumerate() {
             // With duplicate keys, the first one.
-            indices.entry((self.key)(&item.value)).or_insert(index);
+            indices.entry(key).or_insert(index);
         }
         let before = shown[..selected].iter().rev();
         let after = shown[selected + 1..].iter();
         before
             .chain(after)
             .find_map(|item| indices.get(&(self.key)(&item.value)).copied())
-            .unwrap_or_else(|| selected.min(items.len() - 1))
+            .unwrap_or_else(|| selected.min(keys.len() - 1))
     }
 }
 
@@ -1534,12 +1531,13 @@ where
             .iter()
             .map(|value| Item::new((self.label)(value).into(), value.clone()))
             .collect();
-        for (item, old) in items.iter_mut().zip(shown) {
-            if (self.key)(&item.value) == (self.key)(&old.value) {
+        let keys: Vec<K> = items.iter().map(|item| (self.key)(&item.value)).collect();
+        for ((item, key), old) in items.iter_mut().zip(&keys).zip(shown) {
+            if *key == (self.key)(&old.value) {
                 item.id = old.id;
             }
         }
-        let focus = self.reselect(previous, &items);
+        let focus = self.reselect(previous, &keys);
         Rebuilt {
             items,
             version,
@@ -2147,6 +2145,60 @@ mod list_tests {
         list.set(vec![Some(2), Some(1)]);
         view.layout(SIZE);
         assert_eq!(view.selection().as_deref(), Some(&Some(1)));
+    }
+
+    #[test]
+    fn following_a_list_that_starts_empty_ignores_the_rows_that_were_there() {
+        // A placeholder, which the key function of the list can't read.
+        let mut view = SelectView::new().item("Loading...", None);
+        let list: Shared<Vec<Option<u32>>> = Shared::new(Vec::new());
+        view.set_items_source(&list, |id| id.unwrap(), |id| id.unwrap().to_string());
+        list.set(vec![Some(1), Some(2)]);
+        view.layout(SIZE);
+        assert_eq!(view.selection().as_deref(), Some(&Some(1)));
+    }
+
+    #[test]
+    fn a_row_that_was_there_does_not_pick_the_selection() {
+        let mut view = SelectView::new().item("Loading...", 7u32);
+        let list: Shared<Vec<u32>> = Shared::new(Vec::new());
+        view.set_items_source(&list, |id| *id, |id| id.to_string());
+        list.set(vec![1, 2, 7]);
+        view.layout(SIZE);
+        assert_eq!(view.selection().as_deref(), Some(&1));
+    }
+
+    #[test]
+    fn following_another_list_that_is_empty_forgets_the_selection() {
+        let first = Shared::new(rows([1, 2, 3]));
+        let mut view = following(&first).selected(1);
+        let second = Shared::new(Vec::new());
+        view.set_items_source(&second, |row| row.id, |row| row.name.clone());
+        second.set(rows([1, 2, 3]));
+        view.layout(SIZE);
+        assert_eq!(selected_id(&view), Some(1));
+    }
+
+    #[test]
+    fn a_rebuild_calls_the_key_function_at_most_twice_per_item() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let list = Shared::new(rows(0..10));
+        let counted = Arc::clone(&calls);
+        let mut view = SelectView::new().items_source(
+            &list,
+            move |row| {
+                counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                row.id
+            },
+            |row| row.name.clone(),
+        );
+        calls.store(0, std::sync::atomic::Ordering::Relaxed);
+
+        // The selected row moves to the end.
+        list.set(rows((0..10).rev()));
+        view.layout(SIZE);
+        assert!(calls.load(std::sync::atomic::Ordering::Relaxed) <= 2 * 10 + 1);
+        assert_eq!(selected_id(&view), Some(0));
     }
 
     #[test]
