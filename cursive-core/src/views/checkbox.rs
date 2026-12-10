@@ -7,7 +7,7 @@ use crate::{
     style::PaletteStyle,
     utils::{
         markup::StyledString,
-        shared::{Edit, Shared, Writable},
+        shared::{Shared, Writable},
     },
     view::{CannotFocus, View},
 };
@@ -209,13 +209,8 @@ impl Checkbox {
 
     /// Toggles the checkbox state.
     pub fn toggle(&mut self) -> EventResult {
-        // Under the lock of the value, so that a change made elsewhere is not lost.
-        let mut before = false;
-        super::shared_write::edit(&self.checked, |value| {
-            before = **value;
-            *value = Arc::new(!before);
-            Edit::Changed
-        });
+        let before = self.is_checked();
+        super::shared_write::replace(&self.checked, !before);
         // A part of a larger value can store something else than what was given (see
         // `Shared::lens`).
         let checked = self.is_checked();

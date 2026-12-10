@@ -3,7 +3,7 @@ use crate::{
     direction::{Direction, Orientation},
     event::{Callback, Event, EventResult, Key, MouseButton, MouseEvent},
     style::PaletteStyle,
-    utils::shared::{Edit, Shared, Writable},
+    utils::shared::{Shared, Writable},
     view::{CannotFocus, SizeConstraint, View},
 };
 use std::ops::Range;
@@ -114,7 +114,7 @@ impl SliderView {
     /// Returns an event result with a possible callback,
     /// if `on_change` was set..
     pub fn set_value(&mut self, value: usize) -> EventResult {
-        self.change(|_| Some(value));
+        self.store(value);
         self.change_result(self.get_value())
     }
 
@@ -185,34 +185,19 @@ impl SliderView {
         self.value.clone()
     }
 
-    // Changes the value under its lock, so that a change made elsewhere in the meantime is not
-    // lost. `f` gets the current value, in the range, and returns the new one, or `None` to keep
-    // it. The new value is moved into the range.
-    fn change(&self, f: impl FnOnce(usize) -> Option<usize>) -> Write {
-        let mut before = None;
-        super::shared_write::edit(&self.value, |value| {
-            let current = self.clamp(**value);
-            let Some(new) = f(current) else {
-                return Edit::Unchanged;
-            };
-            before = Some(current);
-            let new = self.clamp(new);
-            if new == **value {
-                return Edit::Unchanged;
-            }
-            *value = Arc::new(new);
-            Edit::Changed
-        });
-        let Some(before) = before else {
-            return Write::Declined;
-        };
-        // A part of a larger value can store something else than what was given (see
-        // `Shared::lens`).
-        let stored = self.get_value();
-        if stored == before {
-            Write::Kept
-        } else {
-            Write::Stored(stored)
+    // Stores `value`, moved into the range. Returns the value that this stored, if it changed: a
+    // part of a larger value can store something else than what was given (see `Shared::lens`).
+    fn store(&mut self, value: usize) -> Option<usize> {
+        let before = self.get_value();
+        super::shared_write::replace(&self.value, self.clamp(value));
+        Some(self.get_value()).filter(|stored| *stored != before)
+    }
+
+    // Moves to `value`, and reports it if it changed.
+    fn move_to(&mut self, value: usize) -> EventResult {
+        match self.store(value) {
+            Some(stored) => self.change_result(stored),
+            None => EventResult::Consumed(None),
         }
     }
 
@@ -236,7 +221,7 @@ impl SliderView {
     pub fn set_range(&mut self, range: Range<usize>) {
         self.range = range;
         // Writes the value moved into the new range, if it was outside.
-        self.change(Some);
+        self.store(self.get_value());
     }
 
     /// Gets the range of values.
@@ -323,21 +308,19 @@ impl SliderView {
     }
 
     fn slide_plus(&mut self) -> EventResult {
-        let end = self.range.end;
-        match self.change(|value| value.checked_add(1).filter(|next| *next < end)) {
-            Write::Stored(value) => self.change_result(value),
-            Write::Kept => EventResult::Consumed(None),
-            Write::Declined => EventResult::Ignored,
+        let value = self.get_value();
+        if value >= self.range.end.saturating_sub(1) {
+            return EventResult::Ignored;
         }
+        self.move_to(value + 1)
     }
 
     fn slide_minus(&mut self) -> EventResult {
-        let start = self.range.start;
-        match self.change(|value| (value > start).then(|| value - 1)) {
-            Write::Stored(value) => self.change_result(value),
-            Write::Kept => EventResult::Consumed(None),
-            Write::Declined => EventResult::Ignored,
+        let value = self.get_value();
+        if value <= self.range.start {
+            return EventResult::Ignored;
         }
+        self.move_to(value - 1)
     }
 
     /// Returns the closest value in the range, or its start if it is empty.
@@ -363,11 +346,7 @@ impl SliderView {
 
     /// Moves to the value shown at the given cell, and reports it if it changed.
     fn move_to_cell(&mut self, cell: usize) -> EventResult {
-        let target = self.value_at(cell);
-        match self.change(|value| (value != target).then_some(target)) {
-            Write::Stored(value) => self.change_result(value),
-            Write::Kept | Write::Declined => EventResult::Consumed(None),
-        }
+        self.move_to(self.value_at(cell))
     }
 
     /// Returns the value shown at the given cell, or the closest one.
@@ -375,17 +354,6 @@ impl SliderView {
         let cell = cell.min(self.cells.saturating_sub(1));
         self.range.start + scale(cell, self.cells, self.range.len())
     }
-}
-
-/// What a change made from a slider did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Write {
-    /// The value is now this one.
-    Stored(usize),
-    /// The value is as it was: the new one was equal, or the value didn't store it.
-    Kept,
-    /// No new value was asked for.
-    Declined,
 }
 
 /// Maps `index`, out of `from` evenly spaced positions, to the closest of `to` positions.
