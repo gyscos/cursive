@@ -32,6 +32,8 @@
   changes, at most once per poll of the event loop, and `Cursive::remove_observer`.
 - `SelectView::remove_item` of the selected first item returns the `on_select` callback for the
   item that takes its place.
+- `EditView` no longer runs `on_edit` for a removal that removes nothing, such as `remove(0)`,
+  Ctrl-U at the start of the text or Ctrl-K at its end.
 - `SliderView` no longer has to be drawn one cell per step: `SliderView::length` takes a
   `SizeConstraint` (`Fixed(n)`, `Full`...), and spreads the steps evenly over the cells. With more
   steps than cells, the arrow keys still move one step at a time and a click picks the closest

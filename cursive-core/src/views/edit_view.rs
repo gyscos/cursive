@@ -417,7 +417,9 @@ impl EditView {
     ///
     /// Edits are made on the latest value, under its lock: typing never overwrites a change
     /// made elsewhere. Only edits made from this view run the `on_edit` callback, and only they
-    /// are limited by [`max_content_width`](Self::set_max_content_width).
+    /// are limited by [`max_content_width`](Self::set_max_content_width). The view reads back
+    /// what an edit stored: a write from another thread at the same moment can make `on_edit`
+    /// see that text.
     ///
     /// The current content of the view is dropped, and the cursor moves to the end.
     ///

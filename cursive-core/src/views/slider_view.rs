@@ -183,7 +183,12 @@ impl SliderView {
     // part of a larger value can store something else than what was given (see `Shared::lens`).
     fn store(&mut self, value: usize) -> Option<usize> {
         let before = self.get_value();
-        super::shared_write::replace(&self.value, self.clamp(value));
+        let value = self.clamp(value);
+        // The value shown: a shared value outside of the range stays as it is.
+        if value == before {
+            return None;
+        }
+        super::shared_write::replace(&self.value, value);
         Some(self.get_value()).filter(|stored| *stored != before)
     }
 
@@ -310,10 +315,11 @@ impl SliderView {
 
     fn slide_plus(&mut self) -> EventResult {
         let value = self.get_value();
-        if value >= self.range.end.saturating_sub(1) {
+        let last = self.range.end.saturating_sub(1);
+        if value >= last {
             return EventResult::Ignored;
         }
-        self.move_to(value + 1)
+        self.slide_through(value + 1..=last)
     }
 
     fn slide_minus(&mut self) -> EventResult {
@@ -321,7 +327,18 @@ impl SliderView {
         if value <= self.range.start {
             return EventResult::Ignored;
         }
-        self.move_to(value - 1)
+        self.slide_through((self.range.start..value).rev())
+    }
+
+    // Moves to each of `targets` in turn until the value stored changes, and reports it: a part
+    // of a larger value may store a target back as the current value.
+    fn slide_through(&mut self, targets: impl Iterator<Item = usize>) -> EventResult {
+        for target in targets {
+            if let Some(stored) = self.store(target) {
+                return self.change_result(stored);
+            }
+        }
+        EventResult::Consumed(None)
     }
 
     /// Returns the closest value in the range, or its start if it is empty.

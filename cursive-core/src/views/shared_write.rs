@@ -90,15 +90,46 @@ impl<T: Send + Sync + 'static> SharedSelection<T> {
         (self.eq)(item, value)
     }
 
-    /// Sets the value to a copy of `item`, unless it is equal already, and returns the version
-    /// after the change.
-    pub(crate) fn select(&self, item: &T) -> Version {
+    /// A copy of `value`.
+    pub(crate) fn copy(&self, value: &T) -> T {
+        (self.clone)(value)
+    }
+
+    /// Sets the value to a copy of `item`, unless it is equal already.
+    pub(crate) fn select(&self, item: &T) {
+        self.select_if(item, |_| true);
+    }
+
+    /// Sets the value to a copy of `item` if it is equal to `current`, in one write: a value
+    /// written meanwhile stays.
+    pub(crate) fn replace(&self, current: &T, item: &T) -> Replacement {
+        self.select_if(item, |value| (self.eq)(current, value))
+    }
+
+    // Sets the value to a copy of `item` if `condition` holds for it, unless it is equal already.
+    fn select_if(&self, item: &T, condition: impl FnOnce(&T) -> bool) -> Replacement {
+        let mut replacement = Replacement::Kept;
+        // Swapped with the old value, which is dropped after the value is unlocked.
+        let mut old = None;
         edit_by(&self.value, self.eq, |value| {
+            if !condition(value) {
+                return Edit::Unchanged;
+            }
+            replacement = Replacement::Replaced;
             if (self.eq)(item, value) {
                 return Edit::Unchanged;
             }
-            *value = Arc::new((self.clone)(item));
+            old = Some(std::mem::replace(value, Arc::new((self.clone)(item))));
             Edit::Changed
-        })
+        });
+        replacement
     }
+}
+
+/// Whether [`SharedSelection::replace`] gave the value the new item (or found it there), or
+/// kept another one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Replacement {
+    Replaced,
+    Kept,
 }

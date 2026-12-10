@@ -132,8 +132,39 @@ fn a_slider_reports_the_value_that_was_stored() {
     // Step 11 is stored as step 12.
     assert_eq!(press(&mut slider, Key::Right), 12);
     assert_eq!(slider.get_value(), 12);
-    // Step 11 again, stored as 12: no change.
-    assert_eq!(press(&mut slider, Key::Left), 0);
+}
+
+#[test]
+fn the_arrow_keys_step_past_the_values_that_a_lens_stores_back() {
+    // 21 steps over a volume kept in tenths: odd steps are stored as the next even one.
+    let volume = Shared::new(0.6_f32);
+    let mut slider = SliderView::horizontal(21).shared_value(volume.lens(
+        |volume| (volume * 20.0).round() as usize,
+        |volume, step| *volume = (step as f32 / 2.0).round() / 10.0,
+    ));
+
+    slider.on_event(Event::Key(Key::Left));
+    assert_eq!(*volume.get(), 0.5);
+    while slider.on_event(Event::Key(Key::Left)).is_consumed() {}
+    assert_eq!(*volume.get(), 0.0);
+}
+
+#[test]
+fn clicking_the_handle_of_a_slider_out_of_its_range_leaves_the_value() {
+    use crate::event::{MouseButton, MouseEvent};
+
+    let width = Shared::new(100);
+    let mut slider =
+        SliderView::with_range(Orientation::Horizontal, 0..10).shared_value(width.clone());
+    let size = slider.required_size(Vec2::new(40, 1));
+    slider.layout(size);
+    // The handle shows 9, in the last cell.
+    slider.on_event(Event::Mouse {
+        event: MouseEvent::Press(MouseButton::Left),
+        position: Vec2::new(size.x - 1, 0),
+        offset: Vec2::zero(),
+    });
+    assert_eq!(*width.get(), 100);
 }
 
 #[test]
@@ -273,6 +304,150 @@ fn removing_the_selected_first_item_runs_on_select() {
     callback(&mut Cursive::new());
     assert_eq!(*city.get(), "b");
     assert_eq!(*selected.get(), "b");
+}
+
+#[derive(Clone)]
+struct Order {
+    size: u32,
+    note: String,
+}
+
+#[test]
+fn a_change_to_another_part_of_a_value_keeps_the_selected_item() {
+    let order = Shared::new(Order {
+        size: 3,
+        note: String::new(),
+    });
+    let mut select = SelectView::new()
+        .with_all([("Small", 1), ("Large", 3), ("Default", 1)])
+        .shared_selection(order.lens(|order| order.size, |order, size| order.size = size));
+    select.on_event(Event::Key(Key::Down));
+    assert_eq!(select.selected_id(), Some(2));
+
+    order.update(|order| order.note.push('x'));
+    assert_eq!(select.selected_id(), Some(2));
+}
+
+#[test]
+fn sorting_a_bound_list_keeps_the_selected_item_among_equal_values() {
+    let size = Shared::new(1);
+    let mut select = SelectView::new()
+        .with_all([("B", 1), ("A", 1)])
+        .shared_selection(&size);
+    select.set_selection(1);
+
+    select.sort_by_label();
+    assert_eq!(select.selected_id(), Some(0));
+}
+
+#[test]
+fn removing_the_selected_item_keeps_a_selection_made_meanwhile() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+    // How long a comparison waits for the other thread: the view may hold the value locked, and
+    // then the other thread writes after it.
+    const WAIT: Duration = Duration::from_millis(100);
+    // The comparisons until the one that tells whether the removed item had the shared value.
+    const CHECK: usize = 3;
+
+    // Compared by name, and runs the hook at the `CHECK`th comparison.
+    #[derive(Clone)]
+    struct City {
+        name: &'static str,
+        hook: Arc<Mutex<Hook>>,
+    }
+
+    #[derive(Default)]
+    struct Hook {
+        comparisons: usize,
+        run: Option<Box<dyn FnOnce() + Send>>,
+    }
+
+    impl PartialEq for City {
+        fn eq(&self, other: &City) -> bool {
+            let run = {
+                let mut hook = self.hook.lock().unwrap();
+                hook.comparisons += 1;
+                if hook.comparisons == CHECK {
+                    hook.run.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(run) = run {
+                run();
+            }
+            self.name == other.name
+        }
+    }
+
+    let hook: Arc<Mutex<Hook>> = Arc::default();
+    let city = |name| City {
+        name,
+        hook: Arc::clone(&hook),
+    };
+    let selected = Shared::new(city("A"));
+    let mut select = SelectView::new()
+        .with_all([("A", city("A")), ("B", city("B")), ("C", city("C"))])
+        .shared_selection(&selected);
+    select.selected_id();
+    let writer: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::default();
+    *hook.lock().unwrap() = Hook {
+        comparisons: 0,
+        run: Some(Box::new({
+            let (selected, writer, c) = (selected.clone(), Arc::clone(&writer), city("C"));
+            move || {
+                let (done, written) = mpsc::channel();
+                *writer.lock().unwrap() = Some(std::thread::spawn(move || {
+                    selected.set(c);
+                    let _ = done.send(());
+                }));
+                let _ = written.recv_timeout(WAIT);
+            }
+        })),
+    };
+
+    select.remove_item(0);
+    writer.lock().unwrap().take().unwrap().join().unwrap();
+    assert_eq!(selected.get().name, "C");
+}
+
+#[test]
+fn a_selection_replaced_by_a_list_can_read_it_when_dropped() {
+    use std::sync::Arc;
+    type Slot = Arc<parking_lot::Mutex<Option<Shared<City>>>>;
+
+    // Compared by name, and reads the selection that holds it, when dropped.
+    #[derive(Clone)]
+    struct City(&'static str, Slot);
+
+    impl PartialEq for City {
+        fn eq(&self, other: &City) -> bool {
+            self.0 == other.0
+        }
+    }
+
+    impl Drop for City {
+        fn drop(&mut self) {
+            if let Some(selected) = self.1.lock().as_ref() {
+                selected.version();
+            }
+        }
+    }
+
+    let slot = Slot::default();
+    let selected = Shared::new(City("a", Arc::clone(&slot)));
+    *slot.lock() = Some(selected.clone());
+    let mut select = SelectView::new()
+        .with_all([
+            ("a", City("a", Arc::clone(&slot))),
+            ("b", City("b", Arc::clone(&slot))),
+        ])
+        .shared_selection(&selected);
+    select.set_selection(1);
+    assert_eq!(selected.get().0, "b");
+    slot.lock().take();
 }
 
 #[test]
