@@ -3,6 +3,7 @@ use crate::{
     direction::{Direction, Orientation},
     event::{Callback, Event, EventResult, Key, MouseButton, MouseEvent},
     style::PaletteStyle,
+    utils::shared::{Edit, Shared, Writable},
     view::{CannotFocus, SizeConstraint, View},
 };
 use std::ops::Range;
@@ -50,12 +51,16 @@ type SliderCallback = dyn Fn(&mut Cursive, usize) + Send + Sync;
 ///     .length(SizeConstraint::Fixed(30))
 ///     .value(5);
 /// ```
+///
+/// Its value can also be shared with the rest of the application through a [`Shared`] value, or
+/// a part of one (see [`shared_value`](SliderView::shared_value)).
 pub struct SliderView {
     orientation: Orientation,
     on_change: Option<Arc<SliderCallback>>,
     on_enter: Option<Arc<SliderCallback>>,
-    // Always in `range`, or its start if the range is empty.
-    value: usize,
+    // Possibly shared with other code, and changed there: read it with `get_value`, which keeps
+    // it in `range`.
+    value: Writable<usize>,
     range: Range<usize>,
     length: SizeConstraint,
     // Number of cells drawn, decided in `layout`.
@@ -82,7 +87,7 @@ impl SliderView {
     pub fn with_range(orientation: Orientation, range: Range<usize>) -> Self {
         SliderView {
             orientation,
-            value: range.start,
+            value: Writable::from(Shared::new(range.start)),
             range,
             length: SizeConstraint::Free,
             cells: 0,
@@ -109,8 +114,8 @@ impl SliderView {
     /// Returns an event result with a possible callback,
     /// if `on_change` was set..
     pub fn set_value(&mut self, value: usize) -> EventResult {
-        self.value = self.clamp(value);
-        self.get_change_result()
+        self.change(|_| Some(value));
+        self.change_result(self.get_value())
     }
 
     /// Sets the current value.
@@ -124,8 +129,91 @@ impl SliderView {
     }
 
     /// Gets the current value.
+    ///
+    /// With a [shared value](Self::set_shared_value) outside of the range, this is the closest
+    /// end of the range.
     pub fn get_value(&self) -> usize {
-        self.value
+        self.clamp(*self.value.get())
+    }
+
+    /// Shares the value of this slider with `value`: a [`Shared`] value, or a part of one (see
+    /// [`Shared::lens`]).
+    ///
+    /// Values are in the units of the [range](Self::with_range). Moving the slider changes
+    /// `value`, and changes made to `value` from anywhere, including other threads, show in the
+    /// slider at the next refresh, which they trigger (see [`shared`](crate::utils::shared)).
+    /// A value outside of the range shows at its closest end. Only changes made from this view,
+    /// or through [`set_value`](Self::set_value), run the `on_change` callback, with the value
+    /// that `value` stored: a part of a larger value may store another one. A step that leaves
+    /// it as it was doesn't run `on_change`.
+    ///
+    /// The current value of the slider is dropped.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use cursive_core::direction::Orientation;
+    /// use cursive_core::utils::shared::Shared;
+    /// use cursive_core::views::{SliderView, TextView};
+    ///
+    /// let width = Shared::new(9);
+    /// let slider = SliderView::with_range(Orientation::Horizontal, 5..21).shared_value(width.clone());
+    /// let label = TextView::live(width.map(|w| format!("Width: {w}")));
+    /// ```
+    pub fn set_shared_value<W>(&mut self, value: W)
+    where
+        W: Into<Writable<usize>>,
+    {
+        self.value = value.into();
+    }
+
+    /// Shares the value of this slider with `value`.
+    ///
+    /// Chainable variant of [`set_shared_value`](Self::set_shared_value).
+    #[must_use]
+    pub fn shared_value<W>(self, value: W) -> Self
+    where
+        W: Into<Writable<usize>>,
+    {
+        self.with(|s| s.set_shared_value(value))
+    }
+
+    /// Returns the value of this slider, which can be changed from anywhere.
+    ///
+    /// See [`set_shared_value`](Self::set_shared_value).
+    pub fn get_shared_value(&self) -> Writable<usize> {
+        self.value.clone()
+    }
+
+    // Changes the value under its lock, so that a change made elsewhere in the meantime is not
+    // lost. `f` gets the current value, in the range, and returns the new one, or `None` to keep
+    // it. The new value is moved into the range.
+    fn change(&self, f: impl FnOnce(usize) -> Option<usize>) -> Write {
+        let mut before = None;
+        super::shared_write::edit(&self.value, |value| {
+            let current = self.clamp(**value);
+            let Some(new) = f(current) else {
+                return Edit::Unchanged;
+            };
+            before = Some(current);
+            let new = self.clamp(new);
+            if new == **value {
+                return Edit::Unchanged;
+            }
+            *value = Arc::new(new);
+            Edit::Changed
+        });
+        let Some(before) = before else {
+            return Write::Declined;
+        };
+        // A part of a larger value can store something else than what was given (see
+        // `Shared::lens`).
+        let stored = self.get_value();
+        if stored == before {
+            Write::Kept
+        } else {
+            Write::Stored(stored)
+        }
     }
 
     /// Sets the end of the range: values go up to `max_value - 1`.
@@ -147,7 +235,8 @@ impl SliderView {
     /// without calling `on_change`: set the range before the value.
     pub fn set_range(&mut self, range: Range<usize>) {
         self.range = range;
-        self.value = self.clamp(self.value);
+        // Writes the value moved into the new range, if it was outside.
+        self.change(Some);
     }
 
     /// Gets the range of values.
@@ -224,9 +313,9 @@ impl SliderView {
         self.with(|s| s.set_on_enter(callback))
     }
 
-    fn get_change_result(&self) -> EventResult {
+    // Runs `on_change` with `value`, which this view just stored.
+    fn change_result(&self, value: usize) -> EventResult {
         EventResult::Consumed(self.on_change.clone().map(|cb| {
-            let value = self.value;
             Callback::from_fn(move |s| {
                 cb(s, value);
             })
@@ -234,20 +323,20 @@ impl SliderView {
     }
 
     fn slide_plus(&mut self) -> EventResult {
-        if self.value < self.range.end.saturating_sub(1) {
-            self.value += 1;
-            self.get_change_result()
-        } else {
-            EventResult::Ignored
+        let end = self.range.end;
+        match self.change(|value| value.checked_add(1).filter(|next| *next < end)) {
+            Write::Stored(value) => self.change_result(value),
+            Write::Kept => EventResult::Consumed(None),
+            Write::Declined => EventResult::Ignored,
         }
     }
 
     fn slide_minus(&mut self) -> EventResult {
-        if self.value > self.range.start {
-            self.value -= 1;
-            self.get_change_result()
-        } else {
-            EventResult::Ignored
+        let start = self.range.start;
+        match self.change(|value| (value > start).then(|| value - 1)) {
+            Write::Stored(value) => self.change_result(value),
+            Write::Kept => EventResult::Consumed(None),
+            Write::Declined => EventResult::Ignored,
         }
     }
 
@@ -265,17 +354,20 @@ impl SliderView {
 
     /// Returns the cell that shows the current value.
     fn handle_cell(&self) -> usize {
-        scale(self.value - self.range.start, self.range.len(), self.cells)
+        scale(
+            self.get_value() - self.range.start,
+            self.range.len(),
+            self.cells,
+        )
     }
 
     /// Moves to the value shown at the given cell, and reports it if it changed.
     fn move_to_cell(&mut self, cell: usize) -> EventResult {
-        let value = self.value_at(cell);
-        if value == self.value {
-            return EventResult::Consumed(None);
+        let target = self.value_at(cell);
+        match self.change(|value| (value != target).then_some(target)) {
+            Write::Stored(value) => self.change_result(value),
+            Write::Kept | Write::Declined => EventResult::Consumed(None),
         }
-        self.value = value;
-        self.get_change_result()
     }
 
     /// Returns the value shown at the given cell, or the closest one.
@@ -283,6 +375,17 @@ impl SliderView {
         let cell = cell.min(self.cells.saturating_sub(1));
         self.range.start + scale(cell, self.cells, self.range.len())
     }
+}
+
+/// What a change made from a slider did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Write {
+    /// The value is now this one.
+    Stored(usize),
+    /// The value is as it was: the new one was equal, or the value didn't store it.
+    Kept,
+    /// No new value was asked for.
+    Declined,
 }
 
 /// Maps `index`, out of `from` evenly spaced positions, to the closest of `to` positions.
@@ -353,7 +456,7 @@ impl View for SliderView {
             Event::Key(Key::Up) if self.orientation == Orientation::Vertical => self.slide_minus(),
             Event::Key(Key::Down) if self.orientation == Orientation::Vertical => self.slide_plus(),
             Event::Key(Key::Enter) if self.on_enter.is_some() => {
-                let value = self.value;
+                let value = self.get_value();
                 let cb = self.on_enter.clone().unwrap();
                 EventResult::with_cb(move |s| {
                     cb(s, value);

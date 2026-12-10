@@ -168,3 +168,5 @@ mod glyph_tests;
 mod layout_key_tests;
 #[cfg(test)]
 mod robustness_tests;
+#[cfg(test)]
+mod shared_tests;

@@ -69,7 +69,8 @@ impl<T: Send + Sync + 'static> Target<T> for Shared<T> {
 /// [`Shared::lens`]).
 ///
 /// Views that change a value, such as
-/// [`EditView::shared_content`](crate::views::EditView::shared_content), take one. A `Shared`
+/// [`EditView::shared_content`](crate::views::EditView::shared_content) or
+/// [`Checkbox::shared_checked`](crate::views::Checkbox::shared_checked), take one. A `Shared`
 /// converts into it, and it converts into a [`Derived`] value for views that only read.
 ///
 /// Cloning it gives another handle to the same value.
@@ -228,27 +229,39 @@ impl<T: Send + Sync + 'static> Shared<T> {
     ///
     /// # Examples
     ///
-    /// An `EditView` changing one field of a larger value:
+    /// A form kept in one value, with an `EditView` and a `Checkbox` each changing one field:
     ///
     /// ```rust
     /// use cursive_core::utils::shared::Shared;
-    /// use cursive_core::views::EditView;
+    /// use cursive_core::views::{Checkbox, EditView};
     ///
     /// #[derive(Clone, Default)]
-    /// struct User {
+    /// struct Signup {
     ///     name: String,
-    ///     id: u32,
+    ///     newsletter: bool,
     /// }
     ///
-    /// let user = Shared::new(User::default());
-    /// let name =
-    ///     EditView::new().shared_content(user.lens(|u| u.name.clone(), |u, name| u.name = name));
+    /// let signup = Shared::new(Signup::default());
+    /// let name = signup.lens(|s| s.name.clone(), |s, name| s.name = name);
+    /// let newsletter = signup.lens(|s| s.newsletter, |s, on| s.newsletter = on);
+    /// let name_field = EditView::new().shared_content(name);
+    /// let newsletter_box = Checkbox::new().shared_checked(newsletter);
     ///
-    /// // Loading another user shows its name.
-    /// user.set(User {
-    ///     name: String::from("Grace"),
-    ///     id: 2,
-    /// });
+    /// // A reset from code shows in both views.
+    /// signup.set(Signup::default());
+    /// ```
+    ///
+    /// A value in another unit: a `SliderView` with 11 steps following a volume from 0.0 to 1.0.
+    ///
+    /// ```rust
+    /// use cursive_core::utils::shared::Shared;
+    /// use cursive_core::views::SliderView;
+    ///
+    /// let volume = Shared::new(0.5_f32);
+    /// let slider = SliderView::horizontal(11).shared_value(volume.lens(
+    ///     |v| (v * 10.0).round() as usize,
+    ///     |v, step| *v = step as f32 / 10.0,
+    /// ));
     /// ```
     pub fn lens<U, G, S>(&self, get: G, set: S) -> Writable<U>
     where

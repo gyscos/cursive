@@ -38,3 +38,70 @@ where
         value.edit(Compare::Never, f)
     }
 }
+
+/// Replaces a value that a view shares, unless it is equal already: see [`edit`].
+pub(crate) fn replace<T>(value: &Writable<T>, new: T) -> Version
+where
+    T: PartialEq + Send + Sync + 'static,
+{
+    edit(value, |current| {
+        // Not a change: a view following a value derived from this one would apply again.
+        if **current == new {
+            return Edit::Unchanged;
+        }
+        *current = Arc::new(new);
+        Edit::Changed
+    })
+}
+
+/// A value that the selection of a view follows, and that selecting an item changes.
+pub(crate) struct SharedSelection<T> {
+    value: Writable<T>,
+    // `PartialEq::eq` and `Clone::clone`, so that only the binding needs these bounds.
+    eq: fn(&T, &T) -> bool,
+    clone: fn(&T) -> T,
+}
+
+impl<T> Clone for SharedSelection<T> {
+    fn clone(&self) -> Self {
+        SharedSelection {
+            value: self.value.clone(),
+            eq: self.eq,
+            clone: self.clone,
+        }
+    }
+}
+
+impl<T: Send + Sync + 'static> SharedSelection<T> {
+    pub(crate) fn new(value: Writable<T>) -> Self
+    where
+        T: PartialEq + Clone,
+    {
+        SharedSelection {
+            value,
+            eq: T::eq,
+            clone: T::clone,
+        }
+    }
+
+    /// The shared value.
+    pub(crate) fn value(&self) -> &Writable<T> {
+        &self.value
+    }
+
+    /// Whether `item` is equal to `value`.
+    pub(crate) fn matches(&self, item: &T, value: &T) -> bool {
+        (self.eq)(item, value)
+    }
+
+    /// Sets the value to a copy of `item`, unless it is equal already.
+    pub(crate) fn select(&self, item: &T) {
+        edit_by(&self.value, self.eq, |value| {
+            if (self.eq)(item, value) {
+                return Edit::Unchanged;
+            }
+            *value = Arc::new((self.clone)(item));
+            Edit::Changed
+        });
+    }
+}
