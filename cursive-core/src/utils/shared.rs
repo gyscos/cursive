@@ -76,6 +76,23 @@
 //! name.set(String::from("Ferris"));
 //! ```
 //!
+//! # Lists
+//!
+//! A [`SelectView`](crate::views::SelectView) can show a list held in a value, such as a
+//! `Vec<T>` (see [`SelectView::items_from`](crate::views::SelectView::items_from)). Each item has
+//! a key: when the list changes, the item that was selected stays selected, wherever it moved.
+//!
+//! ```rust
+//! use cursive_core::utils::shared::Shared;
+//! use cursive_core::views::SelectView;
+//!
+//! let tasks = Shared::new(vec![(1, "Write"), (2, "Review")]);
+//! let list = SelectView::new().items_from(&tasks, |&(id, _)| id, |&(_, name)| name);
+//!
+//! // From anywhere: the list shows it, and keeps its selection.
+//! tasks.update(|tasks| tasks.insert(0, (3, "Plan")));
+//! ```
+//!
 //! # How it works
 //!
 //! Values are pulled rather than pushed: a change doesn't run any code in the views that show
