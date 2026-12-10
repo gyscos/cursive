@@ -23,8 +23,7 @@
 - `Checkbox::shared_checked`, `SliderView::shared_value` (in the units of its range), and
   `SelectView::shared_selection` and `RadioGroup::shared_selection` (the value of the selected
   item) share the state of these views with a value, like `EditView::shared_content`, with
-  `set_shared_*` and `get_shared_*` variants, and `clear_shared_selection`. Add a `signup_form`
-  example.
+  `set_shared_*` variants. Add a `signup_form` example.
 - Add `BoundView` and `view::Bindable::bound(value, |view, value| ..)`, which make any property
   of a view follow a value: the function runs with the new value before the view is measured.
   Callbacks such as `on_change` don't run for these changes.

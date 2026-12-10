@@ -336,13 +336,6 @@ impl Checkbox {
         self.with(|s| s.set_shared_checked(checked))
     }
 
-    /// Returns the state of this checkbox, which can be changed from anywhere.
-    ///
-    /// See [`set_shared_checked`](Self::set_shared_checked).
-    pub fn get_shared_checked(&self) -> Writable<bool> {
-        self.checked.clone()
-    }
-
     fn draw_internal(&self, printer: &Printer) {
         printer.print((0, 0), "[ ]");
         if self.is_checked() {

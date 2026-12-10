@@ -178,13 +178,6 @@ impl SliderView {
         self.with(|s| s.set_shared_value(value))
     }
 
-    /// Returns the value of this slider, which can be changed from anywhere.
-    ///
-    /// See [`set_shared_value`](Self::set_shared_value).
-    pub fn get_shared_value(&self) -> Writable<usize> {
-        self.value.clone()
-    }
-
     // Stores `value`, moved into the range. Returns the value that this stored, if it changed: a
     // part of a larger value can store something else than what was given (see `Shared::lens`).
     fn store(&mut self, value: usize) -> Option<usize> {

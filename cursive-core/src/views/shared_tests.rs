@@ -296,27 +296,6 @@ fn choosing_in_a_popup_select_view_changes_its_shared_selection() {
 }
 
 #[test]
-fn a_selection_that_stops_being_shared_stays_selected() {
-    let city = Shared::new(String::from("Lyon"));
-    let mut select = SelectView::new()
-        .with_all_str(["Paris", "Lyon", "Nice"])
-        .shared_selection(&city);
-    city.set(String::from("Nice"));
-    select.clear_shared_selection();
-    city.set(String::from("Paris"));
-    assert_eq!(select.selected_id(), Some(2));
-
-    let size = Shared::new(1);
-    let mut group = RadioGroup::new().shared_selection(&size);
-    let _small = group.button(1, "S");
-    let _large = group.button(2, "L");
-    size.set(2);
-    group.clear_shared_selection();
-    size.set(1);
-    assert_eq!(group.selected_id(), 1);
-}
-
-#[test]
 fn an_open_popup_changes_the_current_shared_selection() {
     let city = Shared::new(String::from("Paris"));
     let mut siv = Cursive::new();
@@ -331,13 +310,15 @@ fn an_open_popup_changes_the_current_shared_selection() {
 
     siv.on_event(Event::Key(Key::Enter));
     // While the popup is open.
+    let other = Shared::new(String::from("Paris"));
     siv.call_on_name("city", |select: &mut SelectView| {
-        select.clear_shared_selection();
+        select.set_shared_selection(&other);
     });
     for key in [Key::Down, Key::Enter] {
         siv.on_event(Event::Key(key));
     }
     assert_eq!(*city.get(), "Paris");
+    assert_eq!(*other.get(), "Lyon");
 }
 
 #[test]

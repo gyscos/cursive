@@ -270,26 +270,6 @@ impl<T: 'static + Send + Sync> RadioGroup<T> {
     {
         crate::With::with(self, |s| s.set_shared_selection(selection))
     }
-
-    /// Returns the value that the selection of this group is shared with, if any.
-    ///
-    /// Unlike the views that share a value by default, such as a
-    /// [`Checkbox`](crate::views::Checkbox), a group has none until
-    /// [`set_shared_selection`](Self::set_shared_selection) is called: an empty group has no
-    /// value to start from, and the values need not be `PartialEq` and `Clone` otherwise.
-    pub fn get_shared_selection(&self) -> Option<Writable<T>> {
-        let state = self.state.lock();
-        state.shared.as_ref().map(|shared| shared.value().clone())
-    }
-
-    /// Stops sharing the selection: see [`set_shared_selection`](Self::set_shared_selection).
-    ///
-    /// The selected button stays selected.
-    pub fn clear_shared_selection(&mut self) {
-        let mut state = self.state.lock();
-        state.selection = state.selected_id();
-        state.shared = None;
-    }
 }
 
 impl RadioGroup<String> {

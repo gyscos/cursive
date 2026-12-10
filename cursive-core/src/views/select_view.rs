@@ -717,27 +717,6 @@ impl<T: 'static + Send + Sync> SelectView<T> {
         self.with(|s| s.set_shared_selection(selection))
     }
 
-    /// Returns the value that the selection of this view is shared with, if any.
-    ///
-    /// Unlike the views that share a value by default, such as a
-    /// [`Checkbox`](crate::views::Checkbox), a `SelectView` has none until
-    /// [`set_shared_selection`](Self::set_shared_selection) is called: an empty list has no value
-    /// to start from, and the items need not be `PartialEq` and `Clone` otherwise.
-    pub fn get_shared_selection(&self) -> Option<Writable<T>> {
-        self.shared_selection
-            .lock()
-            .as_ref()
-            .map(|binding| binding.selection.value().clone())
-    }
-
-    /// Stops sharing the selection: see [`set_shared_selection`](Self::set_shared_selection).
-    ///
-    /// The selected item stays selected.
-    pub fn clear_shared_selection(&mut self) {
-        self.follow_shared_selection();
-        *self.shared_selection.lock() = None;
-    }
-
     // Moves the focus to the item that the shared selection, if any, has the value of.
     fn follow_shared_selection(&self) {
         let mut binding = self.shared_selection.lock();

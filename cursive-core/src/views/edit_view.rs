@@ -457,13 +457,6 @@ impl EditView {
         self.with(|s| s.set_shared_content(content))
     }
 
-    /// Returns the content of this view, which can be changed from anywhere.
-    ///
-    /// See [`set_shared_content`](Self::set_shared_content).
-    pub fn get_shared_content(&self) -> Writable<String> {
-        self.shared.clone()
-    }
-
     // Catches up with changes made to the shared content elsewhere.
     fn pull(&mut self) {
         let snapshot = self.shared.snapshot();
