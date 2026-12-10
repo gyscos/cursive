@@ -8,8 +8,9 @@ use crate::align::*;
 use crate::style::{Effect, StyleType};
 use crate::utils::lines::spans::{LinesIterator, Row};
 use crate::utils::markup::StyledString;
+use crate::utils::shared::{Derived, Shared, Snapshot, Version};
 use crate::view::layout_pass::current_pass;
-use crate::view::{View, combine_layout_key, fresh_layout_key};
+use crate::view::{View, combine_layout_key, layout_key_seed};
 use crate::{Printer, Vec2, With};
 
 // Content type used internally for caching and storage
@@ -32,9 +33,23 @@ type InnerContentType = Arc<StyledString>;
 /// content.set_content("new content");
 /// assert!(view.get_content().source().contains("new"));
 /// ```
+///
+/// It wraps a [`Shared<StyledString>`](Shared), and converts to and from one sharing the same
+/// text. Like any `Shared` value, a change made from another thread refreshes the screen (see
+/// [`shared`](crate::utils::shared)).
+///
+/// ```rust
+/// # use cursive_core::utils::markup::StyledString;
+/// # use cursive_core::utils::shared::Shared;
+/// # use cursive_core::views::TextView;
+/// let log: Shared<StyledString> = Shared::new("first line".into());
+/// let view = TextView::new_with_content(log.clone().into());
+///
+/// let lines = log.map(|log| log.source().lines().count());
+/// ```
 #[derive(Clone)]
 pub struct TextContent {
-    content: Arc<Mutex<TextContentInner>>,
+    content: Shared<StyledString>,
 }
 
 impl TextContent {
@@ -45,16 +60,21 @@ impl TextContent {
     where
         S: Into<StyledString>,
     {
-        let content = Arc::new(content.into());
-        let version = fresh_layout_key();
-
         TextContent {
-            content: Arc::new(Mutex::new(TextContentInner {
-                content_value: content,
-                version,
-                replaced_version: version,
-            })),
+            content: Shared::new(content.into()),
         }
+    }
+}
+
+impl From<Shared<StyledString>> for TextContent {
+    fn from(content: Shared<StyledString>) -> Self {
+        TextContent { content }
+    }
+}
+
+impl From<TextContent> for Shared<StyledString> {
+    fn from(content: TextContent) -> Self {
+        content.content
     }
 }
 
@@ -79,34 +99,37 @@ impl Deref for TextContentRef {
 
 impl TextContent {
     /// Replaces the content with the given value.
+    ///
+    /// Setting the content it already has changes nothing, and doesn't refresh the screen.
     pub fn set_content<S>(&self, content: S)
     where
         S: Into<StyledString>,
     {
-        self.with_content(|c| {
-            *c = content.into();
-        });
+        let content = content.into();
+        if *self.content.get() != content {
+            self.content.set(content);
+        }
     }
 
     /// Append `content` to the end of a `TextView`.
+    ///
+    /// Views showing this content only wrap the last line again, and what was appended.
     pub fn append<S>(&self, content: S)
     where
         S: Into<StyledString>,
     {
-        // Views sharing this content can then keep the rows they computed.
-        self.with_content_inner(true, |c| {
-            // This will only clone content if content_cached and content_value
-            // are sharing the same underlying Rc.
-            Arc::make_mut(&mut c.content_value).append(content);
-        })
+        // This only clones the text if someone else holds it, such as a view that computed its
+        // rows from it.
+        self.content.update(|c| c.append(content));
     }
 
     /// Returns a reference to the content.
     ///
-    /// This locks the data while the returned value is alive,
-    /// so don't keep it too long.
+    /// It doesn't change if the content changes later.
     pub fn get_content(&self) -> TextContentRef {
-        TextContentInner::get_content(&self.content)
+        TextContentRef {
+            data: self.content.get(),
+        }
     }
 
     /// Apply the given closure to the inner content, and bust the cache afterward.
@@ -114,72 +137,31 @@ impl TextContent {
     where
         F: FnOnce(&mut StyledString) -> O,
     {
-        self.with_content_inner(false, |c| f(Arc::make_mut(&mut c.content_value)))
+        self.content.update(f)
     }
 
-    /// Apply the given closure to the inner content, and bump its version.
-    fn with_content_inner<F, O>(&self, appended: bool, f: F) -> O
-    where
-        F: FnOnce(&mut TextContentInner) -> O,
-    {
-        let mut content = self.content.lock();
-
-        let out = f(&mut content);
-
-        content.version = fresh_layout_key();
-        if !appended {
-            content.replaced_version = content.version;
-        }
-
-        out
+    // Replaces the content, without refreshing the screen being laid out: for a view writing
+    // the content it is about to show. Returns the new version.
+    fn replace_quietly(&self, content: InnerContentType) -> Version {
+        self.content.replace_quietly(content)
     }
 
-    // The current content, its version, and the version of the last change
-    // that wasn't just appending to it.
-    fn snapshot(&self) -> (InnerContentType, u64, u64) {
-        let content = self.content.lock();
-        (
-            Arc::clone(&content.content_value),
-            content.version,
-            content.replaced_version,
-        )
+    // Appends to the content, without refreshing the screen being laid out.
+    fn append_quietly(&self, content: StyledString) {
+        self.content.update_quietly(|c| c.append(content));
     }
 
-    fn version(&self) -> u64 {
-        self.content.lock().version
+    fn snapshot(&self) -> Snapshot<StyledString> {
+        self.content.snapshot()
+    }
+
+    fn version(&self) -> Version {
+        self.content.version()
     }
 
     // The length of the current content, in bytes.
     fn len(&self) -> usize {
-        self.content.lock().content_value.source().len()
-    }
-}
-
-/// Internal representation of the content for a `TextView`.
-///
-/// This is mostly just a `StyledString`.
-///
-/// Can be shared (through a `Arc<Mutex>`).
-struct TextContentInner {
-    // This is what `set_content` changes.
-    content_value: InnerContentType,
-
-    // Changes whenever `content_value` does.
-    //
-    // Several views can share this content: each keeps track of the version
-    // it computed its rows from, rather than relying on a shared cache.
-    version: u64,
-
-    // The version of the last change that wasn't just appending: content at
-    // any version since then is a prefix of the current one.
-    replaced_version: u64,
-}
-
-impl TextContentInner {
-    /// From a shareable content (Arc + Mutex), return a
-    fn get_content(content: &Arc<Mutex<TextContentInner>>) -> TextContentRef {
-        let data = Arc::clone(&content.lock().content_value);
-        TextContentRef { data }
+        self.content.get().source().len()
     }
 }
 
@@ -193,7 +175,11 @@ impl TextContentInner {
 ///   [`new_with_content`](TextView::new_with_content)) lets any other code
 ///   update the text, possibly from another thread.
 /// * Live: [`TextView::live`] takes a closure, re-evaluated on each screen
-///   refresh, for text derived from shared application state.
+///   refresh, or a [`Derived`] value, for text computed from application
+///   state.
+///
+/// A change of a [`TextContent`], or of a [`Shared`] value read by a live
+/// view, refreshes the screen (see [`shared`](crate::utils::shared)).
 ///
 /// # Examples
 ///
@@ -211,7 +197,7 @@ pub struct TextView {
     // The content `rows` were computed from (the shared content may have
     // changed since), and its version.
     snapshot: InnerContentType,
-    snapshot_version: u64,
+    snapshot_version: Option<Version>,
 
     // Pre-computed rows for `snapshot`, based on the last view size.
     rows: Vec<Row>,
@@ -223,14 +209,14 @@ pub struct TextView {
     truncated: bool,
 
     // `snapshot_version` at the last `layout()`.
-    laid_out_version: Option<u64>,
+    laid_out_version: Option<Version>,
 
     // Sizes computed for `snapshot` at other widths (`(width, size)`), so
     // `required_size` can answer without wrapping the text again: parents
     // often ask for several widths during a single layout.
     sizes: Vec<(usize, Vec2)>,
 
-    // Closure the content comes from, if this view is live.
+    // Where the content comes from, if this view is live.
     source: Option<Source>,
 
     // Text alignment
@@ -252,12 +238,109 @@ pub struct TextView {
     // selection: Option<Selection>,
 }
 
-// A closure giving the content of a live `TextView`.
+// Where the content of a live `TextView` comes from.
 struct Source {
-    // Evaluated at most once per layout pass.
-    f: Box<dyn Fn() -> StyledString + Send + Sync>,
-    // The layout pass `f` last ran in (unset outside of any pass).
-    evaluated_in: Mutex<Option<u64>>,
+    // Read at most once per layout pass.
+    kind: SourceKind,
+    state: Mutex<SourceState>,
+}
+
+#[derive(Default)]
+struct SourceState {
+    // The layout pass the source was last read in (unset outside of any pass).
+    read_in: Option<u64>,
+    // What a `Derived` source last published.
+    published: Option<Published>,
+}
+
+// The versions of a `Derived` source and of the content, just after the first was published to
+// the second.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Published {
+    source: Version,
+    content: Version,
+}
+
+// Public, but not reachable from outside the crate: `IntoTextSource` can't be implemented
+// elsewhere.
+mod sealed {
+    use super::{Derived, StyledString};
+
+    pub trait Sealed<S> {
+        fn into_kind(self) -> SourceKind;
+    }
+
+    pub enum SourceKind {
+        Closure(Box<dyn Fn() -> StyledString + Send + Sync>),
+        Derived(Derived<StyledString>),
+    }
+}
+
+use sealed::SourceKind;
+
+/// What a live [`TextView`] can show: a closure returning its text, or a
+/// [`Derived`] or [`Shared`] value (or a reference to one).
+///
+/// `S` is the type of the text: anything that converts into a
+/// [`StyledString`], such as a `String` or a `&'static str`. See
+/// [`TextView::live`].
+pub trait IntoTextSource<S>: sealed::Sealed<S> {}
+
+impl<T: sealed::Sealed<S>, S> IntoTextSource<S> for T {}
+
+impl<F, S> sealed::Sealed<S> for F
+where
+    F: Fn() -> S + Send + Sync + 'static,
+    S: Into<StyledString>,
+{
+    fn into_kind(self) -> SourceKind {
+        SourceKind::Closure(Box::new(move || self().into()))
+    }
+}
+
+impl<S> sealed::Sealed<S> for Derived<S>
+where
+    S: Into<StyledString> + Clone + Send + Sync + 'static,
+{
+    fn into_kind(self) -> SourceKind {
+        SourceKind::Derived(self.map(|text| text.clone().into()))
+    }
+}
+
+impl<S> sealed::Sealed<S> for &Derived<S>
+where
+    S: Into<StyledString> + Clone + Send + Sync + 'static,
+{
+    fn into_kind(self) -> SourceKind {
+        sealed::Sealed::<S>::into_kind(self.clone())
+    }
+}
+
+impl<S> sealed::Sealed<S> for Shared<S>
+where
+    S: Into<StyledString> + Clone + Send + Sync + 'static,
+{
+    fn into_kind(self) -> SourceKind {
+        sealed::Sealed::<S>::into_kind(Derived::from(self))
+    }
+}
+
+impl<S> sealed::Sealed<S> for &Shared<S>
+where
+    S: Into<StyledString> + Clone + Send + Sync + 'static,
+{
+    fn into_kind(self) -> SourceKind {
+        sealed::Sealed::<S>::into_kind(Derived::from(self))
+    }
+}
+
+impl Source {
+    fn new(kind: SourceKind) -> Self {
+        Source {
+            kind,
+            state: Mutex::new(SourceState::default()),
+        }
+    }
 }
 
 // struct Selection {
@@ -291,7 +374,8 @@ impl TextView {
         Self::new(crate::utils::markup::cursup::parse(content))
     }
 
-    /// Creates a new TextView using the given `TextContent`.
+    /// Creates a new TextView using the given `TextContent`, or the
+    /// [`Shared`] text it converts from.
     ///
     /// If you kept a clone of the given content, you'll be able to update it
     /// remotely.
@@ -312,7 +396,7 @@ impl TextView {
             content,
             style: StyleType::default(),
             snapshot: Arc::new(StyledString::default()),
-            snapshot_version: 0,
+            snapshot_version: None,
             rows: Vec::new(),
             rows_width: None,
             truncated: false,
@@ -330,38 +414,39 @@ impl TextView {
         TextView::new("")
     }
 
-    /// Creates a text view showing whatever the closure returns, re-evaluated
-    /// on each refresh.
+    /// Creates a text view showing whatever a closure returns, re-evaluated
+    /// on each refresh, or a [`Derived`] value.
     ///
-    /// The text follows state that changes from anywhere (a shared counter, a
-    /// mutex-protected struct, ...) without having to push a new string to a
-    /// [`TextContent`] each time. It is shown like any other `TextView` text:
-    /// same wrapping, alignment and styling, and styled content keeps its
-    /// styles.
+    /// The text follows state that changes from anywhere (a [`Shared`]
+    /// value, a mutex-protected struct, ...) without having to push a new
+    /// string to a [`TextContent`] each time. It is shown like any other
+    /// `TextView` text: same wrapping, alignment and styling, and styled
+    /// content keeps its styles.
     ///
-    /// # When the closure runs
+    /// # When the content is read
     ///
-    /// The closure runs at most once per layout pass, which is once per screen
-    /// refresh: the first time during a refresh that a parent asks this view
-    /// for its layout key, whether it needs a relayout, its size, or lays it
-    /// out. The result is kept until the next refresh, so the text that is
-    /// drawn is the text that was measured, and parents see a consistent size
-    /// for the whole pass. If the text is different from last time, the layout
-    /// key changes, so containers that cache sizes (such as
+    /// The source is read at most once per layout pass, which is once per
+    /// screen refresh: the first time during a refresh that a parent asks
+    /// this view for its layout key, whether it needs a relayout, its size,
+    /// or lays it out. The result is kept until the next refresh, so the text
+    /// that is drawn is the text that was measured, and parents see a
+    /// consistent size for the whole pass. If the text is different from last
+    /// time, the layout key changes, so containers that cache sizes (such as
     /// [`LinearLayout`](crate::views::LinearLayout)) measure it again. If it
     /// is equal, nothing is touched.
     ///
-    /// The closure never runs while drawing, and not when the view is created:
-    /// a live view is empty until its first layout.
+    /// The source is never read while drawing, and not when the view is
+    /// created: a live view is empty until its first layout.
     ///
-    /// Refreshes happen after events and callbacks, and every frame when
-    /// [`Cursive::set_fps`](crate::Cursive::set_fps) is set: set it if the
-    /// state can change without any event. The text is then at most one frame
-    /// behind.
+    /// Refreshes happen after events and callbacks, when a [`Shared`] value
+    /// read by the closure (or that the `Derived` value comes from) changes,
+    /// and every frame when [`Cursive::set_fps`](crate::Cursive::set_fps) is
+    /// set: set it if the closure reads other state that can change without
+    /// any event.
     ///
     /// Calling the view's methods directly, outside of a refresh (for example
     /// in a test, or from a view that lays out its child by itself), is not
-    /// part of a layout pass: every such call may run the closure again.
+    /// part of a layout pass: every such call may read the source again.
     ///
     /// The closure runs on the UI thread, in the middle of the layout:
     ///
@@ -369,18 +454,22 @@ impl TextView {
     /// * It must not call back into [`Cursive`](crate::Cursive).
     /// * Locking a mutex that the UI thread already holds will deadlock.
     ///
+    /// The function of a `Derived` value only runs again after a change, and
+    /// only for the first view that reads it. Each view then copies the result
+    /// into its own text.
+    ///
     /// # Changing the content by other means
     ///
     /// Setting the content from the view ([`set_content`](Self::set_content),
     /// [`content`](Self::content) or [`append`](Self::append)) stops using the
-    /// closure: the view becomes a normal one again, and keeps the content it
+    /// source: the view becomes a normal one again, and keeps the content it
     /// was given. See also [`clear_source`](Self::clear_source).
     ///
     /// A change made through a shared [`TextContent`] handle (from
     /// [`get_shared_content`](Self::get_shared_content), or another view
-    /// sharing the content) can't know about the closure: it is overwritten
+    /// sharing the content) can't know about the source: it is overwritten
     /// at the next refresh. Reading through such a handle works, and sees
-    /// what the closure produced.
+    /// what the source produced.
     ///
     /// A live view can't be built from a config file (there is no blueprint
     /// for closures).
@@ -389,78 +478,86 @@ impl TextView {
     ///
     /// ```rust
     /// use cursive_core::align::HAlign;
+    /// use cursive_core::utils::shared::Shared;
     /// use cursive_core::views::TextView;
-    /// use std::sync::Arc;
-    /// use std::sync::atomic::{AtomicUsize, Ordering};
     ///
-    /// let counter = Arc::new(AtomicUsize::new(0));
+    /// let requests = Shared::new(0);
     ///
     /// let view = TextView::live({
-    ///     let counter = Arc::clone(&counter);
-    ///     move || format!("{} requests", counter.load(Ordering::Relaxed))
+    ///     let requests = requests.clone();
+    ///     move || format!("{} requests", requests.get())
     /// })
     /// .h_align(HAlign::Right);
     ///
-    /// // Later, from anywhere: the next refresh shows the new value.
-    /// counter.fetch_add(1, Ordering::Relaxed);
+    /// // Later, from anywhere: the screen shows the new value shortly after.
+    /// requests.update(|r| *r += 1);
     /// ```
-    pub fn live<F, S>(source: F) -> Self
+    ///
+    /// With a `Derived` value:
+    ///
+    /// ```rust
+    /// use cursive_core::utils::markup::cursup;
+    /// use cursive_core::utils::shared::Shared;
+    /// use cursive_core::views::TextView;
+    ///
+    /// let markup = Shared::new(String::from("/red{alert}"));
+    /// let view = TextView::live(markup.map(|m| cursup::parse(m.as_str())));
+    /// ```
+    pub fn live<T, S>(source: T) -> Self
     where
-        F: Fn() -> S + Send + Sync + 'static,
-        S: Into<StyledString>,
+        T: IntoTextSource<S>,
     {
         Self::empty().source(source)
     }
 
-    /// Sets the closure this view takes its content from.
+    /// Sets the closure or the [`Derived`] value this view takes its
+    /// content from.
     ///
     /// The view becomes live, from its next layout: see
-    /// [`live`](Self::live) for when the closure runs, what it must not do,
-    /// and how other ways of changing the content interact with it. Replaces
-    /// any previous closure. The current content stays until the closure
-    /// first runs.
+    /// [`live`](Self::live) for when the source is read, what it must not
+    /// do, and how other ways of changing the content interact with it.
+    /// Replaces any previous source. The current content stays until the
+    /// source is first read.
     ///
     /// If this view shares its content (see
-    /// [`new_with_content`](Self::new_with_content)), the closure writes into
-    /// the shared content, so the other views sharing it follow.
-    pub fn set_source<F, S>(&mut self, source: F)
+    /// [`new_with_content`](Self::new_with_content)), the source writes into
+    /// the shared content, so the other views sharing it follow. The ones
+    /// laid out before this view show it at the next refresh, which only
+    /// happens when something else triggers it (an event, a change to a
+    /// shared value, or [`Cursive::set_fps`](crate::Cursive::set_fps)).
+    pub fn set_source<T, S>(&mut self, source: T)
     where
-        F: Fn() -> S + Send + Sync + 'static,
-        S: Into<StyledString>,
+        T: IntoTextSource<S>,
     {
-        self.source = Some(Source {
-            f: Box::new(move || source().into()),
-            evaluated_in: Mutex::new(None),
-        });
+        self.source = Some(Source::new(source.into_kind()));
     }
 
-    /// Sets the closure this view takes its content from.
+    /// Sets the closure or the [`Derived`] value this view takes its
+    /// content from.
     ///
     /// Chainable variant of [`set_source`](Self::set_source).
     #[must_use]
-    pub fn source<F, S>(mut self, source: F) -> Self
+    pub fn source<T, S>(self, source: T) -> Self
     where
-        F: Fn() -> S + Send + Sync + 'static,
-        S: Into<StyledString>,
+        T: IntoTextSource<S>,
     {
-        self.set_source(source);
-        self
+        self.with(|s| s.set_source(source))
     }
 
-    /// Stops updating the content from a closure.
+    /// Stops updating the content from a closure or a `Derived` value.
     ///
     /// The current content stays. Does nothing on a view that isn't live.
     pub fn clear_source(&mut self) {
         self.source = None;
     }
 
-    /// Whether this view takes its content from a closure.
+    /// Whether this view takes its content from a closure or a `Derived` value.
     pub fn is_live(&self) -> bool {
         self.source.is_some()
     }
 
-    // Runs the closure unless it already ran during this layout pass, and
-    // publishes the result if it changed (which changes the layout key).
+    // Reads the source unless it was already read during this layout pass,
+    // and publishes the result if it changed (which changes the layout key).
     //
     // Does nothing for a view without a source.
     fn refresh(&self) {
@@ -469,19 +566,43 @@ impl TextView {
         };
 
         let pass = current_pass();
-        {
-            let mut evaluated_in = source.evaluated_in.lock();
-            if pass.is_some() && *evaluated_in == pass {
-                return;
-            }
-            *evaluated_in = pass;
+        let mut state = source.state.lock();
+        if pass.is_some() && state.read_in == pass {
+            return;
         }
+        state.read_in = pass;
 
-        let text = (source.f)();
-        // Equal text is not a change: don't invalidate every cached layout.
-        if *self.content.get_content() != text {
-            self.content.set_content(text);
+        match &source.kind {
+            SourceKind::Closure(f) => {
+                drop(state);
+                self.publish(Arc::new(f()));
+            }
+            SourceKind::Derived(derived) => {
+                let snapshot = derived.snapshot();
+                // Unless the content changed since, through a shared handle.
+                let unchanged = Published {
+                    source: snapshot.version(),
+                    content: self.content.version(),
+                };
+                if state.published == Some(unchanged) {
+                    return;
+                }
+                state.published = Some(Published {
+                    source: snapshot.version(),
+                    content: self.publish(snapshot.into_value()),
+                });
+            }
         }
+    }
+
+    // Replaces the content with `text`, if it's different, and returns the content's version.
+    fn publish(&self, text: InnerContentType) -> Version {
+        let current = self.content.snapshot();
+        // Equal text is not a change: don't invalidate every cached layout.
+        if **current.value() == *text {
+            return current.version();
+        }
+        self.content.replace_quietly(text)
     }
 
     /// Sets the effect for the entire content.
@@ -581,38 +702,52 @@ impl TextView {
     ///
     /// On a [live](Self::live) view, this stops using the closure: the given
     /// content stays.
+    ///
+    /// During a layout (from the `layout` of a parent view), this doesn't
+    /// refresh the screen again: the view shows the new text when it is laid
+    /// out. Other views sharing its content show it at the next refresh.
     pub fn set_content<S>(&mut self, content: S)
     where
         S: Into<StyledString>,
     {
         self.source = None;
-        self.content.set_content(content);
+        let content = content.into();
+        if current_pass().is_some() {
+            self.publish(Arc::new(content));
+        } else {
+            self.content.set_content(content);
+        }
     }
 
     /// Append `content` to the end of a `TextView`.
     ///
     /// On a [live](Self::live) view, this stops using the closure: the
     /// resulting content stays.
+    ///
+    /// During a layout, this doesn't refresh the screen again, like
+    /// [`set_content`](Self::set_content).
     pub fn append<S>(&mut self, content: S)
     where
         S: Into<StyledString>,
     {
         self.source = None;
-        self.content.append(content);
+        if current_pass().is_some() {
+            self.content.append_quietly(content.into());
+        } else {
+            self.content.append(content);
+        }
     }
 
     /// Returns the current text in this view.
     pub fn get_content(&self) -> TextContentRef {
-        TextContentInner::get_content(&self.content.content)
+        self.content.get_content()
     }
 
     /// Returns a shared reference to the content, allowing content mutation.
     pub fn get_shared_content(&mut self) -> TextContent {
         // We take &mut here without really needing it,
         // because it sort of "makes sense".
-        TextContent {
-            content: Arc::clone(&self.content.content),
-        }
+        self.content.clone()
     }
 
     // This must be non-destructive, as it may be called
@@ -625,18 +760,21 @@ impl TextView {
     // Catches up with the shared content, dropping anything computed for
     // an older version.
     fn update_snapshot(&mut self) {
-        let (content, version, replaced_version) = self.content.snapshot();
-        if version != self.snapshot_version {
+        let snapshot = self.content.snapshot();
+        let version = snapshot.version();
+        let content = snapshot.into_value();
+        if Some(version) != self.snapshot_version {
             // If text was only appended since, most rows are still valid.
-            let appended = self.snapshot_version != 0 && self.snapshot_version >= replaced_version;
             match self.rows_width {
-                Some(width) if appended && width > 0 && !self.truncated => {
+                Some(width)
+                    if width > 0 && !self.truncated && extends(&content, &self.snapshot) =>
+                {
                     self.append_rows(&content, width);
                 }
                 _ => self.rows_width = None,
             }
             self.snapshot = content;
-            self.snapshot_version = version;
+            self.snapshot_version = Some(version);
             self.sizes.clear();
         }
     }
@@ -720,6 +858,14 @@ impl TextView {
     }
 }
 
+// Is `text` made of `prefix` followed by more text?
+//
+// Then rows computed for `prefix` are still valid for `text`, except for its last line. This is
+// what appending gives, and it's much cheaper to check than wrapping the text again.
+fn extends(text: &StyledString, prefix: &StyledString) -> bool {
+    text.source().starts_with(prefix.source()) && text.spans_raw().starts_with(prefix.spans_raw())
+}
+
 // Where the last line of `text` starts: (span, byte offset in that span).
 //
 // That's right after its last line break, skipping empty spans (as iterating
@@ -787,7 +933,10 @@ impl View for TextView {
 
     fn layout_key(&self) -> u64 {
         self.refresh();
-        combine_layout_key(self.content.version(), &self.wrap)
+        combine_layout_key(
+            layout_key_seed::<Self>(),
+            &(self.content.version(), self.wrap),
+        )
     }
 
     fn required_size(&mut self, size: Vec2) -> Vec2 {
@@ -814,7 +963,7 @@ impl View for TextView {
         self.refresh();
         // Compute the text rows.
         self.compute_rows(size);
-        self.laid_out_version = Some(self.snapshot_version);
+        self.laid_out_version = self.snapshot_version;
     }
 }
 
@@ -1615,5 +1764,171 @@ mod tests {
             });
             assert_eq!(calls.load(Ordering::SeqCst) - before, 2, "width {w}");
         }
+    }
+
+    #[test]
+    fn live_view_follows_a_derived_value() {
+        let markup = Shared::new(String::from("one"));
+        let mut view = TextView::live(markup.map(|m| m.to_uppercase()));
+        let size = Vec2::new(5, 1);
+        assert!(view.is_live());
+
+        assert_eq!(frame(&mut view, size), ["ONE.."]);
+        // Unchanged: nothing to lay out again.
+        assert!(!in_layout_pass(|| view.needs_relayout()));
+        // Neither when the value changes, but not its text.
+        markup.set(String::from("One"));
+        assert!(!in_layout_pass(|| view.needs_relayout()));
+
+        markup.set(String::from("three"));
+        assert!(in_layout_pass(|| view.needs_relayout()));
+        assert_eq!(frame(&mut view, size), ["THREE"]);
+
+        // Setting the content from the view detaches it.
+        view.set_content("own");
+        markup.set(String::from("four"));
+        assert_eq!(frame(&mut view, size), ["own.."]);
+    }
+
+    #[test]
+    fn live_views_take_shared_values_and_references() {
+        let name = Shared::new(String::from("one"));
+        let upper = name.map(|n| n.to_uppercase());
+        let mut views = [
+            TextView::live(name.clone()),
+            TextView::live(&name),
+            TextView::live(&upper),
+            // The text type can be given, when the closure leaves it open.
+            TextView::live::<_, String>({
+                let name = name.clone();
+                move || name.get().as_str().into()
+            }),
+        ];
+        let size = Vec2::new(3, 1);
+        name.set(String::from("two"));
+        let frames: Vec<_> = views.iter_mut().map(|v| frame(v, size)).collect();
+        assert_eq!(frames, [["two"], ["two"], ["TWO"], ["two"]]);
+    }
+
+    #[test]
+    fn setting_the_same_content_is_not_a_change() {
+        let content = TextContent::new("same");
+        let version = content.version();
+        content.set_content("same");
+        assert_eq!(content.version(), version);
+    }
+
+    #[test]
+    fn a_derived_source_overwrites_changes_made_through_a_handle() {
+        let markup = Shared::new(String::from("one"));
+        let mut view = TextView::live(markup.map(|m| m.to_uppercase()));
+        let size = Vec2::new(5, 1);
+        assert_eq!(frame(&mut view, size), ["ONE.."]);
+
+        view.get_shared_content().set_content("other");
+        assert_eq!(frame(&mut view, size), ["ONE.."]);
+    }
+
+    #[test]
+    fn text_content_shares_its_text_with_a_shared_value() {
+        let shared: Shared<StyledString> = Shared::new("a".into());
+        let mut view = TextView::new_with_content(shared.clone().into());
+        let size = Vec2::new(3, 1);
+        assert_eq!(frame(&mut view, size), ["a.."]);
+
+        shared.set("b".into());
+        assert_eq!(frame(&mut view, size), ["b.."]);
+
+        let content = view.get_shared_content();
+        content.append("c");
+        assert_eq!(shared.get().source(), "bc");
+        assert_eq!(frame(&mut view, size), ["bc."]);
+
+        let back: Shared<StyledString> = content.into();
+        back.set("d".into());
+        assert_eq!(view.get_content().source(), "d");
+    }
+
+    #[test]
+    fn a_change_from_another_thread_refreshes_the_screen() {
+        // Both a `Shared` value read by a live view and the `TextContent` API refresh it.
+        let name = Shared::new(String::from("first"));
+        let content = TextContent::new("other");
+        let mut siv = Cursive::new();
+        siv.add_layer(
+            LinearLayout::vertical()
+                .child(TextView::live({
+                    let name = name.clone();
+                    move || name.get().to_string()
+                }))
+                .child(TextView::new_with_content(content.clone())),
+        );
+        let printed = Arc::new(Mutex::new(String::new()));
+        let mut runner = CursiveRunner::new(
+            siv,
+            Box::new(Recorder {
+                size: Vec2::new(30, 12),
+                printed: Arc::clone(&printed),
+            }),
+        );
+        runner.refresh();
+        assert!(printed.lock().contains("first"));
+
+        let writer = name.clone();
+        std::thread::spawn(move || writer.set(String::from("second")))
+            .join()
+            .unwrap();
+        printed.lock().clear();
+        runner.step();
+        assert!(printed.lock().contains("second"));
+
+        let writer = content.clone();
+        std::thread::spawn(move || writer.set_content("changed"))
+            .join()
+            .unwrap();
+        printed.lock().clear();
+        runner.step();
+        assert!(printed.lock().contains("changed"));
+    }
+
+    #[test]
+    fn a_live_view_showing_new_text_on_every_refresh_does_not_refresh_again() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut siv = Cursive::new();
+        siv.add_layer(TextView::live({
+            let calls = Arc::clone(&calls);
+            move || calls.fetch_add(1, Ordering::Relaxed).to_string()
+        }));
+        for _ in 0..3 {
+            siv.layout(Vec2::new(10, 5));
+            assert!(!siv.take_shared_changes());
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn append_only_wraps_the_new_text() {
+        // Logs append often: the rows wrapped before must be kept, not computed again.
+        let content = TextContent::new("first line\nsecond");
+        let mut view = TextView::new_with_content(content.clone());
+        let size = Vec2::new(20, 5);
+        frame(&mut view, size);
+
+        content.append(" line\nthird");
+        view.update_snapshot();
+        assert_eq!(view.rows_width, Some(20));
+        assert_eq!(
+            frame(&mut view, size)[..3],
+            [
+                "first.line..........",
+                "second.line.........",
+                "third..............."
+            ]
+        );
+
+        // Anything else wraps everything again.
+        content.set_content("other\n");
+        view.update_snapshot();
+        assert_eq!(view.rows_width, None);
     }
 }

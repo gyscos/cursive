@@ -146,6 +146,11 @@ where
     ///
     /// You should call this after [`process_events`][3].
     ///
+    /// It refreshes the screen if something was received, at the next frame
+    /// of [`set_fps`](Cursive::set_fps), or if a
+    /// [`Shared`](crate::utils::shared::Shared) value that the views read
+    /// changed.
+    ///
     /// [1]: CursiveRunner::run()
     /// [2]: CursiveRunner::step()
     /// [3]: CursiveRunner::process_events()
@@ -154,22 +159,28 @@ where
         // How many times should we try if it's still boring?
         // Total duration will be INPUT_POLL_DELAY_MS * repeats
         // So effectively fps = 1000 / INPUT_POLL_DELAY_MS / repeats
-        if !boring
-            || self
+        let timed_out = boring
+            && self
                 .fps()
                 .map(|fps| 1000 / INPUT_POLL_DELAY_MS as u32 / fps.get())
                 .map(|repeats| self.boring_frame_count >= repeats)
-                .unwrap_or(false)
-        {
+                .unwrap_or(false);
+        if timed_out {
+            self.on_event(event::Event::Refresh);
+            self.process_pending_backend_calls();
+        }
+
+        // Taken after the `Refresh` event, so that the changes its callbacks make show in this
+        // refresh, and taken even when refreshing for another reason. Since nothing else wakes
+        // up the loop, values that change continuously refresh the screen at most once per poll.
+        let shared_changed = self.take_shared_changes();
+
+        if received_something || timed_out {
             // We deserve to draw something!
-
-            if boring {
-                // We're only here because of a timeout.
-                self.on_event(event::Event::Refresh);
-                self.process_pending_backend_calls();
-            }
-
             self.refresh();
+        } else if shared_changed {
+            // Not a frame of `set_fps`: the next `Refresh` event stays on time.
+            self.redraw();
         }
 
         if boring {
@@ -179,9 +190,16 @@ where
     }
 
     /// Refresh the screen with the current view tree state.
+    ///
+    /// This also restarts the wait until the next frame of
+    /// [`set_fps`](Cursive::set_fps).
     pub fn refresh(&mut self) {
         self.boring_frame_count = 0;
+        self.redraw();
+    }
 
+    // Lays out and draws the views, without touching the `set_fps` timer.
+    fn redraw(&mut self) {
         // Capture screen size once during a refresh to
         // ensure layout and draw receive the same screen
         // size, otherwise bad things can happen.
@@ -255,7 +273,7 @@ mod test_layout_draw_refresh {
     // WigglyBackend is a Mock backend that simulates a previous
     // race condition by returning different sizes on successive
     // calls to screen_size().
-    struct WigglyBackend {
+    pub(super) struct WigglyBackend {
         // call_count is a simple ounter for how many times
         // screen_size() has been called.
         call_count: Arc<Mutex<usize>>,
@@ -266,7 +284,7 @@ mod test_layout_draw_refresh {
     }
 
     impl WigglyBackend {
-        fn new(sizes: Vec<Vec2>) -> Self {
+        pub(super) fn new(sizes: Vec<Vec2>) -> Self {
             WigglyBackend {
                 call_count: Arc::new(Mutex::new(0)),
                 sizes,
@@ -446,5 +464,150 @@ mod test_layout_draw_refresh {
             "layout and draw must always get the same size. Got layout={:?}, draw={:?}.",
             layout, draw
         );
+    }
+}
+
+#[cfg(test)]
+mod test_shared_values {
+    use super::test_layout_draw_refresh::WigglyBackend;
+    use super::*;
+    use crate::Printer;
+    use crate::Vec2;
+    use crate::utils::shared::Shared;
+    use crate::view::View;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    // Reads a shared value when drawn, and counts its draws.
+    struct DrawCounter {
+        value: Shared<usize>,
+        draws: Arc<AtomicUsize>,
+    }
+
+    impl View for DrawCounter {
+        fn draw(&self, _: &Printer) {
+            self.value.get();
+            self.draws.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn a_change_refreshes_the_screen_at_the_next_step() {
+        let value = Shared::new(0);
+        let draws = Arc::new(AtomicUsize::new(0));
+        let mut siv = Cursive::new();
+        siv.add_layer(DrawCounter {
+            value: value.clone(),
+            draws: Arc::clone(&draws),
+        });
+        let mut runner =
+            CursiveRunner::new(siv, Box::new(WigglyBackend::new(vec![Vec2::new(20, 5)])));
+        runner.refresh();
+
+        runner.step();
+        assert_eq!(draws.load(Ordering::Relaxed), 1);
+
+        std::thread::spawn(move || value.set(1)).join().unwrap();
+        runner.step();
+        assert_eq!(draws.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_value_changing_continuously_lets_the_loop_wait() {
+        const STEPS: u32 = 5;
+
+        let value = Shared::new(0);
+        let draws = Arc::new(AtomicUsize::new(0));
+        let mut siv = Cursive::new();
+        siv.add_layer(DrawCounter {
+            value: value.clone(),
+            draws: Arc::clone(&draws),
+        });
+        let mut runner =
+            CursiveRunner::new(siv, Box::new(WigglyBackend::new(vec![Vec2::new(20, 5)])));
+        runner.refresh();
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = std::thread::spawn({
+            let stop = Arc::clone(&stop);
+            move || {
+                while !stop.load(Ordering::Relaxed) {
+                    value.update(|v| *v += 1);
+                }
+            }
+        });
+
+        let start = Instant::now();
+        for _ in 0..STEPS {
+            runner.step();
+        }
+        let elapsed = start.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+
+        // Each step still waits for input, and refreshes once.
+        assert!(elapsed >= Duration::from_millis(INPUT_POLL_DELAY_MS) * STEPS);
+        assert!(draws.load(Ordering::Relaxed) <= 1 + STEPS as usize);
+    }
+
+    // A runner showing a `DrawCounter`, with `set_fps(10)`: an `Event::Refresh` every 4 steps
+    // without input. Counts the `Refresh` events, and runs `on_refresh` on each.
+    struct Ticking {
+        runner: CursiveRunner<Cursive>,
+        draws: Arc<AtomicUsize>,
+        ticks: Arc<AtomicUsize>,
+    }
+
+    fn ticking(value: &Shared<usize>, on_refresh: impl Fn() + Send + Sync + 'static) -> Ticking {
+        let draws = Arc::new(AtomicUsize::new(0));
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let mut siv = Cursive::new();
+        siv.set_fps(10);
+        siv.add_layer(DrawCounter {
+            value: value.clone(),
+            draws: Arc::clone(&draws),
+        });
+        siv.add_global_callback(event::Event::Refresh, {
+            let ticks = Arc::clone(&ticks);
+            move |_| {
+                ticks.fetch_add(1, Ordering::Relaxed);
+                on_refresh();
+            }
+        });
+        let mut runner =
+            CursiveRunner::new(siv, Box::new(WigglyBackend::new(vec![Vec2::new(20, 5)])));
+        runner.refresh();
+        draws.store(0, Ordering::Relaxed);
+        Ticking {
+            runner,
+            draws,
+            ticks,
+        }
+    }
+
+    #[test]
+    fn refresh_events_keep_their_pace_while_a_value_changes() {
+        let value = Shared::new(0);
+        let mut ticking = ticking(&value, || ());
+        for step in 0..12 {
+            value.set(step);
+            ticking.runner.step();
+        }
+        assert_eq!(ticking.ticks.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn a_refresh_event_changing_a_value_draws_once() {
+        let value = Shared::new(0);
+        let mut ticking = ticking(&value, {
+            let value = value.clone();
+            move || value.update(|v| *v += 1)
+        });
+        for _ in 0..12 {
+            ticking.runner.step();
+        }
+        assert_eq!(ticking.ticks.load(Ordering::Relaxed), 3);
+        assert_eq!(ticking.draws.load(Ordering::Relaxed), 3);
     }
 }

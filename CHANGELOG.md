@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Add `utils::shared`: `Shared<T>` is a value that views can follow, readable and writable from
+  any thread, and `Derived<T>` a read-only value computed lazily from others (`map`, `map2`).
+  Values read while the views are laid out or drawn refresh the screen when they change, at most
+  once per poll of the event loop: a `TextView::live` closure that reads a `Shared` value follows
+  it without naming views, sending callbacks or `set_fps`. Add a `dashboard` example.
+- `TextView::live`, `source` and `set_source` also take a `Derived` or `Shared` value.
+  `TextContent` now wraps a `Shared<StyledString>`, and converts to and from one: changing it from
+  another thread now refreshes the screen.
+- `ProgressBar::source` and `set_source` follow a `Derived` or `Shared` value, and refresh the
+  screen when it changes, unlike a `Counter`.
+- `EditView::shared_content` and `set_shared_content` share the content of an `EditView` with a
+  `Shared<String>`: typing changes it, and changes made to it elsewhere show in the view. Add a
+  `markup_preview` example.
 - `SliderView` no longer has to be drawn one cell per step: `SliderView::length` takes a
   `SizeConstraint` (`Fixed(n)`, `Full`...), and spreads the steps evenly over the cells. With more
   steps than cells, the arrow keys still move one step at a time and a click picks the closest

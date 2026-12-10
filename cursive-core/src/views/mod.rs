@@ -154,7 +154,7 @@ pub use self::{
     stack_view::{LayerPosition, StackView},
     tab_view::{TAB_ACTIVE, TAB_INACTIVE, TabBar, TabPlacement, TabState, TabView},
     text_area::TextArea,
-    text_view::{TextContent, TextContentRef, TextView},
+    text_view::{IntoTextSource, TextContent, TextContentRef, TextView},
     theme_overlay::ThemeOverlay,
     themed_view::ThemedView,
     tracked_view::TrackedView,

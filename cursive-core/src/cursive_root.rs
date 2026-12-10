@@ -3,6 +3,8 @@ use std::cell::RefCell;
 use std::num::NonZeroU32;
 #[cfg(feature = "toml")]
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crossbeam_channel::{self, Receiver, Sender};
 
@@ -13,6 +15,7 @@ use crate::{
     event::{Event, EventResult},
     printer::Printer,
     theme,
+    utils::shared::Notifier,
     view::{self, Finder, IntoBoxedView, Position, View, ViewNotFound},
     views::{self, LayerPosition},
 };
@@ -46,6 +49,13 @@ pub struct Cursive {
     // Handle asynchronous callbacks
     cb_source: Receiver<Box<Callback>>,
     cb_sink: Sender<Box<Callback>>,
+
+    // Set when a shared value read by the views changed: the event loop then refreshes the
+    // screen.
+    shared_changed: Arc<AtomicBool>,
+
+    // Sets `shared_changed`. Layout and drawing run in its scope.
+    notifier: Arc<Notifier>,
 
     last_size: Vec2,
 
@@ -88,6 +98,11 @@ impl Cursive {
         let theme = theme::load_default();
 
         let (cb_sink, cb_source) = crossbeam_channel::unbounded();
+        let shared_changed = Arc::new(AtomicBool::new(false));
+        let notifier = Notifier::new({
+            let shared_changed = Arc::clone(&shared_changed);
+            move || shared_changed.store(true, Ordering::Release)
+        });
 
         let mut cursive = Cursive {
             theme,
@@ -101,6 +116,8 @@ impl Cursive {
             running: true,
             cb_source,
             cb_sink,
+            shared_changed,
+            notifier,
             fps: None,
             user_data: Box::new(()),
             backend_calls: Vec::new(),
@@ -122,10 +139,25 @@ impl Cursive {
         let offset = usize::from(!self.menubar.autohide);
         let size = size.saturating_sub((0, offset));
         // One pass for the whole tree, so containers can share memoized sizes.
-        crate::view::layout_pass::in_layout_pass(|| self.root.layout(size));
+        // Shared values read by the views mark the screen for a refresh when they change.
+        let notifier = Arc::clone(&self.notifier);
+        notifier.scope(|| crate::view::layout_pass::in_layout_pass(|| self.root.layout(size)));
+    }
+
+    /// Returns whether a shared value read by the views changed since the last call.
+    ///
+    /// See [`utils::shared`](crate::utils::shared).
+    pub(crate) fn take_shared_changes(&self) -> bool {
+        self.shared_changed.swap(false, Ordering::AcqRel)
     }
 
     pub(crate) fn draw(&mut self, buffer: &RefCell<crate::buffer::PrintBuffer>) {
+        // Some views only read shared values when drawing.
+        let notifier = Arc::clone(&self.notifier);
+        notifier.scope(|| self.draw_views(buffer));
+    }
+
+    fn draw_views(&mut self, buffer: &RefCell<crate::buffer::PrintBuffer>) {
         let size = buffer.borrow().size();
 
         let printer = Printer::new(size, &self.theme, buffer);
@@ -1144,5 +1176,174 @@ mod test_play_events {
             "script thread outlived the application"
         );
         handle.join().unwrap();
+    }
+}
+
+#[cfg(test)]
+mod test_shared_values {
+    use super::*;
+    use crate::utils::shared::Shared;
+    use crate::view::Nameable;
+    use crate::views::{LinearLayout, TextContent, TextView};
+
+    // A view showing nothing, that reads a shared value when laid out.
+    struct Reader {
+        value: Shared<usize>,
+        seen: usize,
+    }
+
+    impl Reader {
+        fn new(value: &Shared<usize>) -> Self {
+            Reader {
+                value: value.clone(),
+                seen: 0,
+            }
+        }
+    }
+
+    impl View for Reader {
+        fn draw(&self, _: &Printer) {}
+
+        fn layout(&mut self, _: Vec2) {
+            self.seen = *self.value.get();
+        }
+    }
+
+    // A view showing nothing, that sets a shared value when laid out.
+    struct Writer(Shared<usize>);
+
+    impl View for Writer {
+        fn draw(&self, _: &Printer) {}
+
+        fn layout(&mut self, _: Vec2) {
+            self.0.set(7);
+        }
+    }
+
+    const SIZE: Vec2 = Vec2::new(10, 10);
+
+    #[test]
+    fn a_change_from_another_thread_asks_for_a_refresh() {
+        let value = Shared::new(0);
+        let mut siv = Cursive::new();
+        siv.add_layer(Reader::new(&value));
+        siv.layout(SIZE);
+        assert!(!siv.take_shared_changes());
+
+        let writer = value.clone();
+        std::thread::spawn(move || {
+            for i in 1..=1000 {
+                writer.set(i);
+            }
+        })
+        .join()
+        .unwrap();
+        assert!(siv.take_shared_changes());
+        assert!(!siv.take_shared_changes());
+    }
+
+    #[test]
+    fn a_value_no_view_reads_stops_asking_for_refreshes() {
+        let value = Shared::new(0);
+        let mut siv = Cursive::new();
+        siv.add_layer(Reader::new(&value));
+        siv.layout(SIZE);
+        siv.pop_layer();
+
+        // The refresh that follows the next change doesn't read it anymore.
+        value.set(1);
+        siv.take_shared_changes();
+        siv.layout(SIZE);
+        value.set(2);
+        assert!(!siv.take_shared_changes());
+    }
+
+    #[test]
+    fn a_change_during_layout_asks_for_another_refresh() {
+        // The reader is laid out before the value changes: it needs another refresh.
+        let value = Shared::new(0);
+        let mut siv = Cursive::new();
+        siv.add_layer(
+            LinearLayout::vertical()
+                .child(Reader::new(&value).with_name("reader"))
+                .child(Writer(value.clone())),
+        );
+        siv.layout(SIZE);
+        assert!(siv.take_shared_changes());
+
+        siv.layout(SIZE);
+        let seen = siv.call_on_name("reader", |reader: &mut Reader| reader.seen);
+        assert_eq!(seen, Some(7));
+    }
+
+    #[test]
+    fn dump_and_restore_keep_the_refresh() {
+        let value = Shared::new(0);
+        let mut siv = Cursive::new();
+        siv.add_layer(Reader::new(&value));
+        let dump = siv.dump();
+        siv.restore(dump);
+        siv.layout(SIZE);
+
+        value.set(1);
+        assert!(siv.take_shared_changes());
+    }
+
+    #[test]
+    fn editing_a_child_during_layout_asks_for_no_refresh() {
+        // Edits its label each time it is laid out, before laying it out.
+        struct Relabel {
+            label: TextView,
+            layouts: usize,
+            edit: fn(&mut TextView, usize),
+        }
+
+        impl View for Relabel {
+            fn draw(&self, printer: &Printer) {
+                self.label.draw(printer);
+            }
+
+            fn layout(&mut self, size: Vec2) {
+                self.layouts += 1;
+                (self.edit)(&mut self.label, self.layouts);
+                self.label.layout(size);
+            }
+        }
+
+        let edits: [fn(&mut TextView, usize); 2] = [
+            |label, layouts| label.set_content(format!("layout {layouts}")),
+            |label, layouts| label.append(format!(" {layouts}")),
+        ];
+        for edit in edits {
+            let mut siv = Cursive::new();
+            siv.add_layer(Relabel {
+                label: TextView::empty(),
+                layouts: 0,
+                edit,
+            });
+            siv.layout(SIZE);
+            siv.layout(SIZE);
+            assert!(!siv.take_shared_changes());
+        }
+    }
+
+    #[test]
+    fn a_live_view_refreshes_other_screens_sharing_its_content() {
+        let name = Shared::new(String::from("one"));
+        let content = TextContent::new("");
+        let mut writer = Cursive::new();
+        writer.add_layer(TextView::new_with_content(content.clone()).source({
+            let name = name.clone();
+            move || name.get().to_string()
+        }));
+        let mut reader = Cursive::new();
+        reader.add_layer(TextView::new_with_content(content));
+        writer.layout(SIZE);
+        reader.layout(SIZE);
+        reader.take_shared_changes();
+
+        name.set(String::from("two"));
+        writer.layout(SIZE);
+        assert!(reader.take_shared_changes());
     }
 }
