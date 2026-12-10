@@ -713,7 +713,6 @@ impl<T: 'static + Send + Sync> SelectView<T> {
         // not read them. An empty list stands for the one before it, so its selection can come
         // back.
         let from_list = source.shown.is_some();
-        let shown: &[Item<T>] = if from_list { &self.items } else { &[] };
         let previous = if !from_list {
             None
         } else if focus < self.items.len() {
@@ -727,7 +726,7 @@ impl<T: 'static + Send + Sync> SelectView<T> {
                 index: 0,
             })
         };
-        let rebuilt = source.list.rebuild(shown, previous);
+        let rebuilt = source.list.rebuild(previous);
         source.shown = Some(rebuilt.version);
         let mut old = std::mem::replace(&mut self.items, rebuilt.items);
         if self.items.is_empty() && from_list && focus < old.len() {
@@ -1442,9 +1441,9 @@ trait ItemList<T>: Send + Sync {
     fn version(&self) -> Version;
 
     // Builds the items of the current list, and finds where to select the item that `previous`
-    // selected. An item that keeps its key at its index in `shown` keeps its id, so that open
+    // selected. An item that keeps its key at its index in `previous` keeps its id, so that open
     // popup menus still find it.
-    fn rebuild(&self, shown: &[Item<T>], previous: Option<Previous<'_, T>>) -> Rebuilt<T>;
+    fn rebuild(&self, previous: Option<Previous<'_, T>>) -> Rebuilt<T>;
 }
 
 // The items a view showed before a rebuild, and which one was selected.
@@ -1469,45 +1468,33 @@ struct KeyedList<L, K, S, KeyFn, LabelFn> {
     _types: PhantomData<fn() -> (K, S)>,
 }
 
-impl<L, K, S, KeyFn, LabelFn> KeyedList<L, K, S, KeyFn, LabelFn> {
-    // Where to select, among the items with the keys `keys`, the item that `previous` selected.
-    //
-    // If it's gone, selects the closest one of those before it that are still there, else of
-    // those after it.
-    fn reselect<T>(&self, previous: Option<Previous<'_, T>>, keys: &[K]) -> usize
-    where
-        K: Eq + Hash,
-        KeyFn: Fn(&T) -> K,
-    {
-        let Some(Previous {
-            items: shown,
-            index: selected,
-        }) = previous
-        else {
-            return 0;
-        };
-        if keys.is_empty() {
-            return 0;
-        }
-        let key = (self.key)(&shown[selected].value);
-        if let Some(index) = keys.iter().position(|other| *other == key) {
-            return index;
-        }
-
-        // A map rather than a scan per item: when a block before the selection goes, the scan
-        // would cost the size of the block times that of the list.
-        let mut indices = HashMap::with_capacity(keys.len());
-        for (index, key) in keys.iter().enumerate() {
-            // With duplicate keys, the first one.
-            indices.entry(key).or_insert(index);
-        }
-        let before = shown[..selected].iter().rev();
-        let after = shown[selected + 1..].iter();
-        before
-            .chain(after)
-            .find_map(|item| indices.get(&(self.key)(&item.value)).copied())
-            .unwrap_or_else(|| selected.min(keys.len() - 1))
+// Where to select, among the items with the keys `keys`, the item that had the key
+// `old_keys[selected]`.
+//
+// If it's gone, selects the closest one of those before it that are still there, else of those
+// after it.
+fn reselect<K: Eq + Hash>(old_keys: &[K], selected: usize, keys: &[K]) -> usize {
+    if keys.is_empty() {
+        return 0;
     }
+    let key = &old_keys[selected];
+    if let Some(index) = keys.iter().position(|other| other == key) {
+        return index;
+    }
+
+    // A map rather than a scan per item: when a block before the selection goes, the scan
+    // would cost the size of the block times that of the list.
+    let mut indices = HashMap::with_capacity(keys.len());
+    for (index, key) in keys.iter().enumerate() {
+        // With duplicate keys, the first one.
+        indices.entry(key).or_insert(index);
+    }
+    let before = old_keys[..selected].iter().rev();
+    let after = old_keys[selected + 1..].iter();
+    before
+        .chain(after)
+        .find_map(|key| indices.get(key).copied())
+        .unwrap_or_else(|| selected.min(keys.len() - 1))
 }
 
 impl<T, L, K, S, KeyFn, LabelFn> ItemList<T> for KeyedList<L, K, S, KeyFn, LabelFn>
@@ -1523,7 +1510,7 @@ where
         self.list.version()
     }
 
-    fn rebuild(&self, shown: &[Item<T>], previous: Option<Previous<'_, T>>) -> Rebuilt<T> {
+    fn rebuild(&self, previous: Option<Previous<'_, T>>) -> Rebuilt<T> {
         let snapshot = self.list.snapshot();
         let version = snapshot.version();
         let list = snapshot.into_value();
@@ -1531,13 +1518,26 @@ where
             .iter()
             .map(|value| Item::new((self.label)(value).into(), value.clone()))
             .collect();
+        let Some(previous) = previous else {
+            return Rebuilt {
+                items,
+                version,
+                focus: 0,
+            };
+        };
         let keys: Vec<K> = items.iter().map(|item| (self.key)(&item.value)).collect();
-        for ((item, key), old) in items.iter_mut().zip(&keys).zip(shown) {
-            if *key == (self.key)(&old.value) {
+        let old_keys: Vec<K> = previous
+            .items
+            .iter()
+            .map(|item| (self.key)(&item.value))
+            .collect();
+        let olds = previous.items.iter().zip(&old_keys);
+        for ((item, key), (old, old_key)) in items.iter_mut().zip(&keys).zip(olds) {
+            if key == old_key {
                 item.id = old.id;
             }
         }
-        let focus = self.reselect(previous, &keys);
+        let focus = reselect(&old_keys, previous.index, &keys);
         Rebuilt {
             items,
             version,
@@ -2197,8 +2197,14 @@ mod list_tests {
         // The selected row moves to the end.
         list.set(rows((0..10).rev()));
         view.layout(SIZE);
-        assert!(calls.load(std::sync::atomic::Ordering::Relaxed) <= 2 * 10 + 1);
+        assert!(calls.load(std::sync::atomic::Ordering::Relaxed) <= 2 * 10);
         assert_eq!(selected_id(&view), Some(0));
+
+        // The selected row and all the others are gone.
+        calls.store(0, std::sync::atomic::Ordering::Relaxed);
+        list.set(rows(100..110));
+        view.layout(SIZE);
+        assert!(calls.load(std::sync::atomic::Ordering::Relaxed) <= 2 * 10);
     }
 
     #[test]
