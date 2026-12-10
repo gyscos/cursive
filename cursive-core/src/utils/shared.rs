@@ -309,6 +309,22 @@ impl<T> RootState<T> {
         self.version = Version::next();
         std::mem::take(&mut self.subscribers)
     }
+
+    // Moves to a new version, like `bump`, except for the notifier of the current scope: it is
+    // not returned, and stays subscribed for the next change.
+    fn bump_quietly(&mut self) -> Vec<Weak<Notifier>> {
+        self.version = Version::next();
+        // Fails only while the thread exits, outside of any scope.
+        let current = CURRENT
+            .try_with(|current| current.borrow().as_ref().map(Arc::as_ptr))
+            .ok()
+            .flatten();
+        let (kept, others) = std::mem::take(&mut self.subscribers)
+            .into_iter()
+            .partition(|subscriber| Some(subscriber.as_ptr()) == current);
+        self.subscribers = kept;
+        others
+    }
 }
 
 // Calls the subscribers, once the lock is released.
@@ -358,9 +374,8 @@ impl<T: Send + Sync + 'static> Shared<T> {
                         version: Version::next(),
                         subscribers: Vec::new(),
                     },
-                    "a `Shared` value was used while it was being changed (inside \
-                     `Shared::update`, or `TextContent::with_content`), directly or through a \
-                     value derived from it",
+                    "a `Shared` value was used while it was being changed, directly or through \
+                     a value derived from it",
                 ),
             }),
         }
@@ -394,7 +409,9 @@ impl<T: Send + Sync + 'static> Shared<T> {
     /// Replaces the value.
     ///
     /// Views following it show the new value at the next refresh, which this triggers (see the
-    /// [module documentation](self)).
+    /// [module documentation](self)). This counts as a change even if the value is equal to the
+    /// previous one: a view setting a value at each layout or draw, which a view reads, makes the
+    /// screen refresh at every poll of the event loop.
     pub fn set(&self, value: T) {
         let mut state = self.root.lock();
         // Dropping the old value can wait until the lock is released.
@@ -412,7 +429,7 @@ impl<T: Send + Sync + 'static> Shared<T> {
     /// value derived from it at the same time.
     ///
     /// This always counts as a change, even if `f` leaves the value as it was, or panics after
-    /// changing it.
+    /// changing it (see [`set`](Self::set) about changes made at each layout).
     pub fn update<R>(&self, f: impl FnOnce(&mut T) -> R) -> R
     where
         T: Clone,
@@ -439,23 +456,38 @@ impl<T: Send + Sync + 'static> Shared<T> {
         f(Arc::make_mut(&mut state.value))
     }
 
-    /// Replaces the value without refreshing the screen.
+    /// Replaces the value without refreshing the screen of the current scope.
     ///
-    /// For a view writing, during layout, the content it is about to show: notifying would only
-    /// refresh the screen again, and again if the content changes at every refresh. Other views
-    /// showing the value, laid out earlier in the same refresh, show it at the next one, whenever
-    /// something else triggers it.
+    /// For a view writing, during layout, the content it is about to show: refreshing that screen
+    /// would only lay it out again, and again if the content changes at every refresh. Other
+    /// views of that screen showing the value, laid out earlier in the same refresh, show it at
+    /// the next one, whenever something else triggers it. Other screens refresh as usual.
     ///
-    /// Subscriptions stay, for the next change. Returns the new version.
+    /// Returns the new version.
     pub(crate) fn replace_quietly(&self, value: Arc<T>) -> Version {
         let mut state = self.root.lock();
         let old = std::mem::replace(&mut state.value, value);
-        state.version = Version::next();
+        let subscribers = state.bump_quietly();
         let version = state.version;
         drop(state);
         // Dropped once the lock is released.
         drop(old);
+        notify(subscribers);
         version
+    }
+
+    /// Changes the value in place, without refreshing the screen of the current scope.
+    ///
+    /// See [`replace_quietly`](Self::replace_quietly).
+    pub(crate) fn update_quietly(&self, f: impl FnOnce(&mut T))
+    where
+        T: Clone,
+    {
+        let mut state = self.root.lock();
+        f(Arc::make_mut(&mut state.value));
+        let subscribers = state.bump_quietly();
+        drop(state);
+        notify(subscribers);
     }
 
     /// Returns a value computed from this one by `f`.
@@ -581,23 +613,20 @@ where
     F: Fn(&S) -> T + Send + Sync,
 {
     fn version(&self) -> Version {
+        // Declared before the cache, to be dropped after it is unlocked, even on panic.
+        let _stale;
         // Locks are always taken from derived values to their sources: no deadlock.
         let mut cache = self.cache.lock();
-        let stale = cache.follow(self.source.version());
-        let version = cache.version;
-        drop(cache);
-        drop(stale);
-        version
+        _stale = cache.follow(self.source.version());
+        cache.version
     }
 
     fn snapshot(&self) -> Snapshot<T> {
+        let _stale;
         let mut cache = self.cache.lock();
         let source = self.source.snapshot();
-        let stale = cache.follow(source.version);
-        let snapshot = cache.snapshot(|| (self.f)(&source.value));
-        drop(cache);
-        drop(stale);
-        snapshot
+        _stale = cache.follow(source.version);
+        cache.snapshot(|| (self.f)(&source.value))
     }
 }
 
@@ -609,23 +638,20 @@ where
     F: Fn(&A, &B) -> T + Send + Sync,
 {
     fn version(&self) -> Version {
+        // Declared before the cache, to be dropped after it is unlocked, even on panic.
+        let _stale;
         let mut cache = self.cache.lock();
-        let stale = cache.follow([self.first.version(), self.second.version()]);
-        let version = cache.version;
-        drop(cache);
-        drop(stale);
-        version
+        _stale = cache.follow([self.first.version(), self.second.version()]);
+        cache.version
     }
 
     fn snapshot(&self) -> Snapshot<T> {
+        let _stale;
         let mut cache = self.cache.lock();
         let first = self.first.snapshot();
         let second = self.second.snapshot();
-        let stale = cache.follow([first.version, second.version]);
-        let snapshot = cache.snapshot(|| (self.f)(&first.value, &second.value));
-        drop(cache);
-        drop(stale);
-        snapshot
+        _stale = cache.follow([first.version, second.version]);
+        cache.snapshot(|| (self.f)(&first.value, &second.value))
     }
 }
 
@@ -1056,21 +1082,22 @@ mod tests {
         .unwrap();
     }
 
-    #[test]
-    fn an_outdated_result_can_read_its_derived_value_when_dropped() {
-        type Slot = Arc<Mutex<Option<Derived<ReadOnDrop>>>>;
+    // Holds the derived value that computes a `ReadOnDrop`, once it exists.
+    type Slot = Arc<Mutex<Option<Derived<ReadOnDrop>>>>;
 
-        // Reads the derived value that computed it, when dropped.
-        struct ReadOnDrop(Slot);
+    // Reads the derived value that computed it, when dropped.
+    struct ReadOnDrop(Slot);
 
-        impl Drop for ReadOnDrop {
-            fn drop(&mut self) {
-                if let Some(derived) = self.0.lock().as_ref() {
-                    derived.version();
-                }
+    impl Drop for ReadOnDrop {
+        fn drop(&mut self) {
+            if let Some(derived) = self.0.lock().as_ref() {
+                derived.version();
             }
         }
+    }
 
+    #[test]
+    fn an_outdated_result_can_read_its_derived_value_when_dropped() {
         let slot: Slot = Arc::default();
         let source = Shared::new(0);
         let derived = source.map({
@@ -1082,6 +1109,26 @@ mod tests {
 
         source.set(1);
         derived.version();
+        slot.lock().take();
+    }
+
+    #[test]
+    fn a_panicking_function_drops_the_outdated_result_once_unlocked() {
+        let slot: Slot = Arc::default();
+        let source = Shared::new(0);
+        let derived = source.map({
+            let slot = Arc::clone(&slot);
+            move |v| {
+                assert!(*v == 0, "computing a new value");
+                ReadOnDrop(Arc::clone(&slot))
+            }
+        });
+        *slot.lock() = Some(derived.clone());
+        derived.get();
+
+        source.set(1);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| derived.get()));
+        assert!(panicked.is_err());
         slot.lock().take();
     }
 }
