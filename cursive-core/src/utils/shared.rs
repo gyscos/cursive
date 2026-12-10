@@ -792,38 +792,88 @@ impl<T: fmt::Debug> fmt::Debug for Shared<T> {
     }
 }
 
-/// A value computed from a source, cached until the source changes.
-struct Map<S, T, F> {
-    source: Derived<S>,
-    f: F,
-    cache: Lock<MapCache<Version, T>>,
+/// What a computed value is computed from: one or several derived values.
+trait Inputs: Send + Sync {
+    /// The versions of the inputs, which the result is cached for.
+    type Versions: PartialEq + Send;
+    /// The values of the inputs, with their versions.
+    type Snapshots;
+
+    /// The current versions, without computing the values.
+    fn versions(&self) -> Self::Versions;
+
+    /// The current values, computing them if needed.
+    fn snapshots(&self) -> Self::Snapshots;
+
+    /// The versions of `snapshots`.
+    fn versions_of(snapshots: &Self::Snapshots) -> Self::Versions;
 }
 
-/// A value computed from two sources, cached until either changes.
-struct Map2<A, B, T, F> {
-    first: Derived<A>,
-    second: Derived<B>,
-    f: F,
-    cache: Lock<MapCache<[Version; 2], T>>,
+impl<T: Send + Sync + 'static> Inputs for Derived<T> {
+    type Versions = Version;
+    type Snapshots = Snapshot<T>;
+
+    fn versions(&self) -> Version {
+        self.version()
+    }
+
+    fn snapshots(&self) -> Snapshot<T> {
+        self.snapshot()
+    }
+
+    fn versions_of(snapshot: &Snapshot<T>) -> Version {
+        snapshot.version
+    }
 }
 
-// The value computed from sources at some versions (`K`).
+// Implements `Inputs` for a tuple of `$n` derived values.
+macro_rules! tuple_inputs {
+    ($n:literal; $($value:ident $index:tt),+) => {
+        impl<$($value: Send + Sync + 'static),+> Inputs for ($(Derived<$value>,)+) {
+            type Versions = [Version; $n];
+            type Snapshots = ($(Snapshot<$value>,)+);
+
+            fn versions(&self) -> Self::Versions {
+                [$(self.$index.version()),+]
+            }
+
+            fn snapshots(&self) -> Self::Snapshots {
+                ($(self.$index.snapshot(),)+)
+            }
+
+            fn versions_of(snapshots: &Self::Snapshots) -> Self::Versions {
+                [$(snapshots.$index.version),+]
+            }
+        }
+    };
+}
+
+tuple_inputs!(2; A 0, B 1);
+
+/// A value computed by `f` from `inputs`, cached until they change.
+struct Computed<I: Inputs, T, F> {
+    inputs: I,
+    f: F,
+    cache: Lock<Cache<I::Versions, T>>,
+}
+
+// The value computed from inputs at some versions (`K`).
 //
-// Its users read their sources while holding the lock on it: whoever locks it next reads the
-// same or newer source versions, so it never goes back to older ones.
-struct MapCache<K, T> {
-    // The source versions `version` stands for.
-    sources: Option<K>,
+// Its users read their inputs while holding the lock on it: whoever locks it next reads the
+// same or newer input versions, so it never goes back to older ones.
+struct Cache<K, T> {
+    // The input versions `version` stands for.
+    inputs: Option<K>,
     version: Version,
-    // Computed lazily, from the sources at `sources`.
+    // Computed lazily, from the inputs at `inputs`.
     value: Option<Arc<T>>,
 }
 
-impl<K: PartialEq, T> MapCache<K, T> {
+impl<K: PartialEq, T> Cache<K, T> {
     fn new() -> Lock<Self> {
         Lock::new(
-            MapCache {
-                sources: None,
+            Cache {
+                inputs: None,
                 version: Version::next(),
                 value: None,
             },
@@ -831,15 +881,15 @@ impl<K: PartialEq, T> MapCache<K, T> {
         )
     }
 
-    // Moves to new source versions, forgetting the value computed for the previous ones.
+    // Moves to new input versions, forgetting the value computed for the previous ones.
     //
     // Returns that value, for the caller to drop once the cache is unlocked: its destructor may
     // read this derived value.
-    fn follow(&mut self, sources: K) -> Option<Arc<T>> {
-        if self.sources.as_ref() == Some(&sources) {
+    fn follow(&mut self, inputs: K) -> Option<Arc<T>> {
+        if self.inputs.as_ref() == Some(&inputs) {
             return None;
         }
-        self.sources = Some(sources);
+        self.inputs = Some(inputs);
         self.version = Version::next();
         self.value.take()
     }
@@ -854,52 +904,27 @@ impl<K: PartialEq, T> MapCache<K, T> {
     }
 }
 
-impl<S, T, F> Source<T> for Map<S, T, F>
+impl<I, T, F> Source<T> for Computed<I, T, F>
 where
-    S: Send + Sync + 'static,
+    I: Inputs,
     T: Send + Sync,
-    F: Fn(&S) -> T + Send + Sync,
+    F: Fn(&I::Snapshots) -> T + Send + Sync,
 {
     fn version(&self) -> Version {
         // Declared before the cache, to be dropped after it is unlocked, even on panic.
         let _stale;
-        // Locks are always taken from derived values to their sources: no deadlock.
+        // Locks are always taken from derived values to their inputs: no deadlock.
         let mut cache = self.cache.lock();
-        _stale = cache.follow(self.source.version());
+        _stale = cache.follow(self.inputs.versions());
         cache.version
     }
 
     fn snapshot(&self) -> Snapshot<T> {
         let _stale;
         let mut cache = self.cache.lock();
-        let source = self.source.snapshot();
-        _stale = cache.follow(source.version);
-        cache.snapshot(|| in_derived_function(|| (self.f)(&source.value)))
-    }
-}
-
-impl<A, B, T, F> Source<T> for Map2<A, B, T, F>
-where
-    A: Send + Sync + 'static,
-    B: Send + Sync + 'static,
-    T: Send + Sync,
-    F: Fn(&A, &B) -> T + Send + Sync,
-{
-    fn version(&self) -> Version {
-        // Declared before the cache, to be dropped after it is unlocked, even on panic.
-        let _stale;
-        let mut cache = self.cache.lock();
-        _stale = cache.follow([self.first.version(), self.second.version()]);
-        cache.version
-    }
-
-    fn snapshot(&self) -> Snapshot<T> {
-        let _stale;
-        let mut cache = self.cache.lock();
-        let first = self.first.snapshot();
-        let second = self.second.snapshot();
-        _stale = cache.follow([first.version, second.version]);
-        cache.snapshot(|| in_derived_function(|| (self.f)(&first.value, &second.value)))
+        let inputs = self.inputs.snapshots();
+        _stale = cache.follow(I::versions_of(&inputs));
+        cache.snapshot(|| in_derived_function(|| (self.f)(&inputs)))
     }
 }
 
@@ -951,13 +976,7 @@ impl<T: Send + Sync + 'static> Derived<T> {
         U: Send + Sync + 'static,
         F: Fn(&T) -> U + Send + Sync + 'static,
     {
-        Derived {
-            source: Arc::new(Map {
-                source: self.clone(),
-                f,
-                cache: MapCache::new(),
-            }),
-        }
+        Derived::computed(self.clone(), move |source: &Snapshot<T>| f(&source.value))
     }
 
     /// Returns a value computed by `f` from this one and `other`.
@@ -997,12 +1016,23 @@ impl<T: Send + Sync + 'static> Derived<T> {
         V: Send + Sync + 'static,
         F: Fn(&T, &U) -> V + Send + Sync + 'static,
     {
+        Derived::computed(
+            (self.clone(), other.into()),
+            move |(first, second): &(Snapshot<T>, Snapshot<U>)| f(&first.value, &second.value),
+        )
+    }
+
+    // A value computed by `f` from `inputs`.
+    fn computed<I, F>(inputs: I, f: F) -> Self
+    where
+        I: Inputs + 'static,
+        F: Fn(&I::Snapshots) -> T + Send + Sync + 'static,
+    {
         Derived {
-            source: Arc::new(Map2 {
-                first: self.clone(),
-                second: other.into(),
+            source: Arc::new(Computed {
+                inputs,
                 f,
-                cache: MapCache::new(),
+                cache: Cache::new(),
             }),
         }
     }
