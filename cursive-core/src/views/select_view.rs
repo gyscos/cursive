@@ -531,9 +531,22 @@ impl<T: 'static + Send + Sync> SelectView<T> {
         self.with(|s| s.add_all(iter))
     }
 
-    /// Makes the items follow a [`List`](crate::utils::List) held in a [`Derived`] value, or in a
-    /// [`Shared`](crate::utils::shared::Shared) one, such as a `Vec<T>` or an
-    /// `Arc<[T]>`.
+    /// Makes the items follow a list held in a [`Derived`] value, or in a
+    /// [`Shared`](crate::utils::shared::Shared) one: any type that gives a
+    /// slice of items, such as a `Vec<T>` or an `Arc<[T]>`.
+    ///
+    /// For another collection, such as a `VecDeque` or a `BTreeSet`, derive a
+    /// `Vec` from it:
+    ///
+    /// ```rust
+    /// use cursive_core::utils::shared::Shared;
+    /// use cursive_core::views::SelectView;
+    /// use std::collections::BTreeSet;
+    ///
+    /// let tags = Shared::new(BTreeSet::from(["rust", "tui"]));
+    /// let list = tags.map(|tags| tags.iter().copied().collect::<Vec<_>>());
+    /// let view = SelectView::new().items_from(list, |tag| *tag, |tag| *tag);
+    /// ```
     ///
     /// `label` gives the label of each item, and `key` tells items apart
     /// across changes of the list. When the list changes, the selected item
@@ -634,7 +647,7 @@ impl<T: 'static + Send + Sync> SelectView<T> {
     ) where
         T: Clone,
         D: Into<Derived<L>>,
-        L: crate::utils::List<Item = T> + Send + Sync + 'static,
+        L: AsRef<[T]> + Send + Sync + 'static,
         K: Eq + Hash + 'static,
         S: Into<StyledString> + 'static,
         KeyFn: Fn(&T) -> K + Send + Sync + 'static,
@@ -663,7 +676,7 @@ impl<T: 'static + Send + Sync> SelectView<T> {
     where
         T: Clone,
         D: Into<Derived<L>>,
-        L: crate::utils::List<Item = T> + Send + Sync + 'static,
+        L: AsRef<[T]> + Send + Sync + 'static,
         K: Eq + Hash + 'static,
         S: Into<StyledString> + 'static,
         KeyFn: Fn(&T) -> K + Send + Sync + 'static,
@@ -1528,7 +1541,7 @@ impl<L, K, S, KeyFn, LabelFn> KeyedList<L, K, S, KeyFn, LabelFn> {
 impl<T, L, K, S, KeyFn, LabelFn> ItemList<T> for KeyedList<L, K, S, KeyFn, LabelFn>
 where
     T: Clone,
-    L: crate::utils::List<Item = T> + Send + Sync + 'static,
+    L: AsRef<[T]> + Send + Sync + 'static,
     K: Eq + Hash,
     S: Into<StyledString>,
     KeyFn: Fn(&T) -> K + Send + Sync,
@@ -1542,7 +1555,8 @@ where
         let snapshot = self.list.snapshot();
         let version = snapshot.version();
         let list = snapshot.into_value();
-        let items: Vec<Item<T>> = crate::utils::List::items(&*list)
+        let items: Vec<Item<T>> = L::as_ref(&list)
+            .iter()
             .map(|value| Item::new((self.label)(value).into(), value.clone()))
             .collect();
         let focus = self.reselect(previous, &items);
