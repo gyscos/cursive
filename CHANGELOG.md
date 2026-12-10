@@ -24,6 +24,8 @@
 - `Derived::dedup` keeps its version when its value changes to an equal one, so that the values
   derived from it don't compute again.
 - `Derived::zip` combines a tuple of values, and `Derived::zip_all` a list of them.
+- `Derived::switch` (and `Shared::switch`) follows a value selected by another, such as the item
+  selected in a list.
 - `SliderView` no longer has to be drawn one cell per step: `SliderView::length` takes a
   `SizeConstraint` (`Fixed(n)`, `Full`...), and spreads the steps evenly over the cells. With more
   steps than cells, the arrow keys still move one step at a time and a click picks the closest

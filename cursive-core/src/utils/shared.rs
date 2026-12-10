@@ -57,21 +57,27 @@
 //! });
 //! ```
 //!
-//! [`Derived::zip`] combines several values ([`zip_all`](Derived::zip_all) a list of them). The
-//! function of a derived value must only use its arguments: a value that it would read itself
-//! wouldn't be followed.
+//! [`Derived::zip`] combines several values ([`zip_all`](Derived::zip_all) a list of them), and
+//! [`switch`](Derived::switch) follows a value selected by another, such as the item selected in
+//! a list. The function of a derived value must only use its arguments: a value that it would
+//! read itself wouldn't be followed.
 //!
 //! ```rust
 //! use cursive_core::utils::shared::{Derived, Shared};
 //! use cursive_core::views::TextView;
 //!
-//! // Changed by a sensor thread.
-//! let temperature = Shared::new(20);
+//! // Each changed by a sensor thread.
+//! let temperatures = vec![Shared::new(20), Shared::new(15)];
 //! let unit = Shared::new("°C");
+//! // Changed when a sensor is selected in a list.
+//! let selected = Shared::new(0);
 //!
+//! let reading = selected.switch({
+//!     let temperatures = temperatures.clone();
+//!     move |&i| temperatures[i].clone()
+//! });
 //! let label = TextView::live(
-//!     Derived::zip((&temperature, &unit))
-//!         .map(|(temperature, unit)| format!("{temperature}{unit}")),
+//!     Derived::zip((&reading, &unit)).map(|(temperature, unit)| format!("{temperature}{unit}")),
 //! );
 //! ```
 //!
@@ -158,8 +164,8 @@
 //! Each read checks the sources again, and a value reached through several paths (such as
 //! `a.map2(&a.map(f), g)`, nested again and again) is checked once per read, not once per path,
 //! unless another thread reads it at the same moment.
-//! [`dedup`](Derived::dedup) computes the value that it follows to know its version: the value
-//! that it compares.
+//! [`dedup`](Derived::dedup) and [`switch`](Derived::switch) compute the value they follow to
+//! know their version: the value compared, or the value that selects another.
 //!
 //! ## Other sources
 //!
@@ -177,7 +183,13 @@
 //!
 //! Otherwise, a derived value is locked while it reads the values that it derives from, down to
 //! the `Shared` values. Locks are only taken in that direction, so two threads don't wait for
-//! each other.
+//! each other, except through a [`switch`](Derived::switch), whose direction changes with its
+//! selection. Say `a` and `b` are computed from two switches, and `a` selects `b`. While a
+//! thread reads `a`, the selections change: `a` selects another value, then `b` selects `a`,
+//! without any cycle at any time. A second thread reading `b` then waits for `a`, which the
+//! first thread holds, and the first thread, still reading `b` through the previous selection,
+//! waits for the second one. This takes two threads reading these values while the selections
+//! change in this order.
 //!
 //! ## Large values
 //!
@@ -368,7 +380,9 @@ fn check_outside_derived_function(origin: Origin) {
     debug_assert!(
         origin == Origin::DerivedFunction || !is_in_derived_function(),
         "a `Shared` or `Derived` value was used in the function of a derived value: such a \
-         function must only use its arguments (use `map2` or `zip` to follow several values)"
+         function must only use its arguments (use `map2` or `zip` to follow several values, \
+         `switch` to follow a value selected by another, and \
+         `Derived::zip((&selection, &items)).switch(..)` to select from a value)"
     );
 }
 
@@ -447,6 +461,16 @@ impl<T> Lock<T> {
             holder: AtomicU64::new(0),
             reentry_message,
         }
+    }
+
+    // Locks the mutex unless another thread or this one holds it.
+    fn try_lock(&self) -> Option<LockGuard<'_, T>> {
+        let guard = self.mutex.try_lock()?;
+        self.holder.store(thread_key(), Ordering::Relaxed);
+        Some(LockGuard {
+            guard,
+            holder: &self.holder,
+        })
     }
 
     fn lock(&self) -> LockGuard<'_, T> {
@@ -707,6 +731,16 @@ trait Node<T>: Send + Sync {
 
     /// The current value and its version.
     fn snapshot(&self, read: &Read) -> Snapshot<T>;
+
+    /// The address of what it reads: two nodes with the same identity have the same values at
+    /// the same versions. Each `Derived` made from a `Shared` value is a node of its own, with
+    /// the identity of that value.
+    fn identity(&self) -> *const () {
+        (self as *const Self).cast()
+    }
+
+    /// Drops the value that it computed, if any: it computes it again at the next read.
+    fn forget(&self) {}
 }
 
 /// The value of a `Shared`, with everything that is locked with it.
@@ -1123,6 +1157,18 @@ impl<T: Send + Sync + 'static> Shared<T> {
     {
         Derived::from(self).map2(other, f)
     }
+
+    /// Returns a value following the one that `f` selects from this one.
+    ///
+    /// See [`Derived::switch`].
+    pub fn switch<U, D, F>(&self, f: F) -> Derived<U>
+    where
+        U: Send + Sync + 'static,
+        D: Into<Derived<U>>,
+        F: Fn(&T) -> D + Send + Sync + 'static,
+    {
+        Derived::from(self).switch(f)
+    }
 }
 
 impl<T: Send + Sync + 'static> Node<T> for Shared<T> {
@@ -1132,6 +1178,10 @@ impl<T: Send + Sync + 'static> Node<T> for Shared<T> {
 
     fn snapshot(&self, _read: &Read) -> Snapshot<T> {
         Shared::snapshot(self)
+    }
+
+    fn identity(&self) -> *const () {
+        Arc::as_ptr(&self.root).cast()
     }
 }
 
@@ -1461,6 +1511,125 @@ impl<T: PartialEq> Cache<Version, T> {
     }
 }
 
+/// A value following the derived value that `selected` holds.
+struct Switch<T> {
+    selected: Derived<Derived<T>>,
+    shown: Mutex<Option<Shown<T>>>,
+    memo: Memo<T>,
+}
+
+// The version that a switch gave to the value that it selected, at one version of that value.
+struct Shown<T> {
+    // Keeps the address of the node from being reused, so that another node can't take its
+    // identity. Weak: the switch may select itself. The identity of a `Shared` value is the
+    // address of its root, which may be reused, but never with a version that it had before.
+    _selected: Weak<dyn Node<T>>,
+    // The address from `Node::identity`.
+    identity: usize,
+    selected_version: Version,
+    version: Version,
+}
+
+impl<T: Send + Sync + 'static> Switch<T> {
+    fn new(selected: Derived<Derived<T>>) -> Self {
+        Switch {
+            selected,
+            shown: Mutex::new(None),
+            memo: Memo::new(),
+        }
+    }
+
+    // Runs `read_selected`, which reads the value that this switch selected.
+    fn in_selected_value<R>(&self, read_selected: impl FnOnce() -> R) -> R {
+        // Leaves the switch, even on panic.
+        struct Leave<'s, T: Send + Sync + 'static> {
+            switch: &'s Switch<T>,
+            has_read: bool,
+        }
+
+        impl<T: Send + Sync + 'static> Drop for Leave<'_, T> {
+            fn drop(&mut self) {
+                SWITCH_DEPTH.with(|depth| depth.set(depth.get() - 1));
+                if !self.has_read {
+                    // The read panicked, as it does on a cycle: a switch that selected itself,
+                    // or a value computed from itself, would keep itself alive through the value
+                    // that selects it. The selection is selected again at the next read.
+                    self.switch.selected.node.forget();
+                }
+            }
+        }
+
+        let depth = SWITCH_DEPTH.with(|depth| depth.replace(depth.get() + 1));
+        let mut leave = Leave {
+            switch: self,
+            has_read: false,
+        };
+        if depth >= MAX_SWITCH_DEPTH {
+            panic!(
+                "a switched value was read while it was being read: it selects itself, or more \
+                 than {MAX_SWITCH_DEPTH} switches select each other in a row"
+            );
+        }
+        let value = read_selected();
+        leave.has_read = true;
+        value
+    }
+
+    // The version of this switch while it shows `selected` at `version`: a new one when either
+    // changes. Passing the version of the selected value through would be the same version for
+    // different values, when two values have the same versions, such as two sources signalled
+    // by one `Shared` value.
+    fn version_of(&self, selected: &Derived<T>, version: Version) -> Version {
+        let mut shown = self.shown.lock();
+        let identity = selected.node.identity().addr();
+        if let Some(shown) = &*shown
+            && shown.identity == identity
+            && shown.selected_version == version
+        {
+            return shown.version;
+        }
+        let new = Version::new();
+        *shown = Some(Shown {
+            _selected: Arc::downgrade(&selected.node),
+            identity,
+            selected_version: version,
+            version: new,
+        });
+        new
+    }
+}
+
+impl<T: Send + Sync + 'static> Node<T> for Switch<T> {
+    fn version(&self, read: &Read) -> Version {
+        self.memo.version(read, || {
+            let selected = Held::new(self.selected.node.snapshot(read).value, read);
+            let version = self.in_selected_value(|| selected.node.version(read));
+            self.version_of(&selected, version)
+        })
+    }
+
+    fn snapshot(&self, read: &Read) -> Snapshot<T> {
+        self.memo.snapshot(read, || {
+            // If the selection changed since, this may be the last holder of the selected value.
+            let selected = Held::new(self.selected.node.snapshot(read).value, read);
+            let snapshot = self.in_selected_value(|| selected.node.snapshot(read));
+            Snapshot {
+                version: self.version_of(&selected, snapshot.version),
+                value: snapshot.value,
+            }
+        })
+    }
+}
+
+thread_local! {
+    // How many switches this thread is reading, each selected by the previous one.
+    static SWITCH_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+// How many switches can select each other in a row. More is taken for a switch that leads back
+// to itself through switches only: unlike a computed value, a switch has no lock to stop it.
+const MAX_SWITCH_DEPTH: u32 = 100;
+
 /// A value following another, that keeps its version while the other one changes to equal
 /// values.
 struct Dedup<T> {
@@ -1518,6 +1687,18 @@ where
         cache.checked = Some(read.id);
         cache.snapshot(|| in_derived_function(|| (self.f)(&inputs)))
     }
+
+    fn forget(&self) {
+        // Declared before the cache, to be dropped after it is unlocked.
+        let _forgotten;
+        // Another thread reading it may wait for this one: rather than waiting for it, keep it.
+        let Some(mut cache) = self.cache.try_lock() else {
+            return;
+        };
+        cache.inputs = None;
+        cache.checked = None;
+        _forgotten = cache.value.take();
+    }
 }
 
 /// A read-only value that views can follow: computed from other values, or a read-only handle
@@ -1550,7 +1731,8 @@ impl<T: Send + Sync + 'static> Derived<T> {
     /// Returns the current version.
     ///
     /// This only reads the versions of its sources, and runs no function, except the one of the
-    /// value that a [`dedup`](Self::dedup) follows: its version depends on that value.
+    /// value that a [`dedup`](Self::dedup) follows, and the one selecting the value that a
+    /// [`switch`](Self::switch) follows: their versions depend on those values.
     pub fn version(&self) -> Version {
         self.node.version(&Read::start())
     }
@@ -1564,9 +1746,10 @@ impl<T: Send + Sync + 'static> Derived<T> {
     /// `f` must only use its argument: the result doesn't follow other values that it would
     /// read, and keeps showing what it computed from them. Using a `Shared` value in `f`,
     /// directly or through a derived one, panics in debug builds: use [`map2`](Self::map2) or
-    /// [`zip`](Self::zip) to follow several values. The check skips the values created by the
-    /// function of a derived value, which are parts of its result, such as the content of a
-    /// view that it builds: `f` can read them through its argument.
+    /// [`zip`](Self::zip) to follow several values, or [`switch`](Self::switch) to follow a value
+    /// selected by this one. The check skips the values created by the function of a derived
+    /// value, which are parts of its result, such as the content of a view that it builds: `f`
+    /// can read them through its argument.
     pub fn map<U, F>(&self, f: F) -> Derived<U>
     where
         U: Send + Sync + 'static,
@@ -1646,6 +1829,63 @@ impl<T: Send + Sync + 'static> Derived<T> {
                 source: self.clone(),
                 cache: Cache::new(),
             }),
+        }
+    }
+
+    /// Returns a value following the one that `f` selects from this one.
+    ///
+    /// For example, a panel showing the details of the item selected in a list follows the
+    /// value of that item: `selection.switch(|&i| items[i].clone())`. When this value changes,
+    /// `f` selects a value again, and the result follows it instead of the previous one. `f` runs
+    /// when the result is read after this value changed.
+    ///
+    /// The result is the selected value as it is. It gets a new version when the selected value
+    /// changes, or when `f` selects another value: selecting a value again after another one
+    /// gives a new version, even if it didn't change. A new selection of the same value keeps
+    /// the version. Like for [`map`](Self::map), `f` must only use its argument: it selects a
+    /// value without reading it.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use cursive_core::utils::shared::Shared;
+    ///
+    /// let notes = [
+    ///     Shared::new(String::from("Buy milk")),
+    ///     Shared::new(String::from("Call Bob")),
+    /// ];
+    /// let selection = Shared::new(0);
+    /// let detail = selection.switch({
+    ///     let notes = notes.clone();
+    ///     move |&i| notes[i].clone()
+    /// });
+    /// assert_eq!(*detail.get(), "Buy milk");
+    ///
+    /// selection.set(1);
+    /// notes[1].set(String::from("Call Alice"));
+    /// assert_eq!(*detail.get(), "Call Alice");
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Reading the result panics if the selected value leads back to it, by selecting it or a
+    /// value derived from it: the read would never end. Through a computed value, such as a
+    /// [`map`](Self::map) of the result, the panic is the one of that value reading itself.
+    /// Through switches only, the read panics once 100 switches selected each other in a row,
+    /// which it also does without any cycle.
+    ///
+    /// # Deadlocks
+    ///
+    /// Two threads can wait for each other when values computed from two switches select each
+    /// other in turn, while both threads read them: see [Locks](self#locks).
+    pub fn switch<U, D, F>(&self, f: F) -> Derived<U>
+    where
+        U: Send + Sync + 'static,
+        D: Into<Derived<U>>,
+        F: Fn(&T) -> D + Send + Sync + 'static,
+    {
+        Derived {
+            node: Arc::new(Switch::new(self.map(move |value| f(value).into()))),
         }
     }
 
@@ -2881,6 +3121,266 @@ mod tests {
     }
 
     #[test]
+    fn a_switched_value_follows_the_selected_value_only() {
+        let Counted { notifier, calls } = counted_notifier();
+        let temperatures = [Shared::new(20), Shared::new(15)];
+        let selection = Shared::new(0);
+        let shown = selection.switch({
+            let temperatures = temperatures.clone();
+            move |&i| temperatures[i].clone()
+        });
+        assert_eq!(*shown.get(), 20);
+
+        selection.set(1);
+        assert_eq!(*shown.get(), 15);
+        let before = shown.version();
+        temperatures[0].set(25);
+        assert_eq!(shown.version(), before);
+
+        // Reading it subscribes to the selected value.
+        notifier.scope(|| shown.get());
+        temperatures[1].set(16);
+        assert_eq!(calls.get(), 1);
+        assert_ne!(shown.version(), before);
+        assert_eq!(*shown.get(), 16);
+    }
+
+    #[test]
+    #[should_panic(expected = "it selects itself")]
+    fn a_switched_value_selecting_itself_panics() {
+        let fallback = Derived::from(Shared::new(0));
+        let selected: Shared<Option<Derived<i32>>> = Shared::new(None);
+        let shown =
+            selected.switch(move |selected| selected.clone().unwrap_or_else(|| fallback.clone()));
+        shown.get();
+        selected.set(Some(shown.clone()));
+        shown.get();
+    }
+
+    // Holds the switched value that selects the value computing a `ReadsSwitchOnDrop`.
+    type SwitchSlot = Arc<Mutex<Option<Derived<ReadsSwitchOnDrop>>>>;
+
+    // Reads the switched value in its slot when dropped.
+    struct ReadsSwitchOnDrop(SwitchSlot);
+
+    impl Drop for ReadsSwitchOnDrop {
+        fn drop(&mut self) {
+            let shown = self.0.lock().clone();
+            if let Some(shown) = shown {
+                shown.version();
+            }
+        }
+    }
+
+    #[test]
+    fn an_outdated_result_can_read_the_switch_selecting_its_value_when_dropped() {
+        let slot = SwitchSlot::default();
+        let source = Shared::new(0);
+        let computed = source.map({
+            let slot = Arc::clone(&slot);
+            move |_| ReadsSwitchOnDrop(Arc::clone(&slot))
+        });
+        let shown = Shared::new(()).switch(move |()| computed.clone());
+        shown.get();
+        *slot.lock() = Some(shown.clone());
+
+        source.set(1);
+        // `computed` drops its outdated result once unlocked, while `shown` reads it.
+        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(shown.get())));
+        slot.lock().take();
+        assert!(read.is_ok());
+    }
+
+    #[test]
+    fn a_switch_that_selected_itself_is_freed_once_dropped() {
+        let token = Arc::new(());
+        let selection: Shared<Option<Derived<i32>>> = Shared::new(None);
+        let shown = selection.switch({
+            let token = Arc::clone(&token);
+            let leaf = Derived::from(Shared::new(1));
+            move |selected| {
+                let _ = &token;
+                selected.clone().unwrap_or_else(|| leaf.clone())
+            }
+        });
+        selection.set(Some(shown.clone()));
+        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shown.version()));
+        assert!(read.is_err());
+
+        selection.set(None);
+        drop(selection);
+        drop(shown);
+        assert_eq!(Arc::strong_count(&token), 1, "the switch leaked");
+    }
+
+    #[test]
+    fn a_switch_that_selected_a_value_computed_from_itself_is_freed_once_dropped() {
+        let token = Arc::new(());
+        let selection: Shared<Option<Derived<i32>>> = Shared::new(None);
+        let shown = selection.switch({
+            let token = Arc::clone(&token);
+            let leaf = Derived::from(Shared::new(1));
+            move |selected| {
+                let _ = &token;
+                selected.clone().unwrap_or_else(|| leaf.clone())
+            }
+        });
+        // Panics at the re-entry check of the map, before the depth limit of the switch.
+        selection.set(Some(shown.map(|v| *v)));
+        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shown.version()));
+        assert!(read.is_err());
+
+        selection.set(None);
+        drop(selection);
+        drop(shown);
+        assert_eq!(Arc::strong_count(&token), 1, "the switch leaked");
+    }
+
+    #[test]
+    fn a_selection_replaced_while_the_switch_reads_it_can_read_the_switch_when_dropped() {
+        // Reads a derived value when dropped.
+        struct ReadsOnDrop(Arc<Mutex<Option<Derived<u64>>>>);
+
+        impl Drop for ReadsOnDrop {
+            fn drop(&mut self) {
+                let derived = self.0.lock().clone();
+                if let Some(derived) = derived {
+                    derived.version();
+                }
+            }
+        }
+
+        let slot: Arc<Mutex<Option<Derived<u64>>>> = Arc::default();
+        let source = Shared::new(7_u64);
+        let selection = Shared::new(0_u32);
+        let computing = Arc::new(std::sync::Barrier::new(2));
+        let replaced = Arc::new(std::sync::Barrier::new(2));
+        // Each selection holds a value that reads `label` when dropped, and the first one waits
+        // for the selection to be replaced while it computes.
+        let shown = selection.switch({
+            let (slot, source) = (Arc::clone(&slot), source.clone());
+            let (computing, replaced) = (Arc::clone(&computing), Arc::clone(&replaced));
+            move |&i| {
+                let guard = ReadsOnDrop(Arc::clone(&slot));
+                let (computing, replaced) = (Arc::clone(&computing), Arc::clone(&replaced));
+                source.map(move |v| {
+                    let _ = &guard;
+                    if i == 0 {
+                        computing.wait();
+                        replaced.wait();
+                    }
+                    *v
+                })
+            }
+        });
+        let label = shown.map(|v| *v);
+        *slot.lock() = Some(label.clone());
+        let writer = std::thread::spawn({
+            let (selection, shown) = (selection.clone(), shown.clone());
+            move || {
+                computing.wait();
+                selection.set(1);
+                shown.version();
+                replaced.wait();
+            }
+        });
+        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| *label.get()));
+        writer.join().unwrap();
+        slot.lock().take();
+        assert_eq!(read.ok(), Some(7));
+    }
+
+    #[test]
+    fn a_source_shown_by_a_switch_on_two_paths_is_read_once_per_read() {
+        let reads = Calls::default();
+        let source = Derived::from_source(CountedReads {
+            shared: Shared::new(1),
+            reads: reads.clone(),
+        });
+        let shown = Shared::new(()).switch(move |()| source.clone());
+        let both = shown
+            .map(|v| v + 1)
+            .map2(shown.map(|v| v * 2), |a, b| a + b);
+        both.get();
+        assert_eq!(reads.get(), 1);
+    }
+
+    #[test]
+    fn one_read_sees_one_value_of_a_switched_value() {
+        let shared = Shared::new(1);
+        let shown = Shared::new(()).switch({
+            let selected = Derived::from(&shared);
+            move |()| selected.clone()
+        });
+        let reading = Arc::new(std::sync::Barrier::new(2));
+        let changed = Arc::new(std::sync::Barrier::new(2));
+        // Lets another thread change the selected value between the two reads of `shown`.
+        let first = shown.map({
+            let (reading, changed) = (Arc::clone(&reading), Arc::clone(&changed));
+            move |v| {
+                reading.wait();
+                changed.wait();
+                *v
+            }
+        });
+        let both = first.map2(shown.map(|v| *v), |a, b| (*a, *b));
+        let writer = std::thread::spawn(move || {
+            reading.wait();
+            shared.set(2);
+            changed.wait();
+        });
+        assert_eq!(*both.get(), (1, 1));
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn switches_can_be_read_again_once_a_cycle_panicked() {
+        let leaf = Derived::from(Shared::new(1));
+        let selection: Shared<Option<Derived<i32>>> = Shared::new(None);
+        let shown = selection.switch({
+            let leaf = leaf.clone();
+            move |selected| selected.clone().unwrap_or_else(|| leaf.clone())
+        });
+        selection.set(Some(shown.clone()));
+        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shown.version()));
+        assert!(read.is_err());
+
+        selection.set(None);
+        assert_eq!(*shown.get(), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "it selects itself")]
+    fn switched_values_selecting_each_other_panic() {
+        let leaf = Derived::from(Shared::new(1));
+        let selections: [Shared<Option<Derived<i32>>>; 2] = Default::default();
+        let [first, second] = selections.clone().map(|selection| {
+            let leaf = leaf.clone();
+            selection.switch(move |selected| selected.clone().unwrap_or_else(|| leaf.clone()))
+        });
+        selections[1].set(Some(first.clone()));
+        selections[0].set(Some(second));
+        first.version();
+    }
+
+    #[test]
+    fn a_new_selection_of_the_same_value_keeps_its_version() {
+        let items = [Shared::new("a"), Shared::new("b")];
+        let selection = Shared::new(0);
+        // Two selections for each item.
+        let shown = selection.switch({
+            let items = items.clone();
+            move |&i| items[i / 2].clone()
+        });
+        let first = shown.version();
+
+        selection.set(1);
+        assert_eq!(shown.version(), first);
+        selection.set(2);
+        assert_ne!(shown.version(), first);
+    }
+
+    #[test]
     fn changes_only_refresh_when_they_change_the_value() {
         let Counted { notifier, calls } = counted_notifier();
         let shared = Shared::new(1);
@@ -2906,6 +3406,52 @@ mod tests {
         assert_eq!(edit, Edit::Changed);
         assert_ne!(shared.version(), before);
         assert_eq!(calls.get(), 2);
+    }
+
+    // One field of a device whose changes are signalled through a single `Shared<()>`, for all
+    // the fields: the version is the one of that `Shared` value, read first.
+    struct DeviceField {
+        updated: Shared<()>,
+        value: Arc<Mutex<Arc<i32>>>,
+    }
+
+    impl Source<i32> for DeviceField {
+        fn version(&self) -> Version {
+            self.updated.version()
+        }
+
+        fn snapshot(&self) -> Snapshot<i32> {
+            let version = self.updated.version();
+            Snapshot::new(Arc::clone(&self.value.lock()), version)
+        }
+    }
+
+    #[test]
+    fn a_switch_between_sources_with_the_same_versions_follows_the_selection() {
+        let updated = Shared::new(());
+        let temperature = Derived::from_source(DeviceField {
+            updated: updated.clone(),
+            value: Arc::new(Mutex::new(Arc::new(20))),
+        });
+        let humidity = Derived::from_source(DeviceField {
+            updated: updated.clone(),
+            value: Arc::new(Mutex::new(Arc::new(60))),
+        });
+        let selected = Shared::new(0);
+        let shown = selected.switch(move |&i| {
+            if i == 0 {
+                temperature.clone()
+            } else {
+                humidity.clone()
+            }
+        });
+        let label = shown.map(|v| format!("{v}"));
+        assert_eq!(*label.get(), "20");
+        let before = shown.version();
+
+        selected.set(1);
+        assert_ne!(shown.version(), before);
+        assert_eq!(*label.get(), "60");
     }
 
     // Reads the value in its slot when dropped.
