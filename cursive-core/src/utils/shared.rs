@@ -106,6 +106,11 @@
 //! let badge = TextView::live(unread.map(|n| format!("{n} unread")));
 //! ```
 //!
+//! # Threads producing a value
+//!
+//! A thread producing a value can hold a [`WeakShared`] (see [`Shared::downgrade`]), and stop
+//! once no view shows the value anymore.
+//!
 //! # How it works
 //!
 //! Values are pulled rather than pushed: a change doesn't run any code in the views that show
@@ -208,6 +213,10 @@ use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::task::{Wake, Waker};
+
+mod weak;
+
+pub use weak::WeakShared;
 
 /// Identifies one state of one shared or derived value.
 ///
