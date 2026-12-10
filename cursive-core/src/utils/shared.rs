@@ -1427,11 +1427,11 @@ impl<T: PartialEq> Cache<Version, T> {
     // Moves to the version of `input`, taking its value unless it is equal to the current one:
     // the version then stays the same.
     //
-    // Returns the value that the cache doesn't keep (the one replaced, or the one of `input`),
-    // for the caller to drop once the cache is unlocked: its destructor may read this value.
-    fn follow_value(&mut self, input: Snapshot<T>) -> Option<Arc<T>> {
+    // Returns the value replaced, for the caller to drop once the cache is unlocked: its
+    // destructor may read this value. The caller does the same with `input`.
+    fn follow_value(&mut self, input: &Snapshot<T>) -> Option<Arc<T>> {
         if self.inputs == Some(input.version) {
-            return Some(input.value);
+            return None;
         }
         // Before changing anything: the comparison may panic.
         let is_equal = self.value.as_ref().is_some_and(|value| {
@@ -1439,10 +1439,10 @@ impl<T: PartialEq> Cache<Version, T> {
         });
         self.inputs = Some(input.version);
         if is_equal {
-            return Some(input.value);
+            return None;
         }
         self.version = Version::new();
-        self.value.replace(input.value)
+        self.value.replace(Arc::clone(&input.value))
     }
 }
 
@@ -1551,13 +1551,15 @@ impl<T: PartialEq + Send + Sync> Node<T> for Dedupe<T> {
     }
 
     fn snapshot(&self, read: Read) -> Snapshot<T> {
+        // Declared before the cache, to be dropped after it is unlocked, even on panic.
         let _stale;
+        let source;
         let mut cache = self.cache.lock();
         if let Some(sources) = cache.reusable_check(read) {
             report_sources(sources);
         } else {
-            let source = track_sources(|| self.source.node.snapshot(read));
-            _stale = cache.follow_value(source.inputs);
+            source = track_sources(|| self.source.node.snapshot(read));
+            _stale = cache.follow_value(&source.inputs);
             cache.set_checked(read, source.sources);
         }
         cache.snapshot(|| unreachable!("a checked value is known"))
