@@ -27,10 +27,11 @@
 //! # Derived values
 //!
 //! A [`Derived<T>`] is a read-only value computed from others, with [`Shared::map`],
-//! [`Derived::map`] or [`map2`](Derived::map2). It is computed when read, and only if a source
-//! changed since the last time. Use one when a value is computed once for several views, or
-//! give one to a view that follows it, such as [`TextView::live`](crate::views::TextView::live)
-//! or [`ProgressBar::source`](crate::views::ProgressBar::source):
+//! [`Derived::map`], [`map2`](Derived::map2) or [`zip`](Derived::zip). It is computed when read,
+//! and only if a source changed since the last time. Use one when a value is computed once for
+//! several views, or give one to a view that follows it, such as
+//! [`TextView::live`](crate::views::TextView::live) or
+//! [`ProgressBar::source`](crate::views::ProgressBar::source):
 //!
 //! ```rust
 //! use cursive_core::utils::shared::Shared;
@@ -54,6 +55,55 @@
 //!     s.done += 1;
 //!     s.current = String::from("b.txt");
 //! });
+//! ```
+//!
+//! [`Derived::zip`] combines several values ([`zip_all`](Derived::zip_all) a list of them), and
+//! [`switch`](Derived::switch) follows a value selected by another, such as the item selected in
+//! a list. The function of a derived value must only use its arguments: a value that it would
+//! read itself wouldn't be followed.
+//!
+//! ```rust
+//! use cursive_core::utils::shared::{Derived, Shared};
+//! use cursive_core::views::TextView;
+//!
+//! // Each changed by a sensor thread.
+//! let temperatures = vec![Shared::new(20), Shared::new(15)];
+//! let unit = Shared::new("°C");
+//! // Changed when a sensor is selected in a list.
+//! let selected = Shared::new(0);
+//!
+//! let reading = selected.switch({
+//!     let temperatures = temperatures.clone();
+//!     move |&i| temperatures[i].clone()
+//! });
+//! let label = TextView::live(
+//!     Derived::zip((&reading, &unit)).map(|(temperature, unit)| format!("{temperature}{unit}")),
+//! );
+//! ```
+//!
+//! # Equal values
+//!
+//! Setting a value counts as a change even if the new value is equal to the previous one, and so
+//! does computing a derived value again with an equal result: the screen refreshes, and the values
+//! derived from it compute again. [`Shared::set_if_changed`] skips equal values, for example for a
+//! status that a poller sets again and again, and [`Shared::update_if_changed`] lets the change
+//! say whether it changed anything. [`Derived::dedupe`] keeps the version of a derived value when
+//! it is computed again with an equal result, so that nothing derived from it computes again:
+//!
+//! ```rust
+//! use cursive_core::utils::shared::Shared;
+//! use cursive_core::views::TextView;
+//!
+//! #[derive(Clone, Default)]
+//! struct Mail {
+//!     unread: Vec<String>,
+//!     selected: usize,
+//! }
+//!
+//! let mail = Shared::new(Mail::default());
+//! // Selecting another message doesn't format the count again.
+//! let unread = mail.map(|mail| mail.unread.len()).dedupe();
+//! let badge = TextView::live(unread.map(|n| format!("{n} unread")));
 //! ```
 //!
 //! # Views that change a value
@@ -120,10 +170,18 @@
 //! from them: dropping a derived value frees it, and since nothing runs when a value changes,
 //! changes can't loop.
 //!
-//! Reading a version only reads the versions of the sources once per change: until a `Shared`
-//! value changes, a derived value that was checked already returns its version at once. A value
-//! reached through several paths (such as `a.map2(&a.map(f), g)`, nested again and again) is
-//! checked once per read, not once per path.
+//! Until a `Shared` value changes, a derived value that was checked already returns its version at
+//! once, without reading its sources again. A value reached through several paths (such as
+//! `a.map2(&a.map(f), g)`, nested again and again) is checked once per read, not once per path.
+//! [`dedupe`](Derived::dedupe) and [`switch`](Derived::switch) compute the value they follow to
+//! know their version: the value compared, or the value that selects another.
+//!
+//! ## Other sources
+//!
+//! A value that is neither a `Shared` nor derived from one, such as a channel that keeps its last
+//! message, can be followed through a [`Source`], with [`Derived::from_source`]. A source signals
+//! its changes by changing a `Shared` value that it reads, which refreshes the screens that read
+//! it.
 //!
 //! ## Locks
 //!
@@ -155,9 +213,10 @@ use std::task::{Wake, Waker};
 ///
 /// It changes with every change of the value: an unchanged version means an unchanged value. A
 /// new version doesn't mean a different value: setting a value equal to the previous one, or
-/// computing a derived value again with an equal result, gives a new version. Two values only
-/// share a version when one follows the other as it is: a [`Derived`] made from a [`Shared`], or
-/// a [`switch`](Derived::switch) and the value it selected.
+/// computing a derived value again with an equal result, gives a new version, unless
+/// [`Shared::set_if_changed`] or [`Derived::dedupe`] compares them. Two values only share a
+/// version when one follows the other as it is: a [`Derived`] made from a [`Shared`], or a
+/// [`switch`](Derived::switch) and the value it selected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Version(u64);
 
