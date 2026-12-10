@@ -97,6 +97,7 @@ mod view_trait;
 pub mod scroll;
 
 // Helper bases
+mod bindable;
 mod into_boxed_view;
 mod nameable;
 mod resizable;
@@ -106,6 +107,7 @@ mod scrollable;
 mod scroll_base;
 
 pub use self::any::AnyView;
+pub use self::bindable::Bindable;
 pub use self::finder::{Finder, Selector};
 pub use self::into_boxed_view::IntoBoxedView;
 pub use self::layout_key::{combine_layout_key, fresh_layout_key, layout_key_seed};

@@ -62,6 +62,7 @@ macro_rules! impl_enabled {
 }
 
 mod bar;
+mod bound_view;
 mod boxed_view;
 mod button;
 mod canvas;
@@ -113,6 +114,7 @@ mod value_range;
 
 pub use self::{
     bar::{BarStyle, LabelPosition},
+    bound_view::BoundView,
     boxed_view::BoxedView,
     button::Button,
     canvas::Canvas,
