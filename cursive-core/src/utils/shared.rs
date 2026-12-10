@@ -733,6 +733,52 @@ impl<T: Send + Sync + 'static> Memo<T> {
     }
 }
 
+/// A value that a function gives at each read: see [`Derived::from_fn`].
+struct FromFn<T, F> {
+    f: F,
+    last: Lock<Option<Given<T>>>,
+    origin: Origin,
+}
+
+// What the function of a `FromFn` gave, and for which read.
+struct Given<T> {
+    read: ReadId,
+    snapshot: Snapshot<T>,
+}
+
+impl<T, F> Node<T> for FromFn<T, F>
+where
+    T: Send + Sync,
+    F: Fn() -> T + Send + Sync,
+{
+    fn version(&self, read: &Read) -> Version {
+        self.snapshot(read).version
+    }
+
+    fn snapshot(&self, read: &Read) -> Snapshot<T> {
+        // Its function may read no `Shared` value, which would check it.
+        check_outside_derived_function(self.origin);
+        // Held while `f` runs, and while the previous result is dropped: reading this value
+        // there panics. Otherwise, each read would run `f` again, and drop a result that reads
+        // it again, forever.
+        let mut last = self.last.lock();
+        if let Some(given) = &*last
+            && given.read == read.id
+        {
+            return given.snapshot.clone();
+        }
+        let snapshot = Snapshot {
+            value: Arc::new((self.f)()),
+            version: Version::new(),
+        };
+        *last = Some(Given {
+            read: read.id,
+            snapshot: snapshot.clone(),
+        });
+        snapshot
+    }
+}
+
 /// Something that can be read: a shared value, or a value derived from others.
 trait Node<T>: Send + Sync {
     /// The current version, computing the value only if that is the only way to know it.
@@ -758,7 +804,7 @@ struct Root<T> {
     origin: Origin,
 }
 
-/// Where a `Shared` value or a source was created.
+/// Where a `Shared` value, a source or a function value was created.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Origin {
     /// In the function of a derived value, as a part of its result.
@@ -1714,6 +1760,37 @@ where
 /// on a [`Shared`] one.
 ///
 /// Cloning it gives another handle to the same value, sharing the computed result.
+///
+/// # Conversions
+///
+/// Views that follow a value, such as [`TextView::live`](crate::views::TextView::live), take
+/// anything that converts into a `Derived`:
+///
+/// * a `Derived` value, or a reference to one;
+/// * a [`Shared`] value, or a reference to one: the result follows it, with the same versions;
+/// * a closure returning the value, called at each read (see [`from_fn`](Self::from_fn)). It
+///   only shows a change at the next refresh of the screen, unless the change is to a `Shared`
+///   value that it reads;
+/// * a [`Counter`](crate::utils::Counter), for a `Derived<usize>`, read at each read like a
+///   closure.
+///
+/// A closure that returns another type than the one that the view shows doesn't convert: the
+/// compiler expects the closure to return that type, as required for `Derived<T>` to implement
+/// `From<{closure}>`. Convert the result in the closure instead.
+///
+/// ```rust,compile_fail,E0271
+/// use cursive_core::utils::shared::Derived;
+///
+/// fn follow<S>(source: S) -> Derived<f64>
+/// where
+///     S: Into<Derived<f64>>,
+/// {
+///     source.into()
+/// }
+///
+/// // Expected to return `f64`: `|| f64::from(1_u32)` would do.
+/// follow(|| 1_u32);
+/// ```
 pub struct Derived<T> {
     node: Arc<dyn Node<T>>,
 }
@@ -1740,8 +1817,9 @@ impl<T: Send + Sync + 'static> Derived<T> {
     /// Returns the current version.
     ///
     /// This only reads the versions of its sources, and runs no function, except the one of the
-    /// value that a [`dedup`](Self::dedup) follows, and the one selecting the value that a
-    /// [`switch`](Self::switch) follows: their versions depend on those values.
+    /// value that a [`dedup`](Self::dedup) follows, the one selecting the value that a
+    /// [`switch`](Self::switch) follows, and the one of a [`from_fn`](Self::from_fn): their
+    /// versions depend on those values.
     pub fn version(&self) -> Version {
         self.node.version(&Read::start())
     }
@@ -1914,6 +1992,59 @@ impl<T: Send + Sync + 'static> Derived<T> {
         }
     }
 
+    /// Returns a value that `f` gives at each read.
+    ///
+    /// `f` runs once per read of the result, or of a value derived from it, including for
+    /// [`version`](Self::version). Each run gives a new version, even if the result is equal to
+    /// the previous one: use [`dedup`](Self::dedup) to keep the version of an equal result.
+    /// A closure converts into the same value: views that take an `Into<Derived<T>>`, such as
+    /// [`TextView::live`](crate::views::TextView::live), take a closure as well.
+    ///
+    /// Unlike the function of [`map`](Self::map), `f` can read [`Shared`] and `Derived` values.
+    /// A view following the result refreshes the screen when one of those changes. Other state
+    /// that it reads, such as an atomic or a mutex, only shows at the next refresh: after an
+    /// event, or at each frame with [`Cursive::set_fps`](crate::Cursive::set_fps).
+    ///
+    /// `f` must be fast: views read the result while laying out or drawing, on the UI thread.
+    ///
+    /// # Panics
+    ///
+    /// Reading the result panics if `f` reads it.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use cursive_core::utils::shared::{Derived, Shared};
+    /// use std::sync::Arc;
+    /// use std::sync::atomic::{AtomicUsize, Ordering};
+    ///
+    /// let done = Shared::new(3);
+    /// let total = Arc::new(AtomicUsize::new(10));
+    /// let status = Derived::from_fn({
+    ///     let (done, total) = (done.clone(), Arc::clone(&total));
+    ///     move || format!("{}/{}", done.get(), total.load(Ordering::Relaxed))
+    /// });
+    /// assert_eq!(*status.get(), "3/10");
+    ///
+    /// total.store(12, Ordering::Relaxed);
+    /// assert_eq!(*status.get(), "3/12");
+    /// ```
+    pub fn from_fn<F>(f: F) -> Self
+    where
+        F: Fn() -> T + Send + Sync + 'static,
+    {
+        Derived {
+            node: Arc::new(FromFn {
+                f,
+                last: Lock::new(
+                    None,
+                    "a `Derived` value was read by its own function: see `Derived::from_fn`",
+                ),
+                origin: Origin::current(),
+            }),
+        }
+    }
+
     /// Returns a value made of several others, to compute a value from all of them with
     /// [`map`](Self::map).
     ///
@@ -2002,6 +2133,17 @@ impl<T: Send + Sync + 'static> From<Shared<T>> for Derived<T> {
 impl<T: Send + Sync + 'static> From<&Shared<T>> for Derived<T> {
     fn from(shared: &Shared<T>) -> Self {
         Derived::from(shared.clone())
+    }
+}
+
+/// See [`Derived::from_fn`].
+impl<T, F> From<F> for Derived<T>
+where
+    T: Send + Sync + 'static,
+    F: Fn() -> T + Send + Sync + 'static,
+{
+    fn from(f: F) -> Self {
+        Derived::from_fn(f)
     }
 }
 
@@ -3491,5 +3633,90 @@ mod tests {
         let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| *mapped.get()));
         slot.lock().take();
         assert_eq!(read.ok(), Some(1));
+    }
+
+    #[test]
+    fn a_function_value_runs_once_per_read() {
+        let calls = Calls::default();
+        let value = Derived::from_fn({
+            let calls = calls.clone();
+            move || calls.count()
+        });
+        // Reaches `value` through two paths.
+        let both = value.map2(value.map(|()| ()), |(), ()| ());
+
+        both.get();
+        assert_eq!(calls.get(), 1);
+        both.version();
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn values_derived_from_a_function_follow_it_at_each_read() {
+        let count = Arc::new(AtomicU64::new(1));
+        let value = Derived::from_fn({
+            let count = Arc::clone(&count);
+            move || count.load(Ordering::SeqCst)
+        });
+        let doubled = value.map(|count| count * 2);
+        assert_eq!(*doubled.get(), 2);
+        let before = value.version();
+
+        count.store(2, Ordering::SeqCst);
+        assert_eq!(*doubled.get(), 4);
+        assert_ne!(value.version(), before);
+    }
+
+    #[test]
+    fn a_function_value_can_read_other_values() {
+        let shared = Shared::new(1);
+        let doubled = shared.map(|v| v * 2);
+        let sum = Derived::from_fn({
+            let (shared, doubled) = (shared.clone(), doubled.clone());
+            move || *shared.get() + *doubled.get()
+        });
+        let label = sum.map(|sum| format!("{sum}"));
+        assert_eq!(*label.get(), "3");
+
+        shared.set(2);
+        assert_eq!(*label.get(), "6");
+    }
+
+    #[test]
+    fn a_function_value_subscribes_the_screen_to_what_it_reads() {
+        let Counted { notifier, calls } = counted_notifier();
+        let shared = Shared::new(1);
+        let label = Derived::from_fn({
+            let shared = shared.clone();
+            move || format!("{}", shared.get())
+        });
+        // Read once outside of any scope first, as before the event loop starts.
+        label.get();
+        notifier.scope(|| label.get());
+
+        shared.set(2);
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "used in the function of a derived value")]
+    fn a_derived_function_reading_a_function_value_panics() {
+        // Reads no `Shared` value, which would check it.
+        let count = Derived::from_fn(|| 3);
+        let label = Shared::new("items").map(move |unit| format!("{} {unit}", count.get()));
+        label.get();
+    }
+
+    #[test]
+    #[should_panic(expected = "read by its own function")]
+    fn a_function_value_reading_itself_panics() {
+        let slot: Slot<i32> = Arc::default();
+        let value = Derived::from_fn({
+            let slot = Arc::clone(&slot);
+            move || slot.lock().as_ref().map_or(0, |value| *value.get())
+        });
+        *slot.lock() = Some(value.clone());
+        value.get();
     }
 }

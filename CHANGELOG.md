@@ -28,6 +28,8 @@
   selected in a list.
 - `Shared::downgrade` gives a `WeakShared` handle, so that threads producing a value can stop
   once nothing uses it.
+- `Derived::from_fn` makes a value that a closure gives at each read, which can read `Shared` and
+  `Derived` values. Closures convert into `Derived` values this way, and so does a `Counter`.
 - `SliderView` no longer has to be drawn one cell per step: `SliderView::length` takes a
   `SizeConstraint` (`Fixed(n)`, `Full`...), and spreads the steps evenly over the cells. With more
   steps than cells, the arrow keys still move one step at a time and a click picks the closest
