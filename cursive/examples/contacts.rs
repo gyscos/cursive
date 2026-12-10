@@ -77,7 +77,7 @@ fn main() {
     let count = found.map(|found| format!("{} contacts", found.len()));
 
     let list = SelectView::new()
-        .items_from(&found, |c| c.id, |c| c.name.clone())
+        .items_source(&found, |c| c.id, |c| c.name.clone())
         .on_submit(|siv, c: &Contact| {
             siv.add_layer(Dialog::info(format!(
                 "{}\n\nId: {}\nCity: {}",

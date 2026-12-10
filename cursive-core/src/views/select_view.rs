@@ -95,7 +95,7 @@ pub struct SelectView<T = String> {
     // Changes whenever `last_required_size` is invalidated.
     version: u64,
 
-    // The list that `items` follow, if any (see `items_from`).
+    // The list that `items` follow, if any (see `items_source`).
     source: Option<ItemsSource<T>>,
 
     popup_state: Arc<PopupState>,
@@ -546,7 +546,7 @@ impl<T: 'static + Send + Sync> SelectView<T> {
     ///
     /// let tags = Shared::new(BTreeSet::from(["rust", "tui"]));
     /// let list = tags.map(|tags| tags.iter().copied().collect::<Vec<_>>());
-    /// let view = SelectView::new().items_from(list, |tag| *tag, |tag| *tag);
+    /// let view = SelectView::new().items_source(list, |tag| *tag, |tag| *tag);
     /// ```
     ///
     /// `label` gives the label of each item, and `key` tells items apart
@@ -639,9 +639,9 @@ impl<T: 'static + Send + Sync> SelectView<T> {
     ///
     /// let search = LinearLayout::vertical()
     ///     .child(EditView::new().on_edit(move |_, text, _| query.set(text.to_owned())))
-    ///     .child(SelectView::new().items_from(found, |c| c.id, |c| c.name.clone()));
+    ///     .child(SelectView::new().items_source(found, |c| c.id, |c| c.name.clone()));
     /// ```
-    pub fn set_items_from<D, L, K, S, KeyFn, LabelFn>(
+    pub fn set_items_source<D, L, K, S, KeyFn, LabelFn>(
         &mut self,
         list: D,
         key: KeyFn,
@@ -671,10 +671,15 @@ impl<T: 'static + Send + Sync> SelectView<T> {
 
     /// Makes the items follow a list.
     ///
-    /// Chainable variant of [`set_items_from`](Self::set_items_from), which
+    /// Chainable variant of [`set_items_source`](Self::set_items_source), which
     /// describes how.
     #[must_use]
-    pub fn items_from<D, L, K, S, KeyFn, LabelFn>(self, list: D, key: KeyFn, label: LabelFn) -> Self
+    pub fn items_source<D, L, K, S, KeyFn, LabelFn>(
+        self,
+        list: D,
+        key: KeyFn,
+        label: LabelFn,
+    ) -> Self
     where
         T: Clone,
         D: Into<Derived<L>>,
@@ -684,7 +689,7 @@ impl<T: 'static + Send + Sync> SelectView<T> {
         KeyFn: Fn(&T) -> K + Send + Sync + 'static,
         LabelFn: Fn(&T) -> S + Send + Sync + 'static,
     {
-        self.with(|s| s.set_items_from(list, key, label))
+        self.with(|s| s.set_items_source(list, key, label))
     }
 
     // Catches up with what changed the items without the view: a pick from a popup menu built
@@ -1771,7 +1776,7 @@ mod list_tests {
     }
 
     fn following(list: &Shared<Vec<Row>>) -> SelectView<Row> {
-        SelectView::new().items_from(list, |row| row.id, |row| row.name.clone())
+        SelectView::new().items_source(list, |row| row.id, |row| row.name.clone())
     }
 
     fn selected_id(view: &SelectView<Row>) -> Option<u32> {
@@ -1840,7 +1845,7 @@ mod list_tests {
     fn items_are_only_rebuilt_when_the_list_changes() {
         let labels = Arc::new(AtomicUsize::new(0));
         let list = Shared::new(rows([1, 2, 3]));
-        let mut view = SelectView::new().items_from(&list, |row: &Row| row.id, {
+        let mut view = SelectView::new().items_source(&list, |row: &Row| row.id, {
             let labels = Arc::clone(&labels);
             move |row: &Row| {
                 labels.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1869,7 +1874,7 @@ mod list_tests {
         let list = Shared::new(rows([1, 2, 3]));
         let mut view = following(&list);
         let key = view.layout_key();
-        view.set_items_from(&list, |row| row.id, |row| format!("a longer {}", row.name));
+        view.set_items_source(&list, |row| row.id, |row| format!("a longer {}", row.name));
         assert_ne!(view.layout_key(), key);
     }
 
@@ -2109,7 +2114,7 @@ mod list_tests {
     fn a_list_can_be_a_shared_slice() {
         let list: Shared<Arc<[Row]>> = Shared::new(rows(0..5).into());
         let mut view = SelectView::new()
-            .items_from(&list, |row| row.id, |row| row.name.clone())
+            .items_source(&list, |row| row.id, |row| row.name.clone())
             .selected(2);
         list.set(rows([9, 0, 1, 2]).into());
         view.layout(SIZE);
@@ -2138,7 +2143,7 @@ mod list_tests {
         // A placeholder, which the key function of the list can't read.
         let mut view = SelectView::new().item("Loading...", None);
         let list = Shared::new(vec![Some(1u32), Some(2)]);
-        view.set_items_from(&list, |id| id.unwrap(), |id| id.unwrap().to_string());
+        view.set_items_source(&list, |id| id.unwrap(), |id| id.unwrap().to_string());
         list.set(vec![Some(2), Some(1)]);
         view.layout(SIZE);
         assert_eq!(view.selection().as_deref(), Some(&Some(1)));
