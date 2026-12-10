@@ -34,22 +34,20 @@ type InnerContentType = Arc<StyledString>;
 /// assert!(view.get_content().source().contains("new"));
 /// ```
 ///
-/// It wraps a [`Shared<StyledString>`](Shared), and converts to and from one sharing the same
-/// text. Like any `Shared` value, a change made from another thread refreshes the screen (see
+/// Like a [`Shared`] value, a change made from another thread refreshes the screen (see
 /// [`shared`](crate::utils::shared)).
-///
-/// ```rust
-/// # use cursive_core::utils::markup::StyledString;
-/// # use cursive_core::utils::shared::Shared;
-/// # use cursive_core::views::TextView;
-/// let log: Shared<StyledString> = Shared::new("first line".into());
-/// let view = TextView::new_with_content(log.clone().into());
-///
-/// let lines = log.map(|log| log.source().lines().count());
-/// ```
 #[derive(Clone)]
 pub struct TextContent {
-    content: Shared<StyledString>,
+    content: Shared<Text>,
+}
+
+// The text of a `TextContent`.
+#[derive(Clone, Default)]
+struct Text {
+    styled: InnerContentType,
+    // How many times the text was replaced, rather than appended to: rows computed for an
+    // earlier version with the same count only need the appended text wrapped.
+    replacements: u64,
 }
 
 impl TextContent {
@@ -61,20 +59,11 @@ impl TextContent {
         S: Into<StyledString>,
     {
         TextContent {
-            content: Shared::new(content.into()),
+            content: Shared::new(Text {
+                styled: Arc::new(content.into()),
+                replacements: 0,
+            }),
         }
-    }
-}
-
-impl From<Shared<StyledString>> for TextContent {
-    fn from(content: Shared<StyledString>) -> Self {
-        TextContent { content }
-    }
-}
-
-impl From<TextContent> for Shared<StyledString> {
-    fn from(content: TextContent) -> Self {
-        content.content
     }
 }
 
@@ -117,7 +106,8 @@ impl TextContent {
     {
         // This only clones the text if someone else holds it, such as a view that computed its
         // rows from it.
-        self.content.update(|c| c.append(content));
+        self.content
+            .update(|text| Arc::make_mut(&mut text.styled).append(content));
     }
 
     /// Returns a reference to the content.
@@ -125,7 +115,7 @@ impl TextContent {
     /// It doesn't change if the content changes later.
     pub fn get_content(&self) -> TextContentRef {
         TextContentRef {
-            data: self.content.get(),
+            data: Arc::clone(&self.content.get().styled),
         }
     }
 
@@ -134,7 +124,10 @@ impl TextContent {
     where
         F: FnOnce(&mut StyledString) -> O,
     {
-        self.content.update(f)
+        self.content.update(|text| {
+            text.replacements += 1;
+            f(Arc::make_mut(&mut text.styled))
+        })
     }
 
     // Replaces the content with `text`, unless it is equal. Returns the version of the content.
@@ -144,15 +137,18 @@ impl TextContent {
     fn publish(&self, text: InnerContentType) -> Version {
         self.content.edit(|current| {
             // Equal text is not a change: don't invalidate every cached layout.
-            if **current == *text {
+            if *current.styled == *text {
                 return Edit::Unchanged;
             }
-            *current = text;
+            *current = Arc::new(Text {
+                styled: text,
+                replacements: current.replacements + 1,
+            });
             Edit::Changed
         })
     }
 
-    fn snapshot(&self) -> Snapshot<StyledString> {
+    fn snapshot(&self) -> Snapshot<Text> {
         self.content.snapshot()
     }
 
@@ -162,7 +158,7 @@ impl TextContent {
 
     // The length of the current content, in bytes.
     fn len(&self) -> usize {
-        self.content.get().source().len()
+        self.content.get().styled.source().len()
     }
 }
 
@@ -199,6 +195,8 @@ pub struct TextView {
     // changed since), and its version.
     snapshot: InnerContentType,
     snapshot_version: Option<Version>,
+    // The replacement count of the content at `snapshot_version`.
+    snapshot_replacements: u64,
 
     // Pre-computed rows for `snapshot`, based on the last view size.
     rows: Vec<Row>,
@@ -396,8 +394,9 @@ impl TextView {
         TextView {
             content,
             style: StyleType::default(),
-            snapshot: Arc::new(StyledString::default()),
+            snapshot: Arc::default(),
             snapshot_version: None,
+            snapshot_replacements: 0,
             rows: Vec::new(),
             rows_width: None,
             truncated: false,
@@ -751,14 +750,18 @@ impl TextView {
             // If text was only appended since, most rows are still valid.
             match self.rows_width {
                 Some(width)
-                    if width > 0 && !self.truncated && extends(&content, &self.snapshot) =>
+                    if width > 0
+                        && !self.truncated
+                        && content.replacements == self.snapshot_replacements =>
                 {
                     self.append_rows(&content, width);
                 }
                 _ => self.rows_width = None,
             }
-            self.snapshot = content;
+            // Not the whole `Text`: appending to the content then only copies the text.
+            self.snapshot = Arc::clone(&content.styled);
             self.snapshot_version = Some(version);
+            self.snapshot_replacements = content.replacements;
             self.sizes.clear();
         }
     }
@@ -769,12 +772,12 @@ impl TextView {
     // Rows of a line only depend on that line: only the last line of the
     // snapshot (which may continue in `content`) and what follows need to be
     // wrapped again.
-    fn append_rows(&mut self, content: &InnerContentType, width: usize) {
+    fn append_rows(&mut self, content: &Text, width: usize) {
         let (span, offset) = last_line_start(&self.snapshot);
         let old_rows = LinesIterator::new_at(self.snapshot.as_ref(), width, span, offset).count();
         self.rows.truncate(self.rows.len().saturating_sub(old_rows));
 
-        let mut lines = LinesIterator::new_at(content.as_ref(), width, span, offset);
+        let mut lines = LinesIterator::new_at(content.styled.as_ref(), width, span, offset);
         self.rows.extend(lines.by_ref());
         self.truncated = lines.is_truncated();
         self.update_width(width);
@@ -840,14 +843,6 @@ impl TextView {
         self.rows_width
             .is_some_and(|w| fits(w, self.width.unwrap_or(0), width))
     }
-}
-
-// Is `text` made of `prefix` followed by more text?
-//
-// Then rows computed for `prefix` are still valid for `text`, except for its last line. This is
-// what appending gives, and it's much cheaper to check than wrapping the text again.
-fn extends(text: &StyledString, prefix: &StyledString) -> bool {
-    text.source().starts_with(prefix.source()) && text.spans_raw().starts_with(prefix.spans_raw())
 }
 
 // Where the last line of `text` starts: (span, byte offset in that span).
@@ -1889,26 +1884,6 @@ mod tests {
     }
 
     #[test]
-    fn text_content_shares_its_text_with_a_shared_value() {
-        let shared: Shared<StyledString> = Shared::new("a".into());
-        let mut view = TextView::new_with_content(shared.clone().into());
-        let size = Vec2::new(3, 1);
-        assert_eq!(frame(&mut view, size), ["a.."]);
-
-        shared.set("b".into());
-        assert_eq!(frame(&mut view, size), ["b.."]);
-
-        let content = view.get_shared_content();
-        content.append("c");
-        assert_eq!(shared.get().source(), "bc");
-        assert_eq!(frame(&mut view, size), ["bc."]);
-
-        let back: Shared<StyledString> = content.into();
-        back.set("d".into());
-        assert_eq!(view.get_content().source(), "d");
-    }
-
-    #[test]
     fn a_change_from_another_thread_refreshes_the_screen() {
         // Both a `Shared` value read by a live view and the `TextContent` API refresh it.
         let name = Shared::new(String::from("first"));
@@ -1987,6 +1962,11 @@ mod tests {
 
         // Anything else wraps everything again.
         content.set_content("other\n");
+        view.update_snapshot();
+        assert_eq!(view.rows_width, None);
+
+        frame(&mut view, size);
+        content.with_content(|text| *text = StyledString::plain("other\nlonger"));
         view.update_snapshot();
         assert_eq!(view.rows_width, None);
     }

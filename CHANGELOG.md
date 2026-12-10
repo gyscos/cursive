@@ -10,8 +10,7 @@
   laid out doesn't refresh it again: `Cursive::layout` lays it out once more if a view laid out
   before the change read the value. Add a `dashboard` example.
 - `TextView::live`, `source` and `set_source` also take a `Derived` or `Shared` value.
-  `TextContent` now wraps a `Shared<StyledString>`, and converts to and from one: changing it from
-  another thread now refreshes the screen.
+  Changing a `TextContent` from another thread now refreshes the screen.
 - `ProgressBar::source` and `set_source` follow a `Derived` or `Shared` value, and refresh the
   screen when it changes, unlike a `Counter`.
 - `SliderView` no longer has to be drawn one cell per step: `SliderView::length` takes a
