@@ -472,10 +472,11 @@ impl<T: 'static + Send + Sync> SelectView<T> {
     where
         S: Into<StyledString>,
     {
+        let was_empty = self.items.is_empty();
         self.items.insert(index, Item::new(label.into(), value));
         let focus = self.focus();
         // Do not increase focus if we were empty with focus=0.
-        if focus >= index && !self.items.is_empty() {
+        if focus >= index && !was_empty {
             self.set_focus(focus + 1);
         }
         self.invalidate();
@@ -1183,6 +1184,25 @@ struct Blueprint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn insert_first_item_selects_it() {
+        let mut view = SelectView::new();
+        view.insert_item(0, "First", 1);
+
+        assert_eq!(view.selected_id(), Some(0));
+        assert_eq!(view.selection().as_deref(), Some(&1));
+    }
+
+    #[test]
+    fn insert_item_preserves_the_existing_selection() {
+        let mut view = SelectView::new().item("Selected", 1);
+        view.insert_item(0, "Before", 2);
+        view.insert_item(2, "After", 3);
+
+        assert_eq!(view.selected_id(), Some(1));
+        assert_eq!(view.selection().as_deref(), Some(&1));
+    }
 
     #[test]
     fn select_view_sorting() {
