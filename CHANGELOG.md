@@ -15,6 +15,24 @@
 - `EditView::shared_content` and `set_shared_content` share the content of an `EditView` with a
   `Shared<String>`: typing changes it, and changes made to it elsewhere show in the view. Add a
   `markup_preview` example.
+- `Checkbox::shared_checked`, `SliderView::shared_value` (in the units of its range), and
+  `SelectView::shared_selection` and `RadioGroup::shared_selection` (the value of the selected
+  item) share the state of these views with a value, like `EditView::shared_content`, with
+  `set_shared_*` and `get_shared_*` variants, and `clear_shared_selection`. Add a `signup_form`
+  example.
+- Add `utils::shared::Writable<T>`, a value that views can read and change: a `Shared` value, or a
+  part of one from `Shared::lens(get, set)`. `EditView::set_shared_content` takes one, and
+  `get_shared_content` returns one.
+- Add `BoundView` and `view::Bindable::bound(value, |view, value| ..)`, which make any property
+  of a view follow a value: the function runs with the new value before the view is measured.
+  Callbacks such as `on_change` don't run for these changes.
+- Add `Cursive::observe(value, |siv, value| ..)`, which runs code on the UI thread after a value
+  changes, at most once per poll of the event loop, and `Cursive::remove_observer`.
+- A view that changes a shared value during layout no longer leaves the views laid out before it,
+  which read the old value, showing it: the screen is laid out once more before it is drawn.
+- `SelectView::insert_item` into an empty list selects the new item.
+- Add `Shared::downgrade` and `WeakShared`, so that threads producing a value can stop once
+  nothing uses it.
 - `SliderView` no longer has to be drawn one cell per step: `SliderView::length` takes a
   `SizeConstraint` (`Fixed(n)`, `Full`...), and spreads the steps evenly over the cells. With more
   steps than cells, the arrow keys still move one step at a time and a click picks the closest

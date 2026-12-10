@@ -4,8 +4,9 @@ use crate::{
     direction::Direction,
     event::{Event, EventResult, Key, MouseButton, MouseEvent},
     style::PaletteStyle,
-    utils::markup::StyledString,
+    utils::{markup::StyledString, shared::Writable},
     view::{CannotFocus, View},
+    views::shared_write::SharedSelection,
 };
 use std::any::Any;
 use std::any::TypeId;
@@ -23,15 +24,50 @@ static GROUPS: Mutex<BTreeMap<(String, TypeId), Box<dyn Any + Send + Sync>>> =
     Mutex::new(BTreeMap::new());
 
 struct SharedState<T> {
+    // The button selected last, even if `shared` has another value since.
     selection: usize,
     values: Vec<Arc<T>>,
 
     on_change: Option<Arc<Callback<T>>>,
+
+    // Set with `set_shared_selection`.
+    shared: Option<SharedSelection<T>>,
 }
 
-impl<T> SharedState<T> {
+impl<T: Send + Sync + 'static> SharedState<T> {
     pub fn selection(&self) -> Arc<T> {
-        Arc::clone(&self.values[self.selection])
+        match &self.shared {
+            Some(shared) => shared.value().get(),
+            None => Arc::clone(&self.values[self.selection]),
+        }
+    }
+
+    // The button that shows as selected, if any: with a shared selection, the one selected last
+    // if it has the shared value, or else the first that has it.
+    fn shown_id(&self) -> Option<usize> {
+        let Some(shared) = &self.shared else {
+            return Some(self.selection);
+        };
+        let value = shared.value().get();
+        let matches = |id: &usize| shared.matches(&self.values[*id], &value);
+        Some(self.selection)
+            .filter(|id| *id < self.values.len() && matches(id))
+            .or_else(|| (0..self.values.len()).find(matches))
+    }
+
+    fn selected_id(&self) -> usize {
+        self.shown_id().unwrap_or(self.selection)
+    }
+
+    fn is_selected(&self, id: usize) -> bool {
+        self.shown_id() == Some(id)
+    }
+
+    fn select(&mut self, id: usize) {
+        self.selection = id;
+        if let Some(shared) = &self.shared {
+            shared.select(&self.values[id]);
+        }
     }
 }
 
@@ -42,7 +78,7 @@ impl<T> SharedState<T> {
 /// A `RadioGroup` can be cloned; it will keep pointing to the same group.
 pub struct RadioGroup<T> {
     // Given to every child button
-    state: Arc<Mutex<SharedState<T>>>,
+    state: Arc<parking_lot::Mutex<SharedState<T>>>,
 }
 
 // We have to manually implement Clone.
@@ -65,10 +101,11 @@ impl<T: 'static + Send + Sync> RadioGroup<T> {
     /// Creates an empty group for radio buttons.
     pub fn new() -> Self {
         RadioGroup {
-            state: Arc::new(Mutex::new(SharedState {
+            state: Arc::new(parking_lot::Mutex::new(SharedState {
                 selection: 0,
                 values: Vec::new(),
                 on_change: None,
+                shared: None,
             })),
         }
     }
@@ -103,7 +140,7 @@ impl<T: 'static + Send + Sync> RadioGroup<T> {
     ///
     /// The button will display `label` next to it, and will embed `value`.
     pub fn button<S: Into<StyledString>>(&mut self, value: T, label: S) -> RadioButton<T> {
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state.lock();
         let count = state.values.len();
         state.values.push(Arc::new(value));
         RadioButton::new(Arc::clone(&self.state), count, label.into())
@@ -112,22 +149,27 @@ impl<T: 'static + Send + Sync> RadioGroup<T> {
     /// Returns the id of the selected button.
     ///
     /// Buttons are indexed in the order they are created, starting from 0.
+    ///
+    /// With a [shared selection](Self::set_shared_selection) that no button has the value of,
+    /// this is the button selected last.
     pub fn selected_id(&self) -> usize {
-        self.state.lock().unwrap().selection
+        self.state.lock().selected_id()
     }
 
     /// Returns the value associated with the selected button.
     ///
+    /// With a [shared selection](Self::set_shared_selection), this is its current value.
+    ///
     /// # Panics
     ///
-    /// If the group is empty (no button).
+    /// If the group is empty (no button) and has no shared selection.
     pub fn selection(&self) -> Arc<T> {
-        self.state.lock().unwrap().selection()
+        self.state.lock().selection()
     }
 
     /// Sets a callback to be used when the selection changes.
     pub fn set_on_change<F: 'static + Fn(&mut Cursive, &T) + Send + Sync>(&mut self, on_change: F) {
-        self.state.lock().unwrap().on_change = Some(Arc::new(on_change));
+        self.state.lock().on_change = Some(Arc::new(on_change));
     }
 
     /// Sets a callback to be used when the selection changes.
@@ -137,6 +179,80 @@ impl<T: 'static + Send + Sync> RadioGroup<T> {
     pub fn on_change<F: 'static + Fn(&mut Cursive, &T) + Send + Sync>(self, on_change: F) -> Self {
         // We need .with for the thread local, so we can't import the With trait...
         crate::With::with(self, |s| s.set_on_change(on_change))
+    }
+
+    /// Shares the selection of this group with `selection`: a [`Shared`] value, or a part of one
+    /// (see [`Shared::lens`]).
+    ///
+    /// Selecting a button sets `selection` to a copy of its value. Changing `selection` from
+    /// anywhere, including other threads, selects the button with an equal value at the next
+    /// refresh, which the change triggers (see [`shared`](crate::utils::shared)). While no
+    /// button has that value, none shows as selected; when several have it, the one selected last
+    /// does, or else the first. Only selections made from a button run the
+    /// `on_change` callback.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use cursive_core::utils::shared::Shared;
+    /// use cursive_core::views::{LinearLayout, RadioGroup};
+    ///
+    /// #[derive(Clone, Copy, PartialEq)]
+    /// enum Auth {
+    ///     Anonymous,
+    ///     Password,
+    /// }
+    ///
+    /// let auth = Shared::new(Auth::Password);
+    /// let mut group = RadioGroup::new().shared_selection(auth.clone());
+    /// let buttons = LinearLayout::vertical()
+    ///     .child(group.button(Auth::Anonymous, "Anonymous"))
+    ///     .child(group.button(Auth::Password, "Password"));
+    ///
+    /// // Later, from anywhere: "Anonymous" shows as selected.
+    /// auth.set(Auth::Anonymous);
+    /// ```
+    ///
+    /// [`Shared`]: crate::utils::shared::Shared
+    /// [`Shared::lens`]: crate::utils::shared::Shared::lens
+    pub fn set_shared_selection<W>(&mut self, selection: W)
+    where
+        W: Into<Writable<T>>,
+        T: PartialEq + Clone,
+    {
+        self.state.lock().shared = Some(SharedSelection::new(selection.into()));
+    }
+
+    /// Shares the selection of this group with `selection`.
+    ///
+    /// Chainable variant of [`set_shared_selection`](Self::set_shared_selection).
+    #[must_use]
+    pub fn shared_selection<W>(self, selection: W) -> Self
+    where
+        W: Into<Writable<T>>,
+        T: PartialEq + Clone,
+    {
+        crate::With::with(self, |s| s.set_shared_selection(selection))
+    }
+
+    /// Returns the value that the selection of this group is shared with, if any.
+    ///
+    /// Unlike the views that share a value by default, such as a
+    /// [`Checkbox`](crate::views::Checkbox), a group has none until
+    /// [`set_shared_selection`](Self::set_shared_selection) is called: an empty group has no
+    /// value to start from, and the values need not be `PartialEq` and `Clone` otherwise.
+    pub fn get_shared_selection(&self) -> Option<Writable<T>> {
+        let state = self.state.lock();
+        state.shared.as_ref().map(|shared| shared.value().clone())
+    }
+
+    /// Stops sharing the selection: see [`set_shared_selection`](Self::set_shared_selection).
+    ///
+    /// The selected button stays selected.
+    pub fn clear_shared_selection(&mut self) {
+        let mut state = self.state.lock();
+        state.selection = state.selected_id();
+        state.shared = None;
     }
 }
 
@@ -167,7 +283,7 @@ impl RadioButton<String> {
 /// `RadioButton`s are not created directly, but through
 /// [`RadioGroup::button`].
 pub struct RadioButton<T> {
-    state: Arc<Mutex<SharedState<T>>>,
+    state: Arc<parking_lot::Mutex<SharedState<T>>>,
     id: usize,
     enabled: bool,
     label: StyledString,
@@ -176,7 +292,7 @@ pub struct RadioButton<T> {
 impl<T: 'static + Send + Sync> RadioButton<T> {
     impl_enabled!(self.enabled);
 
-    fn new(state: Arc<Mutex<SharedState<T>>>, id: usize, label: StyledString) -> Self {
+    fn new(state: Arc<parking_lot::Mutex<SharedState<T>>>, id: usize, label: StyledString) -> Self {
         RadioButton {
             state,
             id,
@@ -194,13 +310,13 @@ impl<T: 'static + Send + Sync> RadioButton<T> {
 
     /// Returns `true` if this button is selected.
     pub fn is_selected(&self) -> bool {
-        self.state.lock().unwrap().selection == self.id
+        self.state.lock().is_selected(self.id)
     }
 
     /// Selects this button, un-selecting any other in the same group.
     pub fn select(&mut self) -> EventResult {
-        let mut state = self.state.lock().unwrap();
-        state.selection = self.id;
+        let mut state = self.state.lock();
+        state.select(self.id);
         if let Some(ref on_change) = state.on_change {
             let on_change = Arc::clone(on_change);
             let value = state.selection();

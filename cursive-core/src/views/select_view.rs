@@ -6,9 +6,12 @@ use crate::{
     menu,
     rect::Rect,
     style::{PaletteStyle, Style, StyleType},
-    utils::markup::StyledString,
+    utils::{
+        markup::StyledString,
+        shared::{Version, Writable},
+    },
     view::{CannotFocus, Position, View},
-    views::{LayerPosition, MenuPopup},
+    views::{LayerPosition, MenuPopup, shared_write::SharedSelection},
 };
 use std::borrow::Borrow;
 use std::cmp::{Ordering, min};
@@ -19,6 +22,15 @@ use std::sync::{Arc, Mutex};
 use unicode_width::UnicodeWidthStr;
 
 type SelectCallback<T> = dyn Fn(&mut Cursive, &T) + Send + Sync;
+
+/// The versions of a shared selection and of the items when no item had its value: no need to
+/// look for it again until either changes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Unmatched {
+    selection: Version,
+    // See `SelectView::version`.
+    items: u64,
+}
 
 /// View to select an item among a list.
 ///
@@ -89,6 +101,10 @@ pub struct SelectView<T = String> {
 
     // Changes whenever `last_required_size` is invalidated.
     version: u64,
+
+    // Set with `set_shared_selection`.
+    shared_selection: Option<SharedSelection<T>>,
+    unmatched: parking_lot::Mutex<Option<Unmatched>>,
 }
 
 impl<T: 'static + Send + Sync> Default for SelectView<T> {
@@ -117,6 +133,8 @@ impl<T: 'static + Send + Sync> SelectView<T> {
             last_size: Vec2::zero(),
             last_required_size: None,
             version: crate::view::fresh_layout_key(),
+            shared_selection: None,
+            unmatched: parking_lot::Mutex::new(None),
         }
     }
 
@@ -454,16 +472,24 @@ impl<T: 'static + Send + Sync> SelectView<T> {
     ///
     /// You should run this callback with a `&mut Cursive`.
     pub fn remove_item(&mut self, id: usize) -> Callback {
+        // Before the items change: a shared selection is matched against them.
+        let focus = self.focus();
+        // A shared selection that no item has stays as it is.
+        let is_shared_item = focus == id && self.has_shared_selection(id);
         self.items.remove(id);
         self.invalidate();
-        let focus = self.focus();
-        (focus >= id && focus > 0)
-            .then(|| {
-                self.set_focus(focus - 1);
-                self.make_select_cb()
-            })
-            .flatten()
-            .unwrap_or_else(Callback::dummy)
+        if focus >= id && focus > 0 {
+            self.focus
+                .store(focus - 1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if is_shared_item {
+            // Its neighbour takes its place.
+            self.share_selection();
+        }
+        if focus < id || focus == 0 {
+            return Callback::dummy();
+        }
+        self.make_select_cb().unwrap_or_else(Callback::dummy)
     }
 
     /// Inserts an item at position `index`, shifting all elements after it to
@@ -472,11 +498,15 @@ impl<T: 'static + Send + Sync> SelectView<T> {
     where
         S: Into<StyledString>,
     {
-        self.items.insert(index, Item::new(label.into(), value));
+        // Before the items change: a shared selection is matched against them.
         let focus = self.focus();
+        let was_empty = self.items.is_empty();
+        self.items.insert(index, Item::new(label.into(), value));
         // Do not increase focus if we were empty with focus=0.
-        if focus >= index && !self.items.is_empty() {
-            self.set_focus(focus + 1);
+        if focus >= index && !was_empty {
+            // The same item, one row down.
+            self.focus
+                .store(focus + 1, std::sync::atomic::Ordering::Relaxed);
         }
         self.invalidate();
     }
@@ -593,18 +623,157 @@ impl<T: 'static + Send + Sync> SelectView<T> {
     }
 
     fn focus(&self) -> usize {
+        self.follow_shared_selection();
         self.focus.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn set_focus(&mut self, focus: usize) {
         self.focus
             .store(focus, std::sync::atomic::Ordering::Relaxed);
+        self.share_selection();
+    }
+
+    /// Shares the selection of this view with `selection`: a [`Shared`] value, or a part of one
+    /// (see [`Shared::lens`]).
+    ///
+    /// Selecting an item, from the view or with [`set_selection`](Self::set_selection), sets
+    /// `selection` to a copy of its value. Changing `selection` from anywhere, including other
+    /// threads, selects the first item with an equal value at the next refresh, which the change
+    /// triggers (see [`shared`](crate::utils::shared)). While no item has that value, the
+    /// selection doesn't move. Only selections made from this view, or through `set_selection`,
+    /// run the `on_select` callback.
+    ///
+    /// The selection stays on the item with that value when items are added, removed or sorted,
+    /// and when the view is entered with an arrow key (which otherwise selects the first or last
+    /// item). Removing the item that has that value selects the one before it, or the next one if
+    /// it was the first, and `selection` follows. Submitting the highlighted item (with Enter, or
+    /// a click) sets `selection` to its value, even while no item had it, and so does Enter
+    /// without [`on_submit`](Self::set_on_submit).
+    ///
+    /// A popup `SelectView` changes `selection` when an item is chosen in the popup.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use cursive_core::utils::shared::Shared;
+    /// use cursive_core::views::SelectView;
+    ///
+    /// #[derive(Clone, Copy, PartialEq)]
+    /// enum Size {
+    ///     Small,
+    ///     Large,
+    /// }
+    ///
+    /// let size = Shared::new(Size::Large);
+    /// let select = SelectView::new()
+    ///     .item("Small", Size::Small)
+    ///     .item("Large", Size::Large)
+    ///     .popup()
+    ///     .shared_selection(size.clone());
+    ///
+    /// // Later, from anywhere: the view selects "Small".
+    /// size.set(Size::Small);
+    /// ```
+    ///
+    /// [`Shared`]: crate::utils::shared::Shared
+    /// [`Shared::lens`]: crate::utils::shared::Shared::lens
+    pub fn set_shared_selection<W>(&mut self, selection: W)
+    where
+        W: Into<Writable<T>>,
+        T: PartialEq + Clone,
+    {
+        self.shared_selection = Some(SharedSelection::new(selection.into()));
+        *self.unmatched.get_mut() = None;
+    }
+
+    /// Shares the selection of this view with `selection`.
+    ///
+    /// Chainable variant of [`set_shared_selection`](Self::set_shared_selection).
+    #[must_use]
+    pub fn shared_selection<W>(self, selection: W) -> Self
+    where
+        W: Into<Writable<T>>,
+        T: PartialEq + Clone,
+    {
+        self.with(|s| s.set_shared_selection(selection))
+    }
+
+    /// Returns the value that the selection of this view is shared with, if any.
+    ///
+    /// Unlike the views that share a value by default, such as a
+    /// [`Checkbox`](crate::views::Checkbox), a `SelectView` has none until
+    /// [`set_shared_selection`](Self::set_shared_selection) is called: an empty list has no value
+    /// to start from, and the items need not be `PartialEq` and `Clone` otherwise.
+    pub fn get_shared_selection(&self) -> Option<Writable<T>> {
+        self.shared_selection
+            .as_ref()
+            .map(|shared| shared.value().clone())
+    }
+
+    /// Stops sharing the selection: see [`set_shared_selection`](Self::set_shared_selection).
+    ///
+    /// The selected item stays selected.
+    pub fn clear_shared_selection(&mut self) {
+        self.follow_shared_selection();
+        self.shared_selection = None;
+    }
+
+    // Moves the focus to the item that the shared selection, if any, has the value of.
+    fn follow_shared_selection(&self) {
+        let Some(shared) = &self.shared_selection else {
+            return;
+        };
+        let snapshot = shared.value().snapshot();
+        let focus = self.focus.load(std::sync::atomic::Ordering::Relaxed);
+        let matches = |item: &Item<T>| shared.matches(&item.value, snapshot.value());
+        if self.items.get(focus).is_some_and(matches) {
+            return;
+        }
+        let versions = Unmatched {
+            selection: snapshot.version(),
+            items: self.version,
+        };
+        let mut unmatched = self.unmatched.lock();
+        if *unmatched == Some(versions) {
+            return;
+        }
+        match self.items.iter().position(matches) {
+            Some(i) => self.focus.store(i, std::sync::atomic::Ordering::Relaxed),
+            None => *unmatched = Some(versions),
+        }
+    }
+
+    // Whether the item at `index` has the value of the shared selection.
+    fn has_shared_selection(&self, index: usize) -> bool {
+        self.shared_selection
+            .as_ref()
+            .is_some_and(|shared| shared.matches(&self.items[index].value, &shared.value().get()))
+    }
+
+    // Sets the shared selection, if any, to the value of the focused item.
+    fn share_selection(&self) {
+        let Some(shared) = &self.shared_selection else {
+            return;
+        };
+        let focus = self.focus.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some(item) = self.items.get(focus) {
+            shared.select(&item.value);
+        }
+    }
+
+    // Sets the shared selection, if any, to the value of the item that the view shows as
+    // selected, even while no item has the shared value.
+    fn share_highlighted(&self) {
+        // Follows a change made since the view was drawn.
+        self.focus();
+        self.share_selection();
     }
 
     /// Sort the current items lexicographically by their label.
     ///
     /// Note that this does not change the current focus index, which means that the current
-    /// selection will likely be changed by the sorting.
+    /// selection will likely be changed by the sorting, unless it is
+    /// [shared](Self::set_shared_selection).
     ///
     /// This sort is stable: items with identical label will not be reordered.
     pub fn sort_by_label(&mut self) {
@@ -615,7 +784,8 @@ impl<T: 'static + Send + Sync> SelectView<T> {
     /// Sort the current items with the given comparator function.
     ///
     /// Note that this does not change the current focus index, which means that the current
-    /// selection will likely be changed by the sorting.
+    /// selection will likely be changed by the sorting, unless it is
+    /// [shared](Self::set_shared_selection).
     ///
     /// The given comparator function must define a total order for the items.
     ///
@@ -633,7 +803,8 @@ impl<T: 'static + Send + Sync> SelectView<T> {
     /// Sort the current items with the given key extraction function.
     ///
     /// Note that this does not change the current focus index, which means that the current
-    /// selection will likely be changed by the sorting.
+    /// selection will likely be changed by the sorting, unless it is
+    /// [shared](Self::set_shared_selection).
     ///
     /// This sort is stable: items with equal keys will not be reordered.
     pub fn sort_by_key<K, F>(&mut self, mut key_of: F)
@@ -715,6 +886,7 @@ impl<T: 'static + Send + Sync> SelectView<T> {
     }
 
     fn submit(&mut self) -> EventResult {
+        self.share_highlighted();
         let cb = self.on_submit.clone().unwrap();
         // We return a Callback Arc<|s| cb(s, &*v)>
         EventResult::Consumed(
@@ -786,6 +958,11 @@ impl<T: 'static + Send + Sync> SelectView<T> {
             Event::Key(Key::Enter) if self.on_submit.is_some() => {
                 return self.submit();
             }
+            Event::Key(Key::Enter) => {
+                // Like a submission, for a parent to handle.
+                self.share_highlighted();
+                return EventResult::Ignored;
+            }
             Event::Char(c) if self.autojump => return self.on_char_event(c),
             _ => return EventResult::Ignored,
         }
@@ -809,9 +986,13 @@ impl<T: 'static + Send + Sync> SelectView<T> {
             let focus = Arc::clone(&self.focus);
             let on_submit = self.on_submit.as_ref().cloned();
             let value = Arc::clone(&item.value);
+            let shared = self.shared_selection.clone();
             tree.add_leaf(item.label.source(), move |s| {
                 // TODO: What if an item was removed in the meantime?
                 focus.store(i, std::sync::atomic::Ordering::Relaxed);
+                if let Some(shared) = &shared {
+                    shared.select(&value);
+                }
                 if let Some(ref on_submit) = on_submit {
                     on_submit(s, &value);
                 }
@@ -997,7 +1178,8 @@ where
     /// Sort the current items by their natural ordering.
     ///
     /// Note that this does not change the current focus index, which means that the current
-    /// selection will likely be changed by the sorting.
+    /// selection will likely be changed by the sorting, unless it is
+    /// [shared](Self::set_shared_selection).
     ///
     /// This sort is stable: items that are equal will not be reordered.
     pub fn sort(&mut self) {
@@ -1129,7 +1311,8 @@ impl<T: 'static + Send + Sync> View for SelectView<T> {
     fn take_focus(&mut self, source: direction::Direction) -> Result<EventResult, CannotFocus> {
         (self.enabled && !self.items.is_empty())
             .then(|| {
-                if !self.popup {
+                // A shared selection stays on its value.
+                if !self.popup && self.shared_selection.is_none() {
                     match source {
                         direction::Direction::Abs(direction::Absolute::Up) => {
                             self.set_focus(0);
@@ -1183,6 +1366,16 @@ struct Blueprint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inserting_into_an_empty_list_selects_the_item() {
+        let mut view = SelectView::new();
+        view.insert_item_str(0, "only");
+        assert_eq!(
+            view.selection().as_deref().map(String::as_str),
+            Some("only")
+        );
+    }
 
     #[test]
     fn select_view_sorting() {

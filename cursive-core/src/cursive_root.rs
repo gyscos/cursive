@@ -13,9 +13,10 @@ use crate::{
     cursive_run::CursiveRunner,
     direction,
     event::{Event, EventResult},
+    observers::{self, ObserverId, Observers},
     printer::Printer,
     theme,
-    utils::shared::Notifier,
+    utils::shared::{Derived, Notifier},
     view::{self, Finder, IntoBoxedView, Position, View, ViewNotFound},
     views::{self, LayerPosition},
 };
@@ -57,6 +58,13 @@ pub struct Cursive {
     // Sets `shared_changed`. Layout and drawing run in its scope.
     notifier: Arc<Notifier>,
 
+    // How many layouts in a row asked for a refresh because their second pass was stale: see
+    // `MAX_STALE_REFRESHES`.
+    stale_refreshes: u32,
+
+    // Added with `observe`.
+    observers: Observers,
+
     last_size: Vec2,
 
     // User-provided data.
@@ -85,6 +93,15 @@ pub type ScreenId = usize;
 pub type CbSink = Sender<Box<dyn FnOnce(&mut Cursive) + Send>>;
 
 new_default!(Cursive);
+
+/// How many refreshes in a row the screen asks for when its layout leaves it out of date, after
+/// the second pass.
+///
+/// A chain of views writing values against the layout order (a bound layer writing a value that
+/// a layer behind it reads) shows one more link with each layout pass, two per refresh. A value
+/// that changes at every layout keeps the screen out of date: it costs this many refreshes, then
+/// none until a layout ends up to date.
+const MAX_STALE_REFRESHES: u32 = 3;
 
 impl Cursive {
     /// Creates a new Cursive root, and initialize the back-end.
@@ -118,6 +135,8 @@ impl Cursive {
             cb_sink,
             shared_changed,
             notifier,
+            stale_refreshes: 0,
+            observers: Observers::default(),
             fps: None,
             user_data: Box::new(()),
             backend_calls: Vec::new(),
@@ -141,7 +160,103 @@ impl Cursive {
         // One pass for the whole tree, so containers can share memoized sizes.
         // Shared values read by the views mark the screen for a refresh when they change.
         let notifier = Arc::clone(&self.notifier);
-        notifier.scope(|| crate::view::layout_pass::in_layout_pass(|| self.root.layout(size)));
+        let mut lay_out = || {
+            notifier.scope(|| crate::view::layout_pass::in_layout_pass(|| self.root.layout(size)))
+        };
+        notifier.take_stale();
+        lay_out();
+        // A view changed a value during layout, after another view had read it: once more, so
+        // that the screen shows the value.
+        let is_stale = notifier.take_stale() && {
+            lay_out();
+            notifier.take_stale()
+        };
+        if !is_stale {
+            self.stale_refreshes = 0;
+            return;
+        }
+        // Still out of date: views changing values in a chain, against the layout order, or a
+        // value that changes at every layout. No third pass, but a refresh at the next poll, so
+        // that a chain shows its end over a few frames.
+        if self.stale_refreshes < MAX_STALE_REFRESHES {
+            self.stale_refreshes += 1;
+            self.shared_changed.store(true, Ordering::Release);
+        }
+    }
+
+    /// Runs `f` on this thread, with the latest value of `source`, after it changes.
+    ///
+    /// `source` is a [`Shared`](crate::utils::shared::Shared) or [`Derived`] value, or a
+    /// reference to one. Use it for side effects of a change that no view shows: saving a
+    /// setting, moving the focus, or opening a dialog.
+    ///
+    /// `f` doesn't run when the value is set, but at the next poll of the event loop, and only
+    /// once for all the changes made since: it sees the latest value, and may miss the ones in
+    /// between. It doesn't run for the current value. A change that `f` makes to `source` runs
+    /// it again at the next poll. Like a change of a value that the views show, a change runs
+    /// the observers and refreshes the screen at most once per poll.
+    ///
+    /// `f` runs for each new [`Version`](crate::utils::shared::Version) of `source`, which may
+    /// hold an equal value: a value derived from a larger one, or a part of one, gets a new
+    /// version whenever the larger one changes. Compare with the previous value in `f` if only
+    /// some changes matter.
+    ///
+    /// Each run of the observers is followed by a redraw. Observing a value that a view changes
+    /// at every layout, such as the content of a view whose parent sets a new text in it at each
+    /// layout, therefore redraws the screen at every poll.
+    ///
+    /// The observer belongs to this `Cursive`, not to a view: it runs, and keeps `source` and
+    /// what `f` captures, until [`remove_observer`](Self::remove_observer) is called with the
+    /// returned id, which `f` can do itself. An observer added for a dialog is removed where the
+    /// dialog closes. To change a view when a value changes, a
+    /// [`BoundView`](crate::views::BoundView) lives and goes with the view.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use cursive_core::Cursive;
+    /// use cursive_core::utils::shared::Shared;
+    ///
+    /// let volume = Shared::new(0.5_f32);
+    /// let mut siv = Cursive::new();
+    /// siv.observe(&volume, |_, volume| {
+    ///     // Save the setting, set the volume of the player...
+    /// });
+    /// ```
+    pub fn observe<T, S, F>(&mut self, source: S, f: F) -> ObserverId
+    where
+        T: Send + Sync + 'static,
+        S: Into<Derived<T>>,
+        F: FnMut(&mut Cursive, &T) + 'static,
+    {
+        self.observers.add(source.into(), f)
+    }
+
+    /// Removes an observer added with [`observe`](Self::observe).
+    ///
+    /// Does nothing if it was removed already.
+    pub fn remove_observer(&mut self, id: ObserverId) {
+        self.observers.remove(id);
+    }
+
+    /// Returns whether a value that an observer follows changed since the last call.
+    ///
+    /// See [`observe`](Self::observe).
+    pub(crate) fn take_observed_changes(&self) -> bool {
+        self.observers.take_changes()
+    }
+
+    /// Runs the observers whose value changed since they last ran.
+    pub(crate) fn run_observers(&mut self) {
+        for id in self.observers.ids() {
+            // Unless an observer that ran before removed it.
+            let Some(observer) = self.observers.get(id) else {
+                continue;
+            };
+            if observer.run(self) == observers::Run::Behind {
+                self.observers.mark_changed();
+            }
+        }
     }
 
     /// Returns whether a shared value read by the views changed since the last call.
@@ -1025,6 +1140,7 @@ impl Cursive {
     /// * Menubar
     /// * User data
     /// * Callback sink
+    /// * Observers
     ///
     /// After calling this, the cursive object will be as if newly created.
     pub fn dump(&mut self) -> crate::Dump {
@@ -1039,6 +1155,12 @@ impl Cursive {
             root_view: std::mem::replace(&mut self.root, root),
             theme: std::mem::take(&mut self.theme),
             user_data: std::mem::replace(&mut self.user_data, Box::new(())),
+            observers: {
+                let observers = std::mem::take(&mut self.observers);
+                // The observers that come after one calling `dump` are not run this time.
+                observers.mark_changed();
+                observers
+            },
         }
     }
 
@@ -1050,6 +1172,7 @@ impl Cursive {
     /// * All callbacks will be replaced.
     /// * Menubar will be replaced.
     /// * User Data will be replaced.
+    /// * Observers will be replaced.
     /// * The callback channel will be replaced - any previous call to
     ///   `cb_sink` on this instance will be disconnected.
     pub fn restore(&mut self, dump: Dump) {
@@ -1060,6 +1183,7 @@ impl Cursive {
         self.root = dump.root_view;
         self.theme = dump.theme;
         self.user_data = dump.user_data;
+        self.observers = dump.observers;
         self.clear();
     }
 }
@@ -1184,7 +1308,7 @@ mod test_shared_values {
     use super::*;
     use crate::utils::shared::Shared;
     use crate::view::Nameable;
-    use crate::views::{LinearLayout, TextContent, TextView};
+    use crate::views::{EditView, LinearLayout, TextContent, TextView};
 
     // A view showing nothing, that reads a shared value when laid out.
     struct Reader {
@@ -1256,6 +1380,49 @@ mod test_shared_values {
         siv.layout(SIZE);
         value.set(2);
         assert!(!siv.take_shared_changes());
+    }
+
+    #[test]
+    fn a_value_changed_at_each_layout_asks_for_a_few_refreshes_in_a_row() {
+        // A parent showing a new text in an edit view at each layout, after measuring it: each
+        // layout ends out of date.
+        struct Relabel {
+            view: EditView,
+            layouts: usize,
+        }
+
+        impl crate::view::ViewWrapper for Relabel {
+            crate::wrap_impl!(self.view: EditView);
+
+            fn wrap_layout(&mut self, size: Vec2) {
+                self.layouts += 1;
+                self.view.set_content(self.layouts.to_string());
+                self.view.layout(size);
+            }
+        }
+
+        let relabel = || Relabel {
+            view: EditView::new(),
+            layouts: 0,
+        };
+        let asks_for_refresh = |siv: &mut Cursive| {
+            siv.layout(SIZE);
+            siv.take_shared_changes()
+        };
+        let mut siv = Cursive::new();
+        siv.add_layer(relabel());
+        let asked: Vec<bool> = (0..6).map(|_| asks_for_refresh(&mut siv)).collect();
+        assert_eq!(
+            asked.iter().filter(|asked| **asked).count(),
+            MAX_STALE_REFRESHES as usize
+        );
+        assert_eq!(asked[MAX_STALE_REFRESHES as usize..], [false; 3]);
+
+        // A layout that ends up to date starts the count again.
+        siv.pop_layer();
+        asks_for_refresh(&mut siv);
+        siv.add_layer(relabel());
+        assert!(asks_for_refresh(&mut siv));
     }
 
     #[test]

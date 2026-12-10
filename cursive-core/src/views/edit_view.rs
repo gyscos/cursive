@@ -5,9 +5,10 @@ use crate::{
     rect::Rect,
     style::{PaletteStyle, StyleType},
     utils::lines::simple::{simple_prefix, simple_suffix},
-    utils::shared::{Edit, Shared, Version},
-    view::{CannotFocus, View, layout_pass::current_pass},
+    utils::shared::{Edit, Shared, Version, Writable},
+    view::{CannotFocus, View},
 };
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -69,8 +70,9 @@ pub type OnSubmit = dyn Fn(&mut Cursive, &str) + Send + Sync;
 /// }
 /// ```
 ///
-/// The content can also be shared with the rest of the application through a [`Shared`] value
-/// (see [`shared_content`](EditView::shared_content)), instead of reading it from callbacks.
+/// The content can also be shared with the rest of the application through a [`Shared`] value,
+/// or a part of one (see [`shared_content`](EditView::shared_content)), instead of reading it
+/// from callbacks.
 pub struct EditView {
     /// Current content, as of `version` of `shared`.
     ///
@@ -79,7 +81,7 @@ pub struct EditView {
     content: Arc<String>,
 
     /// The content, possibly shared with other code: edits are made there.
-    shared: Shared<String>,
+    shared: Writable<String>,
 
     /// The version of `shared` that `content` comes from.
     version: Version,
@@ -129,7 +131,7 @@ impl EditView {
 
     /// Creates a new, empty edit view.
     pub fn new() -> Self {
-        let shared = Shared::new(String::new());
+        let shared = Writable::from(Shared::new(String::new()));
         let snapshot = shared.snapshot();
         EditView {
             version: snapshot.version(),
@@ -378,14 +380,19 @@ impl EditView {
     /// You should run this callback with a `&mut Cursive`.
     pub fn set_content<S: Into<String>>(&mut self, content: S) -> Callback {
         let content = Arc::new(content.into());
-        let len = content.len();
 
         self.edit(|view| {
+            // Setting the content it has is not a change.
+            if view.content == content {
+                return Edit::Unchanged;
+            }
             view.content = content;
+            view.cursor = view.content.len();
             Edit::Changed
         });
+        // The end of what was stored, which can be shorter than `content`.
         self.offset = 0;
-        self.set_cursor(len);
+        self.set_cursor(self.content.len());
 
         self.make_edit_cb().unwrap_or_else(Callback::dummy)
     }
@@ -400,7 +407,8 @@ impl EditView {
         Arc::clone(&self.content)
     }
 
-    /// Shares the content of this view with `content`.
+    /// Shares the content of this view with `content`: a [`Shared`] value, or a part of one
+    /// (see [`Shared::lens`]).
     ///
     /// Typing in the view changes `content`, and changes made to `content` from anywhere,
     /// including other threads, show up in the view at the next refresh, which they trigger
@@ -425,7 +433,11 @@ impl EditView {
     /// // Later, from anywhere.
     /// query.set(String::from("cursive"));
     /// ```
-    pub fn set_shared_content(&mut self, content: Shared<String>) {
+    pub fn set_shared_content<W>(&mut self, content: W)
+    where
+        W: Into<Writable<String>>,
+    {
+        let content = content.into();
         let snapshot = content.snapshot();
         self.shared = content;
         self.version = snapshot.version();
@@ -438,8 +450,18 @@ impl EditView {
     ///
     /// Chainable variant of [`set_shared_content`](Self::set_shared_content).
     #[must_use]
-    pub fn shared_content(self, content: Shared<String>) -> Self {
+    pub fn shared_content<W>(self, content: W) -> Self
+    where
+        W: Into<Writable<String>>,
+    {
         self.with(|s| s.set_shared_content(content))
+    }
+
+    /// Returns the content of this view, which can be changed from anywhere.
+    ///
+    /// See [`set_shared_content`](Self::set_shared_content).
+    pub fn get_shared_content(&self) -> Writable<String> {
+        self.shared.clone()
     }
 
     // Catches up with changes made to the shared content elsewhere.
@@ -472,26 +494,63 @@ impl EditView {
     // Applies `edit` to the latest shared content, under its lock, so that no
     // change made elsewhere is lost.
     //
-    // `edit` changes `self.content` (and the cursor), and tells whether it did.
+    // `edit` changes `self.content` (and the cursor), and tells whether it did. Returns whether
+    // the stored content changed.
     fn edit(&mut self, edit: impl FnOnce(&mut Self) -> Edit) -> Edit {
+        // The view before the edit.
+        struct Before {
+            content: Arc<String>,
+            cursor: usize,
+        }
+
         let shared = self.shared.clone();
         let mut outcome = Edit::Unchanged;
+        let mut before = None;
         let apply = |value: &mut Arc<String>| {
             self.adopt(Arc::clone(value));
+            before = Some(Before {
+                content: Arc::clone(value),
+                cursor: self.cursor,
+            });
             outcome = edit(self);
             if outcome == Edit::Changed {
                 *value = Arc::clone(&self.content);
             }
             outcome
         };
-        // During layout, the view is about to show the change: refreshing would only lay it out
-        // again.
-        self.version = if current_pass().is_some() {
-            shared.edit_quietly(apply)
+        super::shared_write::edit(&shared, apply);
+        if outcome == Edit::Unchanged {
+            self.pull();
+            return outcome;
+        }
+        let stored = self.shared.snapshot();
+        self.version = stored.version();
+        let stored = stored.into_value();
+        if stored == self.content {
+            self.content = stored;
+            return outcome;
+        }
+        // A part of a larger value can store something else than what was edited (see
+        // `Shared::lens`): show what it stored.
+        let before = before.expect("the edit ran");
+        let is_rejected = stored == before.content;
+        let cursor = if is_rejected {
+            // The view is back where it was.
+            before.cursor
         } else {
-            shared.edit(apply)
+            // Normalized: the cursor stays as far from the end as it was.
+            let from_end = self.content.len().saturating_sub(self.cursor);
+            stored.len().saturating_sub(from_end)
         };
-        outcome
+        self.content = stored;
+        self.cursor = char_boundary_before(&self.content, cursor);
+        self.offset = char_boundary_before(&self.content, self.offset.min(self.cursor));
+        self.keep_cursor_in_view();
+        if is_rejected {
+            Edit::Unchanged
+        } else {
+            Edit::Changed
+        }
     }
 
     /// Sets the current content to the given value.
@@ -561,16 +620,28 @@ impl EditView {
     ///
     /// You should run this callback with a `&mut Cursive`.
     pub fn remove(&mut self, len: usize) -> Callback {
-        self.edit(|view| {
+        self.erase(|view| {
             // The content may have changed elsewhere since `len` was computed.
-            let start = view.cursor;
-            let end = char_boundary_before(&view.content, start.saturating_add(len));
-            if start == end {
+            let end = char_boundary_before(&view.content, view.cursor.saturating_add(len));
+            view.cursor..end
+        })
+    }
+
+    // Removes the text at `range(self)`, computed on the latest content, and puts the cursor at
+    // its start.
+    fn erase(&mut self, range: impl FnOnce(&Self) -> Range<usize>) -> Callback {
+        let outcome = self.edit(|view| {
+            let range = range(view);
+            if range.is_empty() {
                 return Edit::Unchanged;
             }
-            Arc::make_mut(&mut view.content).drain(start..end);
+            view.cursor = range.start;
+            Arc::make_mut(&mut view.content).drain(range);
             Edit::Changed
         });
+        if outcome == Edit::Unchanged {
+            return Callback::dummy();
+        }
 
         self.keep_cursor_in_view();
 
@@ -777,17 +848,16 @@ impl View for EditView {
             Event::Char(ch) => {
                 return EventResult::Consumed(Some(self.insert(ch)));
             }
+            // The ranges are computed on the latest content, under its lock.
             Event::CtrlChar('u') => {
                 // kill-to-front
-                let content = self.content[self.cursor..].to_owned();
-                let callback = self.set_content(content);
-                self.set_cursor(0);
-                return EventResult::Consumed(Some(callback));
+                return EventResult::Consumed(Some(self.erase(|view| 0..view.cursor)));
             }
             Event::CtrlChar('k') => {
                 // kill-to-end
-                let content = self.content[..self.cursor].to_owned();
-                return EventResult::Consumed(Some(self.set_content(content)));
+                return EventResult::Consumed(Some(
+                    self.erase(|view| view.cursor..view.content.len()),
+                ));
             }
             Event::Key(Key::Home) | Event::CtrlChar('a') => self.set_cursor(0),
             Event::Key(Key::End) | Event::CtrlChar('e') => {
@@ -814,21 +884,18 @@ impl View for EditView {
                 self.set_cursor(cursor);
             }
             Event::Key(Key::Backspace) if self.cursor > 0 => {
-                let len = self.content[..self.cursor]
-                    .graphemes(true)
-                    .next_back()
-                    .unwrap()
-                    .len();
-                self.cursor -= len;
-                return EventResult::Consumed(Some(self.remove(len)));
+                return EventResult::Consumed(Some(self.erase(|view| {
+                    let before = &view.content[..view.cursor];
+                    let len = before.graphemes(true).next_back().map_or(0, str::len);
+                    view.cursor - len..view.cursor
+                })));
             }
             Event::Key(Key::Del) if self.cursor < self.content.len() => {
-                let len = self.content[self.cursor..]
-                    .graphemes(true)
-                    .next()
-                    .unwrap()
-                    .len();
-                return EventResult::Consumed(Some(self.remove(len)));
+                return EventResult::Consumed(Some(self.erase(|view| {
+                    let after = &view.content[view.cursor..];
+                    let len = after.graphemes(true).next().map_or(0, str::len);
+                    view.cursor..view.cursor + len
+                })));
             }
             Event::Key(Key::Enter) if self.on_submit.is_some() => {
                 let cb = self.on_submit.clone().unwrap();
@@ -945,6 +1012,7 @@ mod tests {
     use crate::buffer::PrintBuffer;
     use crate::theme::Theme;
     use std::cell::RefCell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Lays out and draws the view on one row, and returns the text shown.
     fn render(view: &mut EditView, width: usize) -> String {
@@ -1025,32 +1093,172 @@ mod tests {
     }
 
     #[test]
-    fn setting_the_content_during_layout_does_not_refresh_again() {
-        // A parent showing a new text in the view at each layout.
-        struct Relabel {
-            view: EditView,
-            layouts: usize,
+    fn shared_content_can_be_a_field_of_a_larger_value() {
+        #[derive(Clone)]
+        struct User {
+            name: String,
+            id: u32,
         }
 
-        impl crate::view::ViewWrapper for Relabel {
-            crate::wrap_impl!(self.view: EditView);
+        let user = Shared::new(User {
+            name: String::from("Ada"),
+            id: 1,
+        });
+        let mut view =
+            EditView::new().shared_content(user.lens(|u| u.name.clone(), |u, name| u.name = name));
+        assert_eq!(render(&mut view, 6), "Ada___");
 
-            fn wrap_layout(&mut self, size: Vec2) {
-                self.layouts += 1;
-                self.view.set_content(self.layouts.to_string());
-                self.view.layout(size);
+        type_text(&mut view, "!");
+        assert_eq!(user.get().name, "Ada!");
+
+        // Loading another user shows its name.
+        user.set(User {
+            name: String::from("Grace"),
+            id: 2,
+        });
+        assert_eq!(render(&mut view, 6), "Grace_");
+        assert_eq!(user.get().id, 2);
+    }
+
+    #[test]
+    fn an_edit_view_shows_what_its_shared_content_stored() {
+        // A lens that keeps the digits only.
+        let pin = Shared::new(String::new());
+        let digits = pin.lens(
+            |pin| pin.clone(),
+            |pin, typed: String| *pin = typed.chars().filter(char::is_ascii_digit).collect(),
+        );
+        let edits = Arc::new(AtomicUsize::new(0));
+        let mut view = EditView::new().shared_content(digits).on_edit({
+            let edits = Arc::clone(&edits);
+            move |_, _, _| {
+                edits.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let mut siv = Cursive::new();
+        let mut type_text = |view: &mut EditView, text: &str| {
+            for ch in text.chars() {
+                if let EventResult::Consumed(Some(callback)) = view.on_event(Event::Char(ch)) {
+                    callback(&mut siv);
+                }
+            }
+        };
+
+        type_text(&mut view, "1a2b");
+        assert_eq!(*pin.get(), "12");
+        assert_eq!(render(&mut view, 5), "12___");
+        // Only the digits were edits.
+        assert_eq!(edits.load(Ordering::Relaxed), 2);
+
+        // A rejected character leaves the cursor where it was.
+        view.set_cursor(1);
+        type_text(&mut view, "x");
+        assert_eq!(view.get_cursor(), 1);
+        assert_eq!(edits.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn setting_the_content_puts_the_cursor_at_the_end_of_what_was_stored() {
+        // A number shown as text.
+        let number = Shared::new(12345_u32);
+        let mut view = EditView::new().shared_content(number.lens(
+            |number| number.to_string(),
+            |number, text: String| *number = text.parse().unwrap_or(0),
+        ));
+        view.set_cursor(5);
+
+        view.set_content("");
+        assert_eq!(*view.get_content(), "0");
+        assert_eq!(view.get_cursor(), 1);
+
+        view.set_content("007");
+        assert_eq!(*view.get_content(), "7");
+        assert_eq!(view.get_cursor(), 1);
+        assert_eq!(render(&mut view, 3), "7__");
+
+        type_text(&mut view, "1");
+        assert_eq!(*number.get(), 71);
+    }
+
+    #[test]
+    fn a_rejected_deletion_leaves_the_view_as_it_was() {
+        // A phone number that keeps its prefix.
+        let phone = Shared::new(String::from("+123"));
+        let edits = Arc::new(AtomicUsize::new(0));
+        let mut view = EditView::new()
+            .shared_content(phone.lens(
+                |phone| phone.clone(),
+                |phone, typed: String| {
+                    if typed.starts_with('+') {
+                        *phone = typed;
+                    }
+                },
+            ))
+            .on_edit({
+                let edits = Arc::clone(&edits);
+                move |_, _, _| {
+                    edits.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        let mut siv = Cursive::new();
+        let mut press = |view: &mut EditView, cursor: usize, key: Key| {
+            view.set_cursor(cursor);
+            if let EventResult::Consumed(Some(callback)) = view.on_event(Event::Key(key)) {
+                callback(&mut siv);
+            }
+            assert_eq!(*phone.get(), "+123");
+            assert_eq!(view.get_cursor(), cursor);
+        };
+
+        press(&mut view, 0, Key::Del);
+        press(&mut view, 1, Key::Backspace);
+        assert_eq!(edits.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn typing_through_a_lens_changes_the_whole_value_in_place() {
+        // Counts the copies of a large part of the value.
+        struct Log {
+            copies: Arc<AtomicUsize>,
+        }
+
+        impl Clone for Log {
+            fn clone(&self) -> Self {
+                self.copies.fetch_add(1, Ordering::Relaxed);
+                Log {
+                    copies: Arc::clone(&self.copies),
+                }
             }
         }
 
-        let mut siv = Cursive::new();
-        siv.add_layer(Relabel {
-            view: EditView::new(),
-            layouts: 0,
-        });
-        for _ in 0..3 {
-            siv.layout(Vec2::new(10, 5));
-            assert!(!siv.take_shared_changes());
+        #[derive(Clone)]
+        struct Form {
+            name: String,
+            log: Log,
         }
+
+        let form = Shared::new(Form {
+            name: String::new(),
+            log: Log {
+                copies: Arc::new(AtomicUsize::new(0)),
+            },
+        });
+        let mut view =
+            EditView::new().shared_content(form.lens(|f| f.name.clone(), |f, name| f.name = name));
+
+        type_text(&mut view, "Ada");
+        assert_eq!(form.get().name, "Ada");
+        assert_eq!(form.get().log.copies.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn setting_the_content_it_has_is_not_a_change() {
+        // Which a view bound to a value derived from its own content relies on to settle.
+        let name = Shared::new(String::from("Ada"));
+        let mut view = EditView::new().shared_content(&name);
+        let before = name.version();
+        view.set_content("Ada");
+        assert_eq!(name.version(), before);
     }
 
     #[test]

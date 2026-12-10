@@ -62,6 +62,7 @@ macro_rules! impl_enabled {
 }
 
 mod bar;
+mod bound_view;
 mod boxed_view;
 mod button;
 mod canvas;
@@ -99,6 +100,7 @@ mod scroll_view;
 mod select_view;
 mod series;
 mod shadow_view;
+mod shared_write;
 mod slider_view;
 mod sparkline;
 pub mod stack_view;
@@ -112,6 +114,7 @@ mod value_range;
 
 pub use self::{
     bar::{BarStyle, LabelPosition},
+    bound_view::BoundView,
     boxed_view::BoxedView,
     button::Button,
     canvas::Canvas,
@@ -167,3 +170,5 @@ mod glyph_tests;
 mod layout_key_tests;
 #[cfg(test)]
 mod robustness_tests;
+#[cfg(test)]
+mod shared_tests;
