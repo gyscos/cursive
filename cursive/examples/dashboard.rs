@@ -15,6 +15,16 @@ const FILES: usize = 200;
 
 const BYTES_PER_MB: u64 = 1_000_000;
 
+// How long copying a file takes.
+const COPY_DELAY: Duration = Duration::from_millis(30);
+
+// How often a paused worker checks whether to resume.
+const PAUSE_CHECK_DELAY: Duration = Duration::from_millis(50);
+
+// Fake file sizes go up by this step, modulo the maximum size.
+const SIZE_STEP_BYTES: u64 = 7_919_191;
+const MAX_FILE_BYTES: u64 = 20 * BYTES_PER_MB;
+
 // What the worker reports.
 #[derive(Clone, Default)]
 struct Stats {
@@ -73,14 +83,14 @@ fn main() {
 fn copy_files(stats: &Shared<Stats>, paused: &Shared<bool>) {
     for i in 0..FILES {
         while *paused.get() {
-            thread::sleep(Duration::from_millis(50));
+            thread::sleep(PAUSE_CHECK_DELAY);
         }
 
         stats.update(|stats| stats.current = format!("file_{i:03}.dat"));
-        thread::sleep(Duration::from_millis(30));
+        thread::sleep(COPY_DELAY);
 
         // Anything that looks like file sizes.
-        let size = (i as u64 * 7_919_191) % (20 * BYTES_PER_MB);
+        let size = (i as u64 * SIZE_STEP_BYTES) % MAX_FILE_BYTES;
         stats.update(|stats| {
             stats.copied += 1;
             stats.bytes += size;

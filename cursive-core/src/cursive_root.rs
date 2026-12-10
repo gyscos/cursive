@@ -1184,7 +1184,7 @@ mod test_shared_values {
     use super::*;
     use crate::utils::shared::Shared;
     use crate::view::Nameable;
-    use crate::views::{LinearLayout, TextView};
+    use crate::views::{LinearLayout, TextContent, TextView};
 
     // A view showing nothing, that reads a shared value when laid out.
     struct Reader {
@@ -1290,11 +1290,12 @@ mod test_shared_values {
     }
 
     #[test]
-    fn relabeling_a_child_during_layout_asks_for_no_refresh() {
-        // Shows how many times it was laid out.
+    fn editing_a_child_during_layout_asks_for_no_refresh() {
+        // Edits its label each time it is laid out, before laying it out.
         struct Relabel {
             label: TextView,
             layouts: usize,
+            edit: fn(&mut TextView, usize),
         }
 
         impl View for Relabel {
@@ -1304,18 +1305,45 @@ mod test_shared_values {
 
             fn layout(&mut self, size: Vec2) {
                 self.layouts += 1;
-                self.label.set_content(format!("layout {}", self.layouts));
+                (self.edit)(&mut self.label, self.layouts);
                 self.label.layout(size);
             }
         }
 
-        let mut siv = Cursive::new();
-        siv.add_layer(Relabel {
-            label: TextView::empty(),
-            layouts: 0,
-        });
-        siv.layout(SIZE);
-        siv.layout(SIZE);
-        assert!(!siv.take_shared_changes());
+        let edits: [fn(&mut TextView, usize); 2] = [
+            |label, layouts| label.set_content(format!("layout {layouts}")),
+            |label, layouts| label.append(format!(" {layouts}")),
+        ];
+        for edit in edits {
+            let mut siv = Cursive::new();
+            siv.add_layer(Relabel {
+                label: TextView::empty(),
+                layouts: 0,
+                edit,
+            });
+            siv.layout(SIZE);
+            siv.layout(SIZE);
+            assert!(!siv.take_shared_changes());
+        }
+    }
+
+    #[test]
+    fn a_live_view_refreshes_other_screens_sharing_its_content() {
+        let name = Shared::new(String::from("one"));
+        let content = TextContent::new("");
+        let mut writer = Cursive::new();
+        writer.add_layer(TextView::new_with_content(content.clone()).source({
+            let name = name.clone();
+            move || name.get().to_string()
+        }));
+        let mut reader = Cursive::new();
+        reader.add_layer(TextView::new_with_content(content));
+        writer.layout(SIZE);
+        reader.layout(SIZE);
+        reader.take_shared_changes();
+
+        name.set(String::from("two"));
+        writer.layout(SIZE);
+        assert!(reader.take_shared_changes());
     }
 }

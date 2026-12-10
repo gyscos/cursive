@@ -140,10 +140,15 @@ impl TextContent {
         self.content.update(f)
     }
 
-    // Replaces the content, without refreshing the screen: for a view writing the content it is
-    // about to show. Returns the new version.
+    // Replaces the content, without refreshing the screen being laid out: for a view writing
+    // the content it is about to show. Returns the new version.
     fn replace_quietly(&self, content: InnerContentType) -> Version {
         self.content.replace_quietly(content)
+    }
+
+    // Appends to the content, without refreshing the screen being laid out.
+    fn append_quietly(&self, content: StyledString) {
+        self.content.update_quietly(|c| c.append(content));
     }
 
     fn snapshot(&self) -> Snapshot<StyledString> {
@@ -274,7 +279,7 @@ mod sealed {
 use sealed::SourceKind;
 
 /// What a live [`TextView`] can show: a closure returning its text, or a
-/// [`Derived`] value.
+/// [`Derived`] or [`Shared`] value (or a reference to one).
 ///
 /// The text can be anything that converts into a [`StyledString`], such as a
 /// `String` or a `&'static str`. See [`TextView::live`].
@@ -298,6 +303,33 @@ where
 {
     fn into_kind(self) -> SourceKind {
         SourceKind::Derived(self.map(|text| text.clone().into()))
+    }
+}
+
+impl<S> sealed::Sealed for &Derived<S>
+where
+    S: Into<StyledString> + Clone + Send + Sync + 'static,
+{
+    fn into_kind(self) -> SourceKind {
+        self.clone().into_kind()
+    }
+}
+
+impl<S> sealed::Sealed for Shared<S>
+where
+    S: Into<StyledString> + Clone + Send + Sync + 'static,
+{
+    fn into_kind(self) -> SourceKind {
+        Derived::from(self).into_kind()
+    }
+}
+
+impl<S> sealed::Sealed for &Shared<S>
+where
+    S: Into<StyledString> + Clone + Send + Sync + 'static,
+{
+    fn into_kind(self) -> SourceKind {
+        Derived::from(self).into_kind()
     }
 }
 
@@ -421,8 +453,9 @@ impl TextView {
     /// * It must not call back into [`Cursive`](crate::Cursive).
     /// * Locking a mutex that the UI thread already holds will deadlock.
     ///
-    /// A `Derived` value only computes its text again after a change, and
-    /// only for the first view that reads it.
+    /// The function of a `Derived` value only runs again after a change, and
+    /// only for the first view that reads it. Each view then copies the result
+    /// into its own text.
     ///
     /// # Changing the content by other means
     ///
@@ -680,12 +713,19 @@ impl TextView {
     ///
     /// On a [live](Self::live) view, this stops using the closure: the
     /// resulting content stays.
+    ///
+    /// During a layout, this doesn't refresh the screen again, like
+    /// [`set_content`](Self::set_content).
     pub fn append<S>(&mut self, content: S)
     where
         S: Into<StyledString>,
     {
         self.source = None;
-        self.content.append(content);
+        if current_pass().is_some() {
+            self.content.append_quietly(content.into());
+        } else {
+            self.content.append(content);
+        }
     }
 
     /// Returns the current text in this view.
@@ -1739,6 +1779,21 @@ mod tests {
         view.set_content("own");
         markup.set(String::from("four"));
         assert_eq!(frame(&mut view, size), ["own.."]);
+    }
+
+    #[test]
+    fn live_views_take_shared_values_and_references() {
+        let name = Shared::new(String::from("one"));
+        let upper = name.map(|n| n.to_uppercase());
+        let mut views = [
+            TextView::live(name.clone()),
+            TextView::live(&name),
+            TextView::live(&upper),
+        ];
+        let size = Vec2::new(3, 1);
+        name.set(String::from("two"));
+        let frames: Vec<_> = views.iter_mut().map(|v| frame(v, size)).collect();
+        assert_eq!(frames, [["two"], ["two"], ["TWO"]]);
     }
 
     #[test]

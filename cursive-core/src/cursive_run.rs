@@ -146,13 +146,13 @@ where
     ///
     /// You should call this after [`process_events`][3].
     ///
-    /// [1]: CursiveRunner::run()
-    /// [2]: CursiveRunner::step()
     /// It refreshes the screen if something was received, at the next frame
     /// of [`set_fps`](Cursive::set_fps), or if a
     /// [`Shared`](crate::utils::shared::Shared) value that the views read
     /// changed.
     ///
+    /// [1]: CursiveRunner::run()
+    /// [2]: CursiveRunner::step()
     /// [3]: CursiveRunner::process_events()
     pub fn post_events(&mut self, received_something: bool) {
         let boring = !received_something;
