@@ -27,9 +27,10 @@
 //! # Derived values
 //!
 //! A [`Derived<T>`] is a read-only value computed from others, with [`Shared::map`],
-//! [`Derived::map`], [`map2`](Derived::map2) or [`zip`](Derived::zip). It is computed when read,
-//! and only if a source changed since the last time. Use one when a value is computed once for
-//! several views, or give one to a view that follows it, such as
+//! [`Derived::map`], [`map2`](Derived::map2) or [`zip`](Derived::zip), or given by a closure at
+//! each read, with [`Derived::from_fn`]. A computed value is computed when read, and only if a
+//! source changed since the last time. Use one when a value is computed once for several views,
+//! or give one to a view that follows it, such as
 //! [`TextView::live`](crate::views::TextView::live) or
 //! [`ProgressBar::source`](crate::views::ProgressBar::source):
 //!
@@ -163,7 +164,8 @@
 //!
 //! A derived value is lazy: its function runs when its value is read after a change of its
 //! sources, not when they change. The result is kept until the next one, and shared by all its
-//! clones. Sources hold no reference to the values derived from them: dropping a derived value
+//! clones. A [`from_fn`](Derived::from_fn) value is the exception: its function runs at each
+//! read, and its result is only kept until the read ends. Sources hold no reference to the values derived from them: dropping a derived value
 //! frees it, and since nothing runs when a value changes, changes can't loop.
 //!
 //! Each read checks the sources again, and a value reached through several paths (such as
@@ -196,6 +198,11 @@
 //! waits for the second one. This takes two threads reading these values while the selections
 //! change in this order.
 //!
+//! The function of a [`from_fn`](Derived::from_fn) value can read any value, so it changes the
+//! direction too, and a value derived from it, such as its `map`, stays locked while the
+//! function runs. If the functions of two such values read values derived from each other, two
+//! threads reading them at the same time can wait for each other.
+//!
 //! ## Large values
 //!
 //! A `Shared` is a value, not a queue. A view keeps the value it last read, so a change made with
@@ -208,6 +215,7 @@
 use parking_lot::{Mutex, MutexGuard};
 use std::any::Any;
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -306,7 +314,7 @@ thread_local! {
 }
 
 // Identifies a read of derived values, among all those of the process.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct ReadId(u64);
 
 // A read of a derived value, which reads its sources, and theirs, each under its own lock.
@@ -738,126 +746,119 @@ impl<T: Send + Sync + 'static> Memo<T> {
 /// A value that a function gives at each read: see [`Derived::from_fn`].
 struct FromFn<F> {
     f: F,
-    // Identifies it in `GIVEN`.
-    id: u64,
+    id: FromFnId,
     origin: Origin,
 }
 
-// Counts the `FromFn` values made, to identify them.
-static FROM_FN_COUNT: AtomicU64 = AtomicU64::new(0);
+// Identifies a `FromFn` in `GIVEN`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct FromFnId(u64);
+
+impl FromFnId {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        FromFnId(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
 
 thread_local! {
     // What the functions of `FromFn` values gave during the reads that this thread is in, kept
     // until the outermost one ends. A read in progress on another thread can't change them, and
     // no lock is held while a function runs.
-    static GIVEN: RefCell<Vec<Given>> = const { RefCell::new(Vec::new()) };
+    static GIVEN: RefCell<Given> = const {
+        RefCell::new(Given {
+            results: BTreeMap::new(),
+            running: BTreeSet::new(),
+            is_clearing: false,
+        })
+    };
 }
 
-// What the function of a `FromFn` gave during a read.
+// What the functions of `FromFn` values gave during the reads that a thread is in.
 struct Given {
-    // `FromFn::id`.
-    value: u64,
-    read: ReadId,
-    run: Run,
-}
-
-// A run of the function of a `FromFn`.
-enum Run {
-    // The function is running, or its result is being dropped: reading the value then panics.
-    InProgress,
-    // The `Snapshot<T>` of the result.
-    Done(Box<dyn Any>),
+    // The `Snapshot<T>` that each value gave, by read.
+    results: BTreeMap<(ReadId, FromFnId), Box<dyn Any>>,
+    // The values whose function runs on this thread, or whose result is being dropped: reading
+    // them then panics.
+    running: BTreeSet<FromFnId>,
+    // Whether `clear` is dropping the results: the reads that their destructors make leave the
+    // results to it.
+    is_clearing: bool,
 }
 
 impl Given {
     // The result that `value` gave during `read`, if any.
     //
     // Panics if its function is running on this thread, during any read.
-    fn find<T: 'static>(value: u64, read: ReadId) -> Option<Snapshot<T>> {
+    fn find<T: 'static>(value: FromFnId, read: ReadId) -> Option<Snapshot<T>> {
         GIVEN.with_borrow(|given| {
-            let mut runs = given.iter().filter(|given| given.value == value);
-            runs.find_map(|given| match &given.run {
-                Run::InProgress => {
-                    panic!("a `Derived` value was read by its own function: see `Derived::from_fn`")
-                }
-                Run::Done(snapshot) if given.read == read => snapshot.downcast_ref().cloned(),
-                Run::Done(_) => None,
-            })
+            assert!(
+                !given.running.contains(&value),
+                "a `Derived` value was read by its own function: see `Derived::from_fn`"
+            );
+            let result = given.results.get(&(read, value))?;
+            result.downcast_ref().cloned()
         })
     }
 
-    // Records that the function of `value` runs during `read`, until the result is given.
-    fn start(value: u64, read: ReadId) -> Running {
-        GIVEN.with_borrow_mut(|given| {
-            given.push(Given {
-                value,
-                read,
-                run: Run::InProgress,
-            })
-        });
-        Running { value, read }
+    // Records that the function of `value` runs, until the result is given.
+    fn start(value: FromFnId) -> Running {
+        GIVEN.with_borrow_mut(|given| given.running.insert(value));
+        Running { value }
     }
 
     // Drops the results given during the reads of this thread, one at a time. A destructor may
     // read other values, but reading the value that gave its result panics: otherwise, each
     // read would give a result that reads it again when dropped, forever.
+    //
+    // A read made by a destructor leaves the results to the `clear` that runs it, results of its
+    // own included: dropping them there could drop a result that reads the value being dropped.
     fn clear() {
-        while let Some(given) = Given::pop_result() {
-            let Run::Done(result) = given.run else {
-                continue;
-            };
-            let _dropping = Given::start(given.value, given.read);
+        // Stops clearing, even if a destructor panics: the other results are dropped at the end
+        // of the next outermost read.
+        struct Stop;
+
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                // Fails only while the thread exits.
+                let _ = GIVEN.try_with(|given| given.borrow_mut().is_clearing = false);
+            }
+        }
+
+        // Fails only while the thread exits.
+        let is_clearing =
+            GIVEN.try_with(|given| std::mem::replace(&mut given.borrow_mut().is_clearing, true));
+        if is_clearing != Ok(false) {
+            return;
+        }
+        let _stop = Stop;
+        while let Some(((_, value), result)) =
+            GIVEN.with_borrow_mut(|given| given.results.pop_last())
+        {
+            let _dropping = Given::start(value);
             drop(result);
         }
-    }
-
-    // Removes the last result given, leaving the runs in progress: a read made by a destructor
-    // that `clear` runs ends while the result is being dropped.
-    fn pop_result() -> Option<Given> {
-        // Fails only while the thread exits.
-        GIVEN
-            .try_with(|given| {
-                let mut given = given.borrow_mut();
-                let last = given
-                    .iter()
-                    .rposition(|given| matches!(given.run, Run::Done(_)))?;
-                Some(given.remove(last))
-            })
-            .ok()
-            .flatten()
     }
 }
 
 // A function of a `FromFn` running: if it panics, the value can be read again.
 struct Running {
-    value: u64,
-    read: ReadId,
+    value: FromFnId,
 }
 
 impl Running {
-    fn finish<T: 'static>(self, snapshot: Snapshot<T>) {
+    // Records `snapshot` as what the function gave during `read`.
+    fn finish<T: 'static>(self, read: ReadId, snapshot: Snapshot<T>) {
         GIVEN.with_borrow_mut(|given| {
-            if let Some(given) = given.iter_mut().rev().find(|given| self.is_for(given)) {
-                given.run = Run::Done(Box::new(snapshot));
-            }
+            given.results.insert((read, self.value), Box::new(snapshot));
         });
-        std::mem::forget(self);
-    }
-
-    fn is_for(&self, given: &Given) -> bool {
-        given.value == self.value && given.read == self.read && matches!(given.run, Run::InProgress)
     }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         // Fails only while the thread exits.
-        let _ = GIVEN.try_with(|given| {
-            let mut given = given.borrow_mut();
-            if let Some(i) = given.iter().rposition(|given| self.is_for(given)) {
-                given.remove(i);
-            }
-        });
+        let _ = GIVEN.try_with(|given| given.borrow_mut().running.remove(&self.value));
     }
 }
 
@@ -876,12 +877,12 @@ where
         if let Some(snapshot) = Given::find(self.id, read.id) {
             return snapshot;
         }
-        let running = Given::start(self.id, read.id);
+        let running = Given::start(self.id);
         let snapshot = Snapshot {
             value: Arc::new((self.f)()),
             version: Version::new(),
         };
-        running.finish(snapshot.clone());
+        running.finish(read.id, snapshot.clone());
         snapshot
     }
 }
@@ -1866,7 +1867,8 @@ where
 /// A read-only value that views can follow: computed from other values, or a read-only handle
 /// on a [`Shared`] one.
 ///
-/// Cloning it gives another handle to the same value, sharing the computed result.
+/// Cloning it gives another handle to the same value, sharing the computed result, except for a
+/// [`from_fn`](Self::from_fn) value, whose function runs at each read.
 ///
 /// # Conversions
 ///
@@ -2102,9 +2104,11 @@ impl<T: Send + Sync + 'static> Derived<T> {
     /// `f` runs once per read of the result, or of a value derived from it, including for
     /// [`version`](Self::version): a read reaching it through several paths sees one result. A
     /// read made in `f`, or on another thread, is a read of its own. The result is dropped when
-    /// the read ends, unless what reads it keeps it. Each run gives a new version, even if the
-    /// result is equal to the previous one: use [`dedup`](Self::dedup) to keep the version of
-    /// an equal result.
+    /// the outermost read on its thread ends, unless what reads it keeps it: a result read in the
+    /// function of another `from_fn` value lives until the read that runs that function ends,
+    /// even if the function drops it. Each run gives a new version, even if the result is equal
+    /// to the previous one: use [`dedup`](Self::dedup) to keep the version of an equal result.
+    ///
     /// A closure converts into the same value: views that take an `Into<Derived<T>>`, such as
     /// [`TextView::live`](crate::views::TextView::live), take a closure as well.
     ///
@@ -2114,6 +2118,10 @@ impl<T: Send + Sync + 'static> Derived<T> {
     /// event, or at each frame with [`Cursive::set_fps`](crate::Cursive::set_fps).
     ///
     /// `f` must be fast: views read the result while laying out or drawing, on the UI thread.
+    ///
+    /// A value derived from the result, such as its [`map`](Self::map), stays locked while `f`
+    /// runs. If the functions of two `from_fn` values read values derived from each other, two
+    /// threads reading them at the same time can wait for each other: see [Locks](self#locks).
     ///
     /// # Panics
     ///
@@ -2146,7 +2154,7 @@ impl<T: Send + Sync + 'static> Derived<T> {
         Derived {
             node: Arc::new(FromFn {
                 f,
-                id: FROM_FN_COUNT.fetch_add(1, Ordering::Relaxed),
+                id: FromFnId::new(),
                 origin: Origin::current(),
             }),
         }
@@ -4002,6 +4010,42 @@ mod tests {
             done.send(read.is_err()).unwrap();
         });
         assert_eq!(finished.recv_timeout(THREAD_TIMEOUT), Ok(true));
+    }
+
+    #[test]
+    fn a_result_can_read_a_function_value_whose_result_was_dropped_first() {
+        // Runs its function when dropped.
+        struct OnDrop(Box<dyn Fn() + Send + Sync>);
+
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                (self.0)();
+            }
+        }
+
+        let slot: Slot<OnDrop> = Arc::default();
+        let second = Derived::from_fn({
+            let slot = Arc::clone(&slot);
+            move || {
+                let slot = Arc::clone(&slot);
+                OnDrop(Box::new(move || {
+                    if let Some(first) = slot.lock().clone() {
+                        first.get();
+                    }
+                }))
+            }
+        });
+        let other = Shared::new(0).map(|v| *v);
+        // Made last, and read last: the read drops its result first, and its destructor's read
+        // of `other` ends while it is being dropped.
+        let first = Derived::from_fn(move || {
+            let other = other.clone();
+            OnDrop(Box::new(move || drop(other.get())))
+        });
+        *slot.lock() = Some(first.clone());
+        let both = second.map2(&first, |_, _| ());
+        both.get();
+        slot.lock().take();
     }
 
     #[test]

@@ -1226,6 +1226,9 @@ impl TabView {
         S: Into<Derived<C>>,
         C: Into<StyledString> + Clone + Send + Sync + 'static,
     {
+        if index >= self.len() {
+            return;
+        }
         // Before locking: the conversion may use the tabs.
         let source = Self::source(title);
         let mut shared = self.shared.lock();
@@ -5560,6 +5563,24 @@ mod live_title_tests {
                 .recv_timeout(std::time::Duration::from_secs(10))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn a_title_source_for_a_missing_tab_is_not_converted() {
+        // Counts its conversions.
+        struct Title(Arc<AtomicUsize>);
+
+        impl From<Title> for Derived<String> {
+            fn from(title: Title) -> Self {
+                title.0.fetch_add(1, Ordering::Relaxed);
+                Derived::from_fn(|| String::from("title"))
+            }
+        }
+
+        let conversions = Arc::new(AtomicUsize::new(0));
+        let mut tabs = TabView::new().tab("Tab", text());
+        tabs.set_title_source(1, Title(Arc::clone(&conversions)));
+        assert_eq!(conversions.load(Ordering::Relaxed), 0);
     }
 
     // A text counting its copies.

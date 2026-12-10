@@ -121,16 +121,14 @@ impl Gauge {
     ///
     /// The value is read once each time the gauge is drawn. A closure then
     /// runs on the UI thread, so it must be fast: read an atomic or a lock,
-    /// but don't wait for anything. A change of a `Shared` value that it reads,
-    /// or that the `Derived` value comes from, refreshes the screen. Other
-    /// changes show at the next refresh.
+    /// but don't wait for anything.
     ///
     /// A gauge has a fixed size, so the layout does not depend on the value:
     /// it is not read when computing the layout.
     ///
     /// The screen is drawn after events and callbacks, when a
-    /// [`Shared`](crate::utils::shared::Shared) value read by the closure
-    /// changes, and every frame when
+    /// [`Shared`](crate::utils::shared::Shared) value that the closure reads
+    /// (or that the `Derived` value comes from) changes, and every frame when
     /// [`Cursive::set_fps`](crate::Cursive::set_fps) is set: set it if the
     /// closure reads other state that can change without any event, such as
     /// an atomic.

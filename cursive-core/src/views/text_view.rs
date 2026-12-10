@@ -251,8 +251,8 @@ struct Source {
 
 // The text of a live view, of any type that converts into a `StyledString`.
 trait LiveText: Send + Sync {
-    // Reads the text, and converts it unless its version is `shown`.
-    fn read(&self, shown: Option<Version>) -> Reading;
+    // Reads the text, and converts it unless `is_shown` says that the view shows its version.
+    fn read(&self, is_shown: &dyn Fn(Version) -> bool) -> Reading;
 }
 
 // What a read of a live text gave.
@@ -269,10 +269,10 @@ impl<C> LiveText for Derived<C>
 where
     C: Into<StyledString> + Clone + Send + Sync + 'static,
 {
-    fn read(&self, shown: Option<Version>) -> Reading {
+    fn read(&self, is_shown: &dyn Fn(Version) -> bool) -> Reading {
         let snapshot = self.snapshot();
         let version = snapshot.version();
-        if shown == Some(version) {
+        if is_shown(version) {
             return Reading::Shown;
         }
         // Moved out when nothing else holds it, such as the result of a closure.
@@ -554,15 +554,18 @@ impl TextView {
             state.published
         };
 
-        // Unless the content changed since, through a shared handle. Not a read of the content:
-        // the view would be a reader that its own write leaves out of date, and the screen would
-        // be laid out again.
-        let content = self.content.untracked_version();
-        let shown = published
-            .filter(|published| published.content == content)
-            .map(|published| published.source);
         // Unlocked: the source may run a closure, which may use this view.
-        let Reading::New { version, text } = source.text.read(shown) else {
+        let reading = source.text.read(&|version| {
+            published.is_some_and(|published| {
+                published.source == version
+                    // Unless the content changed since, through a shared handle: checked once the
+                    // source is read, which may change it. Not a read of the content, which would
+                    // make the view a reader that its own write leaves out of date, and the
+                    // screen would be laid out again.
+                    && published.content == self.content.untracked_version()
+            })
+        });
+        let Reading::New { version, text } = reading else {
             return;
         };
         let content = self.content.publish(Arc::new(text));
@@ -1895,6 +1898,39 @@ mod tests {
 
         view.get_shared_content().set_content("other");
         assert_eq!(frame(&mut view, size), ["ONE.."]);
+    }
+
+    #[test]
+    fn a_change_made_through_a_handle_while_the_source_is_read_is_overwritten() {
+        use crate::utils::shared::Source;
+
+        // Keeps its version, and changes the content of the view at each read, as another
+        // thread could while the view reads it.
+        struct WritesContent {
+            content: TextContent,
+            version: Version,
+        }
+
+        impl Source<String> for WritesContent {
+            fn version(&self) -> Version {
+                self.version
+            }
+
+            fn snapshot(&self) -> Snapshot<String> {
+                self.content.set_content("other");
+                Snapshot::new(Arc::new(String::from("live")), self.version)
+            }
+        }
+
+        let content = TextContent::new("");
+        let source = Derived::from_source(WritesContent {
+            content: content.clone(),
+            version: Version::new(),
+        });
+        let mut view = TextView::new_with_content(content).source(source);
+        let size = Vec2::new(5, 1);
+        assert_eq!(frame(&mut view, size), ["live."]);
+        assert_eq!(frame(&mut view, size), ["live."]);
     }
 
     #[test]
