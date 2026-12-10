@@ -15,6 +15,15 @@
 - `EditView::shared_content` and `set_shared_content` share the content of an `EditView` with a
   `Shared<String>`: typing changes it, and changes made to it elsewhere show in the view. Add a
   `markup_preview` example.
+- `Shared::set_if_changed` and `update_if_changed` skip changes that keep the value, and return an
+  `Edit`. `Derived::dedupe` keeps its version when its value changes to an equal one, so that the
+  values derived from it don't compute again.
+- `Derived::zip` combines a tuple of values, and `Derived::zip_all` a list of them.
+  `Derived::switch` (and `Shared::switch`) follows a value selected by another, such as the item
+  selected in a list.
+- Other crates can write sources that derived values follow, such as an adapter to a channel: the
+  `Source` trait, `Derived::from_source`, `Version::new`, `Snapshot::new`, and `Shared::waker` for
+  sources that learn about their changes through a `Waker`.
 - `SliderView` no longer has to be drawn one cell per step: `SliderView::length` takes a
   `SizeConstraint` (`Fixed(n)`, `Full`...), and spreads the steps evenly over the cells. With more
   steps than cells, the arrow keys still move one step at a time and a click picks the closest
