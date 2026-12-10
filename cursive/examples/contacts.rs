@@ -1,6 +1,7 @@
 use cursive::traits::*;
 use cursive::utils::shared::Shared;
 use cursive::views::{Dialog, EditView, LinearLayout, SelectView, TextView};
+use std::sync::Arc;
 use std::time::Duration;
 
 // This example shows a directory of 20000 contacts: a search box filters them, a button changes
@@ -9,6 +10,9 @@ use std::time::Duration;
 // The list follows a value computed from the contacts, the search and the order. Each contact
 // has an id: whatever the list does (filtering, sorting, contacts added above), the selected
 // contact stays selected.
+//
+// Contacts are shared (`Arc<Contact>`): searching, sorting and rebuilding the list copy pointers
+// rather than names.
 
 const CONTACTS: u32 = 20_000;
 const FIRST_NAMES: [&str; 8] = [
@@ -17,16 +21,15 @@ const FIRST_NAMES: [&str; 8] = [
 const LAST_NAMES: [&str; 5] = ["Hopper", "Knuth", "Liskov", "Ritchie", "Wirth"];
 const CITIES: [&str; 4] = ["Lyon", "Osaka", "Quito", "Tromsø"];
 
-#[derive(Clone)]
 struct Contact {
     id: u32,
     name: String,
     city: &'static str,
 }
 
-fn contact(id: u32) -> Contact {
+fn contact(id: u32) -> Arc<Contact> {
     let i = id as usize;
-    Contact {
+    Arc::new(Contact {
         id,
         name: format!(
             "{} {} {id}",
@@ -34,7 +37,7 @@ fn contact(id: u32) -> Contact {
             LAST_NAMES[i / FIRST_NAMES.len() % LAST_NAMES.len()]
         ),
         city: CITIES[i % CITIES.len()],
-    }
+    })
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -44,7 +47,7 @@ enum Order {
 }
 
 // The contacts whose name contains `query`.
-fn search(contacts: &[Contact], query: &str) -> Vec<Contact> {
+fn search(contacts: &[Arc<Contact>], query: &str) -> Vec<Arc<Contact>> {
     let query = query.to_lowercase();
     contacts
         .iter()
@@ -53,7 +56,7 @@ fn search(contacts: &[Contact], query: &str) -> Vec<Contact> {
         .collect()
 }
 
-fn sorted(contacts: &[Contact], order: Order) -> Vec<Contact> {
+fn sorted(contacts: &[Arc<Contact>], order: Order) -> Vec<Arc<Contact>> {
     let mut sorted = contacts.to_vec();
     match order {
         Order::ByName => sorted.sort_by(|a, b| a.name.cmp(&b.name)),
@@ -78,7 +81,7 @@ fn main() {
 
     let list = SelectView::new()
         .items_source(&found, |c| c.id, |c| c.name.clone())
-        .on_submit(|siv, c: &Contact| {
+        .on_submit(|siv, c: &Arc<Contact>| {
             siv.add_layer(Dialog::info(format!(
                 "{}\n\nId: {}\nCity: {}",
                 c.name, c.id, c.city
