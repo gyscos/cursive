@@ -20,6 +20,17 @@
   value: typing changes it, and changes made to it elsewhere show in the view. They take a
   `utils::shared::Writable<String>`: a `Shared<String>`, or a part of a larger value from
   `Shared::lens(get, set)`. Add a `markup_preview` example.
+- `Checkbox::shared_checked`, `SliderView::shared_value` (in the units of its range), and
+  `SelectView::shared_selection` and `RadioGroup::shared_selection` (the value of the selected
+  item) share the state of these views with a value, like `EditView::shared_content`, with
+  `set_shared_*` and `get_shared_*` variants, and `clear_shared_selection`. Add a `signup_form`
+  example.
+- Add `BoundView` and `view::Bindable::bound(value, |view, value| ..)`, which make any property
+  of a view follow a value: the function runs with the new value before the view is measured.
+  Callbacks such as `on_change` don't run for these changes.
+- Add `Cursive::observe(value, |siv, value| ..)`, which runs code on the UI thread after a value
+  changes, at most once per poll of the event loop, and `Cursive::remove_observer`.
+- `SelectView::insert_item` into an empty list selects the new item.
 - `SliderView` no longer has to be drawn one cell per step: `SliderView::length` takes a
   `SizeConstraint` (`Fixed(n)`, `Full`...), and spreads the steps evenly over the cells. With more
   steps than cells, the arrow keys still move one step at a time and a click picks the closest
