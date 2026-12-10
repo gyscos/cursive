@@ -1,4 +1,3 @@
-use crate::utils::shared::Derived;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -35,14 +34,5 @@ impl Counter {
     /// Increase the current progress by `ticks`.
     pub fn tick(&self, ticks: usize) {
         self.0.fetch_add(ticks, Ordering::Relaxed);
-    }
-}
-
-/// Follows the counter, read at each read of the result like with [`Derived::from_fn`].
-///
-/// As for the counter itself, a change doesn't refresh the screen.
-impl From<Counter> for Derived<usize> {
-    fn from(counter: Counter) -> Self {
-        Derived::from_fn(move || counter.get())
     }
 }

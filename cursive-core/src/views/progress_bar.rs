@@ -329,10 +329,9 @@ impl ProgressBar {
     /// `Derived` value comes from) refreshes the screen, even without
     /// [`Cursive::set_fps`](crate::Cursive::set_fps).
     ///
-    /// A `Counter` converts too, but is then only read:
-    /// [`set_value`](Self::set_value) and [`start`](Self::start) stop
-    /// following it. To drive the bar with a counter, give it to
-    /// [`with_value`](Self::with_value).
+    /// To drive the bar with a [`Counter`], give it to
+    /// [`with_value`](Self::with_value) instead: [`start`](Self::start)
+    /// then counts on it.
     ///
     /// # Examples
     ///
@@ -1249,27 +1248,17 @@ mod tests {
     }
 
     #[test]
-    fn follows_a_closure_or_a_counter() {
+    fn follows_a_closure() {
         let count = Arc::new(AtomicUsize::new(10));
         let closure = bar(0, BarStyle::Solid).source({
             let count = Arc::clone(&count);
             move || count.load(Ordering::Relaxed)
         });
-        let counter = Counter::new(30);
-        let mut following = bar(0, BarStyle::Solid).source(counter.clone());
         let with_counter = |value| render(&bar(value, BarStyle::Solid), 20);
         assert_eq!(render(&closure, 20), with_counter(10));
-        assert_eq!(render(&following, 20), with_counter(30));
 
         count.store(20, Ordering::Relaxed);
-        counter.set(40);
         assert_eq!(render(&closure, 20), with_counter(20));
-        assert_eq!(render(&following, 20), with_counter(40));
-
-        // A counter given as a source is only read.
-        following.set_value(5);
-        assert_eq!(counter.get(), 40);
-        assert_eq!(render(&following, 20), with_counter(5));
     }
 
     #[test]

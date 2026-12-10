@@ -244,10 +244,41 @@ pub struct TextView {
 
 // Where the content of a live `TextView` comes from.
 struct Source {
-    // Read at most once per layout pass. Deduped: an equal text keeps its version, and isn't
-    // published again.
-    text: Derived<StyledString>,
+    // Read at most once per layout pass, with no lock held.
+    text: Box<dyn LiveText>,
     state: Mutex<SourceState>,
+}
+
+// The text of a live view, of any type that converts into a `StyledString`.
+trait LiveText: Send + Sync {
+    // Reads the text, and converts it unless its version is `shown`.
+    fn read(&self, shown: Option<Version>) -> Reading;
+}
+
+// What a read of a live text gave.
+enum Reading {
+    // The text still has the version that the view shows.
+    Shown,
+    New {
+        version: Version,
+        text: StyledString,
+    },
+}
+
+impl<C> LiveText for Derived<C>
+where
+    C: Into<StyledString> + Clone + Send + Sync + 'static,
+{
+    fn read(&self, shown: Option<Version>) -> Reading {
+        let snapshot = self.snapshot();
+        let version = snapshot.version();
+        if shown == Some(version) {
+            return Reading::Shown;
+        }
+        // Moved out when nothing else holds it, such as the result of a closure.
+        let text = Arc::unwrap_or_clone(snapshot.into_value()).into();
+        Reading::New { version, text }
+    }
 }
 
 #[derive(Default)]
@@ -273,7 +304,7 @@ impl Source {
         C: Into<StyledString> + Clone + Send + Sync + 'static,
     {
         Source {
-            text: source.into().map(|text: &C| text.clone().into()).dedup(),
+            text: Box::new(source.into()),
             state: Mutex::new(SourceState::default()),
         }
     }
@@ -396,9 +427,10 @@ impl TextView {
     /// * It must not call back into [`Cursive`](crate::Cursive).
     /// * Locking a mutex that the UI thread already holds will deadlock.
     ///
-    /// The function of a `Derived` value only runs again after a change, and
-    /// only for the first view that reads it. Each view then copies the result
-    /// into its own text.
+    /// A closure, or a [`Derived::from_fn`] value, runs at each read, once
+    /// for each view that follows it. The function of a [`map`](Derived::map)
+    /// only runs again after a change, and only for the first view that reads
+    /// it. Each view then copies the result into its own text.
     ///
     /// # Changing the content by other means
     ///
@@ -513,26 +545,30 @@ impl TextView {
         };
 
         let pass = current_pass();
-        let mut state = source.state.lock();
-        if pass.is_some() && state.read_in == pass {
-            return;
-        }
-        state.read_in = pass;
+        let published = {
+            let mut state = source.state.lock();
+            if pass.is_some() && state.read_in == pass {
+                return;
+            }
+            state.read_in = pass;
+            state.published
+        };
 
-        let snapshot = source.text.snapshot();
-        // The content isn't read before it is written: that would make this view a reader that
-        // the write leaves out of date, and the screen would be laid out again.
-        let is_published = state.published.is_some_and(|published| {
-            published.source == snapshot.version()
-                // Unless the content changed since, through a shared handle.
-                && published.content == self.content.untracked_version()
-        });
-        if is_published {
+        // Unless the content changed since, through a shared handle. Not a read of the content:
+        // the view would be a reader that its own write leaves out of date, and the screen would
+        // be laid out again.
+        let content = self.content.untracked_version();
+        let shown = published
+            .filter(|published| published.content == content)
+            .map(|published| published.source);
+        // Unlocked: the source may run a closure, which may use this view.
+        let Reading::New { version, text } = source.text.read(shown) else {
             return;
-        }
-        state.published = Some(Published {
-            source: snapshot.version(),
-            content: self.content.publish(snapshot.into_value()),
+        };
+        let content = self.content.publish(Arc::new(text));
+        source.state.lock().published = Some(Published {
+            source: version,
+            content,
         });
     }
 
@@ -1947,5 +1983,81 @@ mod tests {
         content.with_content(|text| *text = StyledString::plain("other\nlonger"));
         view.update_snapshot();
         assert_eq!(view.rows_width, None);
+    }
+
+    #[test]
+    fn live_views_sharing_a_content_settle_on_the_same_text() {
+        let content = TextContent::new("");
+        let views = [(); 2].map(|()| TextView::new_with_content(content.clone()).source(|| "same"));
+        let keys = || in_layout_pass(|| views.each_ref().map(View::layout_key));
+        let first = keys();
+        assert_eq!(keys(), first);
+    }
+
+    #[test]
+    fn a_live_closure_can_ask_for_the_layout_key_of_its_view() {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let view = Arc::new_cyclic(|view: &std::sync::Weak<TextView>| {
+                let view = view.clone();
+                TextView::live(move || {
+                    if let Some(view) = view.upgrade() {
+                        view.layout_key();
+                    }
+                    "text"
+                })
+            });
+            in_layout_pass(|| view.layout_key());
+            done.send(()).unwrap();
+        });
+        assert!(
+            finished
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .is_ok()
+        );
+    }
+
+    // A text whose conversion reads a `Shared` value.
+    #[derive(Clone)]
+    struct Greeting(crate::utils::shared::Shared<String>);
+
+    impl From<Greeting> for StyledString {
+        fn from(greeting: Greeting) -> Self {
+            StyledString::plain(format!("{}!", greeting.0.get()))
+        }
+    }
+
+    #[test]
+    fn a_live_text_can_read_shared_values_when_converted() {
+        let name = crate::utils::shared::Shared::new(String::from("Al"));
+        let mut view = TextView::live(move || Greeting(name.clone()));
+        assert_eq!(frame(&mut view, Vec2::new(3, 1)), ["Al!"]);
+    }
+
+    // A text counting its copies.
+    struct CountsCopies(Arc<AtomicUsize>);
+
+    impl Clone for CountsCopies {
+        fn clone(&self) -> Self {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            CountsCopies(Arc::clone(&self.0))
+        }
+    }
+
+    impl From<CountsCopies> for StyledString {
+        fn from(_: CountsCopies) -> Self {
+            StyledString::plain("text")
+        }
+    }
+
+    #[test]
+    fn a_live_text_from_a_closure_is_not_copied() {
+        let copies = Arc::new(AtomicUsize::new(0));
+        let mut view = TextView::live({
+            let copies = Arc::clone(&copies);
+            move || CountsCopies(Arc::clone(&copies))
+        });
+        assert_eq!(frame(&mut view, Vec2::new(4, 1)), ["text"]);
+        assert_eq!(copies.load(Ordering::Relaxed), 0);
     }
 }

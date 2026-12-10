@@ -122,8 +122,8 @@ impl Area {
 
 type ChangeCallback = dyn Fn(&mut Cursive, usize) + Send + Sync;
 
-// The title of a live tab. In an `Arc`, to tell whether a tab still has the same source.
-type TitleSource = Derived<StyledString>;
+// Reads the title of a live tab. In an `Arc`, to tell whether a tab still has the same source.
+type TitleSource = dyn Fn() -> StyledString + Send + Sync;
 
 type TitleFormat = dyn Fn(&StyledString, TabState) -> StyledString + Send + Sync;
 
@@ -323,7 +323,7 @@ fn refresh_live(shared: &Mutex<Shared>) {
             .collect()
     };
 
-    let texts: Vec<Arc<StyledString>> = jobs.iter().map(|(_, source)| source.get()).collect();
+    let texts: Vec<StyledString> = jobs.iter().map(|(_, source)| source()).collect();
 
     let mut shared = shared.lock();
     let mut changed = false;
@@ -335,8 +335,8 @@ fn refresh_live(shared: &Mutex<Shared>) {
             .and_then(Option::as_ref)
             .is_some_and(|current| Arc::ptr_eq(current, &source));
         // Equal text is not a change: no bar needs to measure again.
-        if current && shared.titles[i] != *text {
-            shared.titles[i] = Arc::unwrap_or_clone(text);
+        if current && shared.titles[i] != text {
+            shared.titles[i] = text;
             changed = true;
         }
     }
@@ -997,7 +997,10 @@ impl TabView {
         S: Into<Derived<C>>,
         C: Into<StyledString> + Clone + Send + Sync + 'static,
     {
-        Arc::new(title.into().map(|title: &C| title.clone().into()))
+        let title = title.into();
+        // Converted outside of any derived function, so that the conversion can read values.
+        // Moved out when nothing else holds it, such as the result of a closure.
+        Arc::new(move || Arc::unwrap_or_clone(title.get()).into())
     }
 
     fn insert_entry(
@@ -1223,11 +1226,13 @@ impl TabView {
         S: Into<Derived<C>>,
         C: Into<StyledString> + Clone + Send + Sync + 'static,
     {
+        // Before locking: the conversion may use the tabs.
+        let source = Self::source(title);
         let mut shared = self.shared.lock();
         let Some(slot) = shared.sources.get_mut(index) else {
             return;
         };
-        if slot.replace(Self::source(title)).is_none() {
+        if slot.replace(source).is_none() {
             shared.live_count += 1;
         }
         // Even within the current pass: this source was never read.
@@ -5511,6 +5516,81 @@ mod live_title_tests {
         });
         assert_eq!(calls(&total), 1);
         assert_eq!(calls(&free), 1);
+    }
+
+    // A title whose conversion reads a `Shared` value.
+    #[derive(Clone)]
+    struct Greeting(crate::utils::shared::Shared<String>);
+
+    impl From<Greeting> for StyledString {
+        fn from(greeting: Greeting) -> Self {
+            StyledString::plain(format!("{}!", greeting.0.get()))
+        }
+    }
+
+    #[test]
+    fn a_live_title_can_read_shared_values_when_converted() {
+        let name = crate::utils::shared::Shared::new(String::from("Al"));
+        let mut tabs = TabView::new().tab_live(move || Greeting(name.clone()), text());
+        tabs.layout(Vec2::new(20, 3));
+        assert_eq!(tabs.shared.lock().titles[0].source(), "Al!");
+    }
+
+    // A title source that reads the layout key of a bar when converted.
+    struct MeasuringTitle(TabBar);
+
+    impl From<MeasuringTitle> for Derived<String> {
+        fn from(title: MeasuringTitle) -> Self {
+            title.0.layout_key();
+            Derived::from_fn(|| String::from("title"))
+        }
+    }
+
+    #[test]
+    fn a_title_source_is_converted_before_locking_the_tabs() {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut tabs = TabView::new().tab("Tab", text());
+            let bar = tabs.detached_bar();
+            tabs.set_title_source(0, MeasuringTitle(bar));
+            done.send(()).unwrap();
+        });
+        assert!(
+            finished
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .is_ok()
+        );
+    }
+
+    // A text counting its copies.
+    struct CountsCopies(Arc<AtomicUsize>);
+
+    impl Clone for CountsCopies {
+        fn clone(&self) -> Self {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            CountsCopies(Arc::clone(&self.0))
+        }
+    }
+
+    impl From<CountsCopies> for StyledString {
+        fn from(_: CountsCopies) -> Self {
+            StyledString::plain("text")
+        }
+    }
+
+    #[test]
+    fn a_live_title_from_a_closure_is_not_copied() {
+        let copies = Arc::new(AtomicUsize::new(0));
+        let mut tabs = TabView::new().tab_live(
+            {
+                let copies = Arc::clone(&copies);
+                move || CountsCopies(Arc::clone(&copies))
+            },
+            text(),
+        );
+        tabs.layout(Vec2::new(20, 3));
+        assert_eq!(tabs.shared.lock().titles[0].source(), "text");
+        assert_eq!(copies.load(Ordering::Relaxed), 0);
     }
 }
 
