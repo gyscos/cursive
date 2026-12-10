@@ -52,13 +52,13 @@ pub struct ScrollView<V> {
 // Where a `ScrollView` showed the important area of its content when the content changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NotedRow {
-    // Out of view, or on a view without rows: the offset stays.
+    // Out of view, or on a view without a visible cell: the offset stays.
     OutOfView,
     // The row of the view that showed the top of the area.
     At(usize),
 }
 
-// A row noted for the next layout.
+// A row noted for the next layout that shows the content, at least one cell of it.
 struct Note {
     row: NotedRow,
     // The important area after the content was last measured, if it was. Another area at the
@@ -439,12 +439,11 @@ impl<V: View> ScrollView<V> {
             return;
         };
         let area = self.important_area_now();
-        // At least one row tall, even when the view has none.
+        // At least one cell, even when the view shows none.
         let viewport = self.core.content_viewport();
-        let has_rows = self.core.last_available_size().y > 0;
         // Only the top row counts: an area that starts above the view isn't kept in place.
         let row = if area == shown
-            && has_rows
+            && self.shows_content()
             && (viewport.top()..=viewport.bottom()).contains(&area.top())
         {
             NotedRow::At(area.top() - viewport.top())
@@ -460,12 +459,22 @@ impl<V: View> ScrollView<V> {
     // Forgets the noted row if the application moved the important area since the content was
     // measured.
     fn check_note(&mut self) {
-        let area = self.important_area_now();
-        if let Some(note) = &mut self.note
-            && note.measured_area.is_some_and(|measured| measured != area)
-        {
+        let Some(measured) = self.note.as_ref().and_then(|note| note.measured_area) else {
+            return;
+        };
+        if measured == self.important_area_now() {
+            return;
+        }
+        if let Some(note) = &mut self.note {
             note.row = NotedRow::OutOfView;
         }
+    }
+
+    // Whether the last layout left at least one cell for the content: a scrollbar can take the
+    // whole width, and a view can shrink to no rows with its content (an empty list).
+    fn shows_content(&self) -> bool {
+        let available = self.core.last_available_size();
+        available.x > 0 && available.y > 0
     }
 
     fn important_area_now(&self) -> Rect {
@@ -538,15 +547,28 @@ where
             |s, si| s.inner.layout(si),
             |s, c| s.inner.required_size(c),
         );
-        if let Some(Note {
-            row: NotedRow::At(screen_row),
-            ..
-        }) = self.note.take()
-        {
-            // Keep it on the same row of the screen, which the view may have lost.
-            let last_row = self.core.last_available_size().y.saturating_sub(1);
-            let top = self.important_area_now().top();
-            self.core.show_row_at(top, screen_row.min(last_row));
+        match self.note.take() {
+            // Nothing shows (a list that is empty for now): keep the row for when it does.
+            Some(note) if !self.shows_content() => {
+                self.note = Some(Note {
+                    measured_area: Some(self.important_area_now()),
+                    ..note
+                });
+            }
+            Some(Note {
+                row: NotedRow::At(screen_row),
+                ..
+            }) => {
+                // Keep it on the same row of the screen, which the view may have lost.
+                let last_row = self.core.last_available_size().y.saturating_sub(1);
+                let top = self.important_area_now().top();
+                self.core.show_row_at(top, screen_row.min(last_row));
+            }
+            Some(Note {
+                row: NotedRow::OutOfView,
+                ..
+            })
+            | None => (),
         }
         if self.scroll_anchor == ScrollAnchor::ImportantArea {
             self.shown_area = Some(self.important_area_now());
@@ -562,6 +584,7 @@ where
         // eprintln!("Top constraint: {constraint:?}");
         let inner_changed = self.inner_changed();
         if self.scroll_anchor == ScrollAnchor::ImportantArea {
+            self.check_note();
             self.note_row(inner_changed);
         }
         let size = scroll::required_size(self, constraint, inner_changed, |s, c| {
@@ -688,6 +711,7 @@ mod tests {
     use crate::event::{Key, MouseEvent};
     use crate::utils::shared::Shared;
     use crate::view::{Finder, Nameable, Resizable, Scrollable};
+    use crate::views::NamedView;
     use crate::views::{Button, LinearLayout, SelectView, TextContent, TextView};
 
     const SIZE: Vec2 = Vec2::new(20, 10);
@@ -800,6 +824,111 @@ mod tests {
         list.set((0..30).rev().collect());
         view.required_size(SIZE);
         view.get_inner_mut().set_selection(25);
+        view.layout(SIZE);
+        assert_eq!(view.content_viewport().top(), 0);
+    }
+
+    #[test]
+    fn a_selection_moved_between_two_measures_keeps_the_offset() {
+        let list = Shared::new((0..30).collect::<Vec<u32>>());
+        let mut view = anchored(select(&list));
+        view.layout(SIZE);
+
+        list.set((0..30).rev().collect());
+        view.required_size(SIZE);
+        view.get_inner_mut().set_selection(25);
+        // Measured again before the layout.
+        view.required_size(SIZE);
+        view.layout(SIZE);
+        assert_eq!(view.content_viewport().top(), 0);
+    }
+
+    #[test]
+    fn content_replaced_between_two_measures_keeps_the_offset() {
+        let list = Shared::new((0..30).collect::<Vec<u32>>());
+        let mut view = anchored(select(&list));
+        view.layout(SIZE);
+
+        list.set((0..30).rev().collect());
+        view.required_size(SIZE);
+        let other = Shared::new((0..30).collect::<Vec<u32>>());
+        *view.get_inner_mut() = select(&other).selected(25);
+        view.required_size(SIZE);
+        view.layout(SIZE);
+        assert_eq!(view.content_viewport().top(), 0);
+    }
+
+    #[test]
+    fn a_selection_that_comes_back_after_an_empty_list_keeps_its_row() {
+        let list = Shared::new((0..30).collect::<Vec<u32>>());
+        let mut view = anchored(select(&list).selected(20));
+        view.layout(SIZE);
+        view.scroll_to_important_area();
+        let before = view.content_viewport().top();
+
+        // A search that briefly matches nothing, measured then laid out as parents do.
+        list.set(vec![]);
+        view.required_size(SIZE);
+        view.layout(SIZE);
+        list.set((0..30).collect());
+        view.required_size(SIZE);
+        view.layout(SIZE);
+        assert_eq!(view.content_viewport().top(), before);
+        assert_eq!(view.get_inner().selected_id(), Some(20));
+    }
+
+    #[test]
+    fn a_search_that_matches_nothing_then_everything_keeps_the_selected_row() {
+        // As in the `contacts` example: a fixed-size list of the rows matching a query.
+        let rows = Shared::new((0..30).collect::<Vec<u32>>());
+        let query = Shared::new(String::new());
+        let found = rows.map2(&query, |rows, query| {
+            rows.iter()
+                .copied()
+                .filter(|id| id.to_string().contains(query.as_str()))
+                .collect::<Vec<u32>>()
+        });
+        let list = SelectView::new()
+            .items_source(found, |id| *id, |id| format!("row {id}"))
+            .selected(20)
+            .with_name("list");
+        let mut view = LinearLayout::vertical()
+            .child(TextView::new("Search"))
+            .child(anchored(list).with_name("scroll").fixed_size((20, 10)));
+        view.layout(Vec2::new(20, 11));
+        view.call_on_name(
+            "scroll",
+            |scroll: &mut ScrollView<NamedView<SelectView<u32>>>| scroll.scroll_to_important_area(),
+        );
+        let top = |view: &mut LinearLayout| {
+            view.call_on_name(
+                "scroll",
+                |scroll: &mut ScrollView<NamedView<SelectView<u32>>>| {
+                    scroll.content_viewport().top()
+                },
+            )
+        };
+        let before = top(&mut view);
+
+        query.set(String::from("x"));
+        view.layout(Vec2::new(20, 11));
+        query.set(String::new());
+        view.layout(Vec2::new(20, 11));
+        assert_eq!(top(&mut view), before);
+    }
+
+    #[test]
+    fn a_view_without_visible_columns_keeps_the_offset() {
+        let list = Shared::new((0..30).collect::<Vec<u32>>());
+        let mut view = anchored(select(&list));
+        view.layout(SIZE);
+        // The scrollbar takes the whole width.
+        let narrow = Vec2::new(2, SIZE.y);
+        view.layout(narrow);
+        assert_eq!(view.core.last_available_size().x, 0);
+
+        list.set((0..30).rev().collect());
+        view.layout(narrow);
         view.layout(SIZE);
         assert_eq!(view.content_viewport().top(), 0);
     }
