@@ -140,6 +140,17 @@ impl<T: Send + Sync + 'static> Writable<T> {
         })
     }
 
+    /// Returns a value computed from this one by `f`.
+    ///
+    /// See [`Derived::map`].
+    pub fn map<U, F>(&self, f: F) -> Derived<U>
+    where
+        U: Send + Sync + 'static,
+        F: Fn(&T) -> U + Send + Sync + 'static,
+    {
+        self.source.map(f)
+    }
+
     /// Returns a part of this value, or this value in another form, that views can also change.
     ///
     /// See [`Shared::lens`].
@@ -358,6 +369,18 @@ mod tests {
     }
 
     #[test]
+    fn a_live_text_view_shows_a_lens() {
+        use crate::view::View;
+        let form = Shared::new(Form::default());
+        let name = name_of(&form);
+        let mut view = crate::views::TextView::live(&name);
+
+        name.set(String::from("Ada"));
+        view.layout(crate::Vec2::new(5, 1));
+        assert_eq!(view.get_content().source(), "Ada");
+    }
+
+    #[test]
     fn a_lens_converts_units_and_nests() {
         let form = Shared::new(Form::default());
         let decades = form
@@ -414,7 +437,7 @@ mod tests {
         let form = Shared::new(Form::default());
         let age = form.lens(|f| f.age, |f, age| f.age = age);
         let name = name_of(&form);
-        let doubled = Derived::from(&age).map(|age| age * 2);
+        let doubled = age.map(|age| age * 2);
         const WRITES: u32 = 1000;
 
         let threads: Vec<_> = (0..4)

@@ -19,7 +19,8 @@
 - `EditView::shared_content` and `set_shared_content` share the content of an `EditView` with a
   value: typing changes it, and changes made to it elsewhere show in the view. They take a
   `utils::shared::Writable<String>`: a `Shared<String>`, or a part of a larger value from
-  `Shared::lens(get, set)`. Add a `markup_preview` example.
+  `Shared::lens(get, set)`. A `Writable` is read like a `Derived` value: it converts into one,
+  has `map`, and `TextView::live` shows it. Add a `markup_preview` example.
 - `Checkbox::shared_checked`, `SliderView::shared_value` (in the units of its range), and
   `SelectView::shared_selection` and `RadioGroup::shared_selection` (the value of the selected
   item) share the state of these views with a value, like `EditView::shared_content`, with
