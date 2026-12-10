@@ -1,7 +1,7 @@
 use crate::{Cursive, Vec2, backend, buffer, event};
 use std::borrow::{Borrow, BorrowMut};
 use std::cell::RefCell;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // How long we wait between two empty input polls
 const INPUT_POLL_DELAY_MS: u64 = 30;
@@ -18,7 +18,12 @@ pub struct CursiveRunner<C> {
     backend: Box<dyn backend::Backend>,
     buffer: RefCell<buffer::PrintBuffer>,
 
-    boring_frame_count: u32,
+    // When the next frame of `set_fps` is due.
+    next_frame: Instant,
+
+    // Returns the current time: `Instant::now`, or a fake clock in tests.
+    now: fn() -> Instant,
+
     // Last layer sizes of the stack view.
     // If it changed, clear the screen.
     last_sizes: Vec<Vec2>,
@@ -51,7 +56,8 @@ impl<C> CursiveRunner<C> {
             siv,
             backend,
             buffer: RefCell::new(buffer::PrintBuffer::new()),
-            boring_frame_count: 0,
+            next_frame: Instant::now(),
+            now: Instant::now,
             last_sizes: Vec::new(),
         }
     }
@@ -156,16 +162,14 @@ where
     /// [3]: CursiveRunner::process_events()
     pub fn post_events(&mut self, received_something: bool) {
         let boring = !received_something;
-        // How many times should we try if it's still boring?
-        // Total duration will be INPUT_POLL_DELAY_MS * repeats
-        // So effectively fps = 1000 / INPUT_POLL_DELAY_MS / repeats
-        let timed_out = boring
-            && self
-                .fps()
-                .map(|fps| 1000 / INPUT_POLL_DELAY_MS as u32 / fps.get())
-                .map(|repeats| self.boring_frame_count >= repeats)
-                .unwrap_or(false);
-        if timed_out {
+        // By elapsed time rather than by polls: redraws between frames, such as for shared
+        // values, make polls longer.
+        let now = (self.now)();
+        // The duration of a frame of `set_fps`, if one is due.
+        let due_frame = self
+            .frame_duration()
+            .filter(|_| boring && now >= self.next_frame);
+        if due_frame.is_some() {
             self.on_event(event::Event::Refresh);
             self.process_pending_backend_calls();
         }
@@ -175,9 +179,15 @@ where
         // up the loop, values that change continuously refresh the screen at most once per poll.
         let shared_changed = self.take_shared_changes();
 
-        if received_something || timed_out {
+        if received_something {
             // We deserve to draw something!
             self.refresh();
+        } else if let Some(frame) = due_frame {
+            // One frame after this one was due, to keep the pace of `set_fps` with polls that
+            // don't fall on its frames. A late frame is followed by one at the next poll, not by
+            // a burst.
+            self.next_frame = (self.next_frame + frame).max(now);
+            self.redraw();
         } else if shared_changed {
             // Not a frame of `set_fps`: the next `Refresh` event stays on time.
             self.redraw();
@@ -185,7 +195,6 @@ where
 
         if boring {
             std::thread::sleep(Duration::from_millis(INPUT_POLL_DELAY_MS));
-            self.boring_frame_count += 1;
         }
     }
 
@@ -194,8 +203,15 @@ where
     /// This also restarts the wait until the next frame of
     /// [`set_fps`](Cursive::set_fps).
     pub fn refresh(&mut self) {
-        self.boring_frame_count = 0;
+        self.next_frame = (self.now)() + self.frame_duration().unwrap_or_default();
+        // Shown by this refresh: a change made while drawing asks for another one.
+        self.take_shared_changes();
         self.redraw();
+    }
+
+    // The time between two frames of `set_fps`, if it is set.
+    fn frame_duration(&self) -> Option<Duration> {
+        self.fps().map(|fps| Duration::from_secs(1) / fps.get())
     }
 
     // Lays out and draws the views, without touching the `set_fps` timer.
@@ -475,9 +491,26 @@ mod test_shared_values {
     use crate::Vec2;
     use crate::utils::shared::Shared;
     use crate::view::View;
+    use parking_lot::Mutex;
+    use std::cell::Cell;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Instant;
+
+    const POLL: Duration = Duration::from_millis(INPUT_POLL_DELAY_MS);
+
+    thread_local! {
+        // The time that `fake_now` returns, which only `advance` changes.
+        static FAKE_NOW: Cell<Instant> = Cell::new(Instant::now());
+    }
+
+    fn fake_now() -> Instant {
+        FAKE_NOW.with(Cell::get)
+    }
+
+    fn advance(duration: Duration) {
+        FAKE_NOW.with(|now| now.set(now.get() + duration));
+    }
 
     // Reads a shared value when drawn, and counts its draws.
     struct DrawCounter {
@@ -511,6 +544,26 @@ mod test_shared_values {
         std::thread::spawn(move || value.set(1)).join().unwrap();
         runner.step();
         assert_eq!(draws.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_refresh_shows_the_changes_made_before_it_once() {
+        let value = Shared::new(0);
+        let draws = Arc::new(AtomicUsize::new(0));
+        let mut siv = Cursive::new();
+        siv.add_layer(DrawCounter {
+            value: value.clone(),
+            draws: Arc::clone(&draws),
+        });
+        let mut runner =
+            CursiveRunner::new(siv, Box::new(WigglyBackend::new(vec![Vec2::new(20, 5)])));
+        runner.refresh();
+
+        value.set(1);
+        runner.refresh();
+        draws.store(0, Ordering::Relaxed);
+        runner.step();
+        assert_eq!(draws.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -551,12 +604,20 @@ mod test_shared_values {
         assert!(draws.load(Ordering::Relaxed) <= 1 + STEPS as usize);
     }
 
-    // A runner showing a `DrawCounter`, with `set_fps(10)`: an `Event::Refresh` every 4 steps
-    // without input. Counts the `Refresh` events, and runs `on_refresh` on each.
+    // A runner showing a `DrawCounter`, with `set_fps(10)` and a fake clock: an `Event::Refresh`
+    // every 100 ms. Counts the `Refresh` events, and runs `on_refresh` on each.
     struct Ticking {
         runner: CursiveRunner<Cursive>,
         draws: Arc<AtomicUsize>,
         ticks: Arc<AtomicUsize>,
+    }
+
+    impl Ticking {
+        // A step, and the poll that ends it.
+        fn step(&mut self) {
+            self.runner.step();
+            advance(POLL);
+        }
     }
 
     fn ticking(value: &Shared<usize>, on_refresh: impl Fn() + Send + Sync + 'static) -> Ticking {
@@ -577,6 +638,7 @@ mod test_shared_values {
         });
         let mut runner =
             CursiveRunner::new(siv, Box::new(WigglyBackend::new(vec![Vec2::new(20, 5)])));
+        runner.now = fake_now;
         runner.refresh();
         draws.store(0, Ordering::Relaxed);
         Ticking {
@@ -592,7 +654,7 @@ mod test_shared_values {
         let mut ticking = ticking(&value, || ());
         for step in 0..12 {
             value.set(step);
-            ticking.runner.step();
+            ticking.step();
         }
         assert_eq!(ticking.ticks.load(Ordering::Relaxed), 3);
     }
@@ -605,9 +667,52 @@ mod test_shared_values {
             move || value.update(|v| *v += 1)
         });
         for _ in 0..12 {
-            ticking.runner.step();
+            ticking.step();
         }
         assert_eq!(ticking.ticks.load(Ordering::Relaxed), 3);
         assert_eq!(ticking.draws.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn refresh_events_stay_on_time_while_slow_draws_follow_a_value() {
+        const FRAME: Duration = Duration::from_millis(100);
+        const DRAW: Duration = Duration::from_millis(80);
+
+        // Reads a shared value when drawn, which takes `DRAW` on the fake clock.
+        struct Slow(Shared<usize>);
+
+        impl View for Slow {
+            fn draw(&self, _: &Printer) {
+                self.0.get();
+                advance(DRAW);
+            }
+        }
+
+        let value = Shared::new(0);
+        let first_tick = Arc::new(Mutex::new(None));
+        let mut siv = Cursive::new();
+        siv.set_fps(10);
+        siv.add_layer(Slow(value.clone()));
+        siv.add_global_callback(event::Event::Refresh, {
+            let first_tick = Arc::clone(&first_tick);
+            move |_| {
+                first_tick.lock().get_or_insert_with(fake_now);
+            }
+        });
+        let mut runner =
+            CursiveRunner::new(siv, Box::new(WigglyBackend::new(vec![Vec2::new(20, 5)])));
+        runner.now = fake_now;
+        let start = fake_now();
+        runner.refresh();
+
+        // The value changes at every poll, and each change redraws the screen.
+        while first_tick.lock().is_none() {
+            value.update(|v| *v += 1);
+            runner.step();
+            advance(POLL);
+        }
+        let first_tick = first_tick.lock().expect("a refresh event ran");
+        // At the first poll after the frame was due.
+        assert!(first_tick - start <= FRAME + DRAW + POLL);
     }
 }

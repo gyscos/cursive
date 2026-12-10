@@ -156,6 +156,11 @@ impl TextContent {
         self.content.version()
     }
 
+    // See `Shared::untracked_version`.
+    fn untracked_version(&self) -> Version {
+        self.content.untracked_version()
+    }
+
     // The length of the current content, in bytes.
     fn len(&self) -> usize {
         self.content.get().styled.source().len()
@@ -373,8 +378,7 @@ impl TextView {
         Self::new(crate::utils::markup::cursup::parse(content))
     }
 
-    /// Creates a new TextView using the given `TextContent`, or the
-    /// [`Shared`] text it converts from.
+    /// Creates a new TextView using the given `TextContent`.
     ///
     /// If you kept a clone of the given content, you'll be able to update it
     /// remotely.
@@ -579,13 +583,13 @@ impl TextView {
             }
             SourceKind::Derived(derived) => {
                 let snapshot = derived.snapshot();
-                // The content is only read when the source didn't change: reading it before
-                // writing it would make this view a reader that the write leaves out of date,
-                // and the screen would be laid out again.
+                // The content isn't read before it is written: that would make this view a
+                // reader that the write leaves out of date, and the screen would be laid out
+                // again.
                 let is_published = state.published.is_some_and(|published| {
                     published.source == snapshot.version()
                         // Unless the content changed since, through a shared handle.
-                        && published.content == self.content.version()
+                        && published.content == self.content.untracked_version()
                 });
                 if is_published {
                     return;
@@ -1114,6 +1118,26 @@ mod tests {
         siv.layout(size);
 
         status.set("online");
+        let before = probe.calls();
+        siv.layout(size);
+        assert_eq!(probe.calls() - before, 1);
+    }
+
+    #[test]
+    fn a_handle_writing_the_content_of_a_live_view_lays_the_screen_out_once() {
+        let status = Shared::new("offline");
+        let content = TextContent::new("");
+        // Counts the layout passes.
+        let probe = Probe::new("");
+        let mut siv = Cursive::new();
+        siv.add_layer(LinearLayout::vertical().child(probe.view()).child(
+            TextView::new_with_content(content.clone()).source(status.map(|s| s.to_string())),
+        ));
+        let size = Vec2::new(12, 5);
+        siv.layout(size);
+
+        // Overwritten by the source at the next refresh.
+        content.set_content("other");
         let before = probe.calls();
         siv.layout(size);
         assert_eq!(probe.calls() - before, 1);

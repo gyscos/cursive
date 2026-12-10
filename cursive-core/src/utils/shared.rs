@@ -84,7 +84,9 @@
 //! view laid out before it read the value, `Cursive` lays the screen out once more before drawing
 //! it, so that this view shows it too. There is no third pass: if views change values in a chain,
 //! each writing a value that a view laid out before it reads, the end of the chain shows at the
-//! next refresh, whatever triggers it. Other screens refresh as usual.
+//! next refresh, whatever triggers it. A change made while drawing also waits for the next
+//! refresh: the screen isn't laid out again after it is drawn, so a view should change values in
+//! its `layout`, not in its `draw`. Other screens refresh as usual.
 //!
 //! A subscription only lasts until the next change, and the refresh it triggers subscribes again
 //! whatever is still read. A value that no view reads anymore stops refreshing the screen. Values
@@ -193,10 +195,6 @@ thread_local! {
     // How many functions of derived values this thread is running.
     static DERIVED_DEPTH: Cell<u32> = const { Cell::new(0) };
 
-    // The serial of the first value created while the outermost of those functions runs: the
-    // values from there on are its own, not values that it reads.
-    static DERIVED_LOCALS: Cell<u64> = const { Cell::new(0) };
-
     // How many reads of derived values this thread is in, nested from a derived value to its
     // sources, and the outdated results that they replaced (see `Read`).
     static READS: Cell<u32> = const { Cell::new(0) };
@@ -241,10 +239,6 @@ impl Drop for Read {
     }
 }
 
-// The serial of the next `Shared` value: tells values created by the function of a derived value
-// from the values that it would read.
-static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
-
 // Runs `f`, the function of a derived value.
 fn in_derived_function<R>(f: impl FnOnce() -> R) -> R {
     // Leaves the function, even on panic.
@@ -256,23 +250,24 @@ fn in_derived_function<R>(f: impl FnOnce() -> R) -> R {
         }
     }
 
-    DERIVED_DEPTH.with(|depth| {
-        if depth.get() == 0 {
-            DERIVED_LOCALS.with(|locals| locals.set(NEXT_ROOT.load(Ordering::Relaxed)));
-        }
-        depth.set(depth.get() + 1);
-    });
+    DERIVED_DEPTH.with(|depth| depth.set(depth.get() + 1));
     let _leave = Leave;
     f()
 }
 
-// Panics in debug builds when the value with this serial is used from the function of a derived
-// value, unless the function created it (such as the content of a view that it builds): what it
-// reads there isn't followed, and what it changes there changes again at each computation.
-fn check_outside_derived_function(serial: u64) {
+// Whether this thread is running the function of a derived value.
+fn is_in_derived_function() -> bool {
+    DERIVED_DEPTH.try_with(Cell::get).unwrap_or(0) > 0
+}
+
+// Panics in debug builds when a value is used from the function of a derived value: what it reads
+// there isn't followed, and what it changes there changes again at each computation.
+//
+// Values created by such a function (`origin`) are part of its result, such as the content of a
+// view that it builds: the function of a value derived from that result can use them.
+fn check_outside_derived_function(origin: Origin) {
     debug_assert!(
-        DERIVED_DEPTH.try_with(Cell::get).unwrap_or(0) == 0
-            || serial >= DERIVED_LOCALS.try_with(Cell::get).unwrap_or(0),
+        origin == Origin::DerivedFunction || !is_in_derived_function(),
         "a `Shared` value was used in the function of a derived value: such a function must \
          only use its arguments (use `map2` to follow two values)"
     );
@@ -409,8 +404,16 @@ trait Source<T>: Send + Sync {
 /// The value of a `Shared`, with everything that is locked with it.
 struct Root<T> {
     state: Lock<RootState<T>>,
-    // From `NEXT_ROOT`.
-    serial: u64,
+    origin: Origin,
+}
+
+/// Where a `Shared` value was created.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    /// In the function of a derived value, as a part of its result.
+    DerivedFunction,
+    /// Anywhere else.
+    Outside,
 }
 
 struct RootState<T> {
@@ -500,7 +503,7 @@ fn notify(subscribers: Vec<Subscriber>) {
 
 impl<T> Root<T> {
     fn lock(&self) -> LockGuard<'_, RootState<T>> {
-        check_outside_derived_function(self.serial);
+        check_outside_derived_function(self.origin);
         self.state.lock()
     }
 }
@@ -606,7 +609,11 @@ impl<T: Send + Sync + 'static> Shared<T> {
                     "a `Shared` value was used while it was being changed, directly or through \
                      a value derived from it",
                 ),
-                serial: NEXT_ROOT.fetch_add(1, Ordering::Relaxed),
+                origin: if is_in_derived_function() {
+                    Origin::DerivedFunction
+                } else {
+                    Origin::Outside
+                },
             }),
         }
     }
@@ -634,6 +641,14 @@ impl<T: Send + Sync + 'static> Shared<T> {
         let mut state = self.root.lock();
         state.track();
         state.version
+    }
+
+    /// Returns the current version, without subscribing the current scope.
+    ///
+    /// For a view that checks whether to write the value: reading it would make the view a
+    /// reader that its own write leaves out of date.
+    pub(crate) fn untracked_version(&self) -> Version {
+        self.root.lock().version
     }
 
     /// Replaces the value.
@@ -817,8 +832,11 @@ where
 
     fn snapshot(&self) -> Snapshot<T> {
         let read = Read::start();
+        // Declared before the cache, to be dropped after it is unlocked: if the value changed
+        // since, this is its last holder, and its destructor may read this derived value.
+        let source;
         let mut cache = self.cache.lock();
-        let source = self.source.snapshot();
+        source = self.source.snapshot();
         read.discard(cache.follow(source.version));
         cache.snapshot(|| in_derived_function(|| (self.f)(&source.value)))
     }
@@ -841,9 +859,11 @@ where
 
     fn snapshot(&self) -> Snapshot<T> {
         let read = Read::start();
+        // Dropped after the cache is unlocked, as in `Map`.
+        let (first, second);
         let mut cache = self.cache.lock();
-        let first = self.first.snapshot();
-        let second = self.second.snapshot();
+        first = self.first.snapshot();
+        second = self.second.snapshot();
         read.discard(cache.follow([first.version, second.version]));
         cache.snapshot(|| in_derived_function(|| (self.f)(&first.value, &second.value)))
     }
@@ -889,7 +909,9 @@ impl<T: Send + Sync + 'static> Derived<T> {
     /// `f` must only use its argument: the result doesn't follow other values that it would
     /// read, and keeps showing what it computed from them. Using a `Shared` value in `f`,
     /// directly or through a derived one, panics in debug builds: use
-    /// [`map2`](Self::map2) to follow two values.
+    /// [`map2`](Self::map2) to follow two values. The check skips the values created by the
+    /// function of a derived value, which are parts of its result, such as the content of a
+    /// view that it builds: `f` can read them through its argument.
     pub fn map<U, F>(&self, f: F) -> Derived<U>
     where
         U: Send + Sync + 'static,
@@ -1252,6 +1274,72 @@ mod tests {
                 .collect::<Vec<_>>()
         });
         assert_eq!(*labels.get(), ["Ada", "Grace"]);
+    }
+
+    #[test]
+    fn a_derived_function_can_read_the_values_of_its_argument() {
+        // A view built by a derived value keeps its text in a `Shared` value.
+        let name = Shared::new(String::from("Ada"));
+        let view = name.map(|name| crate::views::TextView::new(name.clone()));
+        let length = view.map(|view| view.get_content().source().len());
+        assert_eq!(*length.get(), 3);
+    }
+
+    #[test]
+    fn an_input_replaced_while_its_derived_value_computes_can_read_it_when_dropped() {
+        // Reads a derived value when dropped.
+        struct Input(Arc<Mutex<Option<Derived<u8>>>>);
+
+        impl Drop for Input {
+            fn drop(&mut self) {
+                if let Some(derived) = self.0.lock().as_ref() {
+                    derived.version();
+                }
+            }
+        }
+
+        // The input is replaced while `f` computes from it: the computation holds it last.
+        fn replaced_while_computing(
+            derive: impl FnOnce(&Shared<Input>, Box<dyn Fn() + Send + Sync>) -> Derived<u8>,
+        ) {
+            let slot: Arc<Mutex<Option<Derived<u8>>>> = Arc::default();
+            let input = Shared::new(Input(Arc::clone(&slot)));
+            let computing = Arc::new(std::sync::Barrier::new(2));
+            let replaced = Arc::new(std::sync::Barrier::new(2));
+            let derived = derive(&input, {
+                let (computing, replaced) = (Arc::clone(&computing), Arc::clone(&replaced));
+                Box::new(move || {
+                    computing.wait();
+                    replaced.wait();
+                })
+            });
+            *slot.lock() = Some(derived.clone());
+            let writer = std::thread::spawn({
+                let (input, slot) = (input.clone(), Arc::clone(&slot));
+                move || {
+                    computing.wait();
+                    input.set(Input(slot));
+                    replaced.wait();
+                }
+            });
+            derived.get();
+            writer.join().unwrap();
+            slot.lock().take();
+        }
+
+        replaced_while_computing(|input, wait| {
+            input.map(move |_| {
+                wait();
+                0
+            })
+        });
+        let other = Shared::new(0);
+        replaced_while_computing(|input, wait| {
+            input.map2(&other, move |_, _| {
+                wait();
+                0
+            })
+        });
     }
 
     #[test]
