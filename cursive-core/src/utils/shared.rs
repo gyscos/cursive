@@ -181,6 +181,11 @@ pub(crate) struct Snapshot<T> {
 }
 
 impl<T> Snapshot<T> {
+    // The value. It stays the same even if the shared value changes later.
+    pub(crate) fn value(&self) -> &Arc<T> {
+        &self.value
+    }
+
     // The version of the shared value this was taken from.
     pub(crate) fn version(&self) -> Version {
         self.version
