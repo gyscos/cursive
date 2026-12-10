@@ -2170,4 +2170,48 @@ mod list_tests {
         view.layout(SIZE);
         assert_eq!(view.selected_id(), Some(0));
     }
+
+    // A view following `list`, which a background thread writes once while the view is measured.
+    struct WrittenWhileMeasured {
+        view: SelectView<Row>,
+        list: Shared<Vec<Row>>,
+        next: Option<Vec<Row>>,
+    }
+
+    impl View for WrittenWhileMeasured {
+        fn draw(&self, printer: &Printer) {
+            self.view.draw(printer);
+        }
+
+        fn layout_key(&self) -> u64 {
+            self.view.layout_key()
+        }
+
+        fn layout(&mut self, size: Vec2) {
+            self.view.layout(size);
+        }
+
+        fn required_size(&mut self, constraint: Vec2) -> Vec2 {
+            let size = self.view.required_size(constraint);
+            if let Some(next) = self.next.take() {
+                self.list.set(next);
+            }
+            size
+        }
+    }
+
+    #[test]
+    fn a_scroll_view_measures_a_list_written_while_it_was_measured() {
+        let list = Shared::new(rows(0..3));
+        let mut view = crate::views::ScrollView::new(WrittenWhileMeasured {
+            view: following(&list),
+            list: list.clone(),
+            next: Some(rows(0..20)),
+        });
+        view.layout(SIZE);
+
+        // The next refresh, which the write triggers: all 20 rows can be scrolled to.
+        view.layout(SIZE);
+        assert_eq!(view.inner_size().y, 20);
+    }
 }
