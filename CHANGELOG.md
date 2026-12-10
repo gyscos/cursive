@@ -18,6 +18,9 @@
   screen when it changes, unlike a `Counter`.
 - `Shared::set_if_changed` and `update_if_changed` skip changes that keep the value, and return an
   `Edit`.
+- Other crates can write sources that derived values follow, such as an adapter to a channel: the
+  `Source` trait, `Derived::from_source`, `Version::new`, `Snapshot` (`new`, `version`, `value`),
+  and `Shared::waker` for sources that learn about their changes through a `Waker`.
 - `SliderView` no longer has to be drawn one cell per step: `SliderView::length` takes a
   `SizeConstraint` (`Fixed(n)`, `Full`...), and spreads the steps evenly over the cells. With more
   steps than cells, the arrow keys still move one step at a time and a click picks the closest

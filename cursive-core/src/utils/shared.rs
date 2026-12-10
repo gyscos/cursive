@@ -93,7 +93,10 @@
 //! each writing a value that a view laid out before it reads, the end of the chain shows at the
 //! next refresh, whatever triggers it. A change made while drawing also waits for the next
 //! refresh: the screen isn't laid out again after it is drawn, so a view should change values in
-//! its `layout`, not in its `draw`. Other screens refresh as usual.
+//! its `layout`, not in its `draw`. Other screens refresh as usual. A wake of the
+//! [`waker`](Shared::waker) of a `Shared<()>` is not a change to show but a request to read
+//! again: it refreshes every screen that read the value, the one being laid out or drawn
+//! included.
 //!
 //! A subscription only lasts until the next change, and the refresh it triggers subscribes again
 //! whatever is still read. A value that no view reads anymore stops refreshing the screen. Values
@@ -118,6 +121,13 @@
 //! Each read checks the sources again, and a value reached through several paths (such as
 //! `a.map2(&a.map(f), g)`, nested again and again) is checked once per read, not once per path,
 //! unless another thread reads it at the same moment.
+//!
+//! ## Other sources
+//!
+//! A value that is neither a `Shared` nor derived from one, such as a channel that keeps its last
+//! message, can be followed through a [`Source`], with [`Derived::from_source`]. A source signals
+//! its changes by changing a `Shared` value that it reads, once the new value can be read, which
+//! refreshes the screens that read it.
 //!
 //! ## Locks
 //!
@@ -146,6 +156,7 @@ use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
+use std::task::{Wake, Waker};
 
 /// Identifies one state of one shared or derived value.
 ///
@@ -156,28 +167,42 @@ use std::sync::{Arc, Weak};
 ///
 /// A version identifies a state of one value: compare it with other versions of the same value
 /// only. Two values can have the same version: a [`Derived`] made from a [`Shared`] has the
-/// versions of that value.
+/// versions of that value, and two [`Source`]s may return the version of the same `Shared`
+/// value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Version(u64);
 
 impl Version {
-    fn next() -> Self {
+    /// Returns a version that no value had before, for a new value of a [`Source`].
+    // `Default` would suggest that the version is the same at each call.
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Version(NEXT.fetch_add(1, Ordering::Relaxed))
     }
 }
 
-// A value as it was at one version.
+/// A value as it was at one version, as a [`Source`] gives it.
 #[derive(Debug)]
-pub(crate) struct Snapshot<T> {
+pub struct Snapshot<T> {
     value: Arc<T>,
     version: Version,
 }
 
 impl<T> Snapshot<T> {
-    // The version of the shared value this was taken from.
-    pub(crate) fn version(&self) -> Version {
+    /// Creates a snapshot of a value at a version, for a [`Source`].
+    pub fn new(value: Arc<T>, version: Version) -> Self {
+        Snapshot { value, version }
+    }
+
+    /// Returns the version of the value: see [`Version`].
+    pub fn version(&self) -> Version {
         self.version
+    }
+
+    /// Returns the value.
+    pub fn value(&self) -> &Arc<T> {
+        &self.value
     }
 
     // The value, without its version.
@@ -427,6 +452,215 @@ impl<T> DerefMut for LockGuard<'_, T> {
     }
 }
 
+/// A value that a [`Derived`] can follow, for adapters to values that are neither [`Shared`] nor
+/// derived from one, such as a channel that keeps its last message.
+///
+/// [`Derived::from_source`] turns one into a `Derived`.
+///
+/// Both methods return the version of the current value: a new version for each new value, kept
+/// while the value stays the same. The version identifies the values of this source: it must
+/// never come back for another value. Values derived from a source read it again at each of
+/// their reads: once with each method at most, unless other threads read it at the same moment.
+/// Both methods should be cheap when the value didn't change.
+///
+/// To refresh the screens that read it, a source reads a [`Shared`] value, such as a
+/// `Shared<()>`, at the start of both methods, and changes it after each change of its own value,
+/// once the new value can be read. A screen refreshed before that would read the old value, and
+/// keep showing it.
+///
+/// The simplest version to return is the one of that `Shared` value, read at the start. A change
+/// made just after can then give the new value with the old version, but it changes the `Shared`
+/// value next, so the following read sees a new version. A source that doesn't use it creates
+/// a new version for each new value, with [`Version::new`]. Likewise, a source that follows a
+/// `Shared` or `Derived` value reads its `version()` before its value (`get()`): a change made
+/// in between only makes the version stale.
+///
+/// Give each source a `Shared` value of its own. Several sources signalled by one value work,
+/// but each of them then gets a new version at every change of any of them, and the values
+/// derived from all of them compute again.
+///
+/// For a source that learns about its changes through a [`Waker`], such as a future that it
+/// polls, [`Shared::waker`] returns one that changes a `Shared<()>`.
+///
+/// # Examples
+///
+/// The last letter sent to a mailbox from other threads, which wakes the [`Waker`] that its
+/// last reader left (a `tokio::sync::watch` channel works the same way):
+///
+/// ```rust
+/// use cursive_core::utils::shared::{Derived, Shared, Snapshot, Source, Version};
+/// use std::sync::{Arc, Mutex};
+/// use std::task::Waker;
+///
+/// #[derive(Default)]
+/// struct Mailbox {
+///     letter: Arc<String>,
+///     waker: Option<Waker>,
+/// }
+///
+/// fn send(mailbox: &Mutex<Mailbox>, letter: &str) {
+///     let waker = {
+///         let mut mailbox = mailbox.lock().unwrap();
+///         mailbox.letter = Arc::new(letter.to_owned());
+///         mailbox.waker.take()
+///     };
+///     // Once the letter can be read.
+///     if let Some(waker) = waker {
+///         waker.wake();
+///     }
+/// }
+///
+/// struct LastLetter {
+///     mailbox: Arc<Mutex<Mailbox>>,
+///     // Changed when a letter arrives.
+///     arrived: Shared<()>,
+///     // Changes `arrived` when woken.
+///     waker: Waker,
+/// }
+///
+/// impl LastLetter {
+///     // Reads the mailbox: the next letter wakes this source.
+///     fn read(&self) -> Snapshot<String> {
+///         // First: a letter arriving after this read changes `arrived` again.
+///         let version = self.arrived.version();
+///         let mut mailbox = self.mailbox.lock().unwrap();
+///         mailbox.waker = Some(self.waker.clone());
+///         Snapshot::new(Arc::clone(&mailbox.letter), version)
+///     }
+/// }
+///
+/// impl Source<String> for LastLetter {
+///     fn version(&self) -> Version {
+///         self.read().version()
+///     }
+///
+///     fn snapshot(&self) -> Snapshot<String> {
+///         self.read()
+///     }
+/// }
+///
+/// let mailbox = Arc::new(Mutex::new(Mailbox::default()));
+/// let arrived = Shared::new(());
+/// let letter = Derived::from_source(LastLetter {
+///     mailbox: Arc::clone(&mailbox),
+///     waker: arrived.waker(),
+///     arrived,
+/// });
+/// let preview = letter.map(|letter| format!("Last letter: {letter}"));
+/// // Reading only the version, as a view does to know whether to read again.
+/// let before = preview.version();
+///
+/// std::thread::spawn({
+///     let mailbox = Arc::clone(&mailbox);
+///     move || send(&mailbox, "Hello")
+/// })
+/// .join()
+/// .unwrap();
+/// assert_ne!(preview.version(), before);
+/// assert_eq!(*preview.get(), "Last letter: Hello");
+/// ```
+pub trait Source<T>: Send + Sync {
+    /// The current version, without computing the value if possible.
+    fn version(&self) -> Version;
+
+    /// The current value and its version.
+    fn snapshot(&self) -> Snapshot<T>;
+}
+
+/// A source written outside this module.
+struct External<T, S> {
+    source: S,
+    origin: Origin,
+    memo: Memo<T>,
+}
+
+impl<T: Send + Sync + 'static, S: Source<T>> Node<T> for External<T, S> {
+    fn version(&self, read: &Read) -> Version {
+        // It may read no `Shared` value, which would check it.
+        check_outside_derived_function(self.origin);
+        self.memo.version(read, || self.source.version())
+    }
+
+    fn snapshot(&self, read: &Read) -> Snapshot<T> {
+        check_outside_derived_function(self.origin);
+        self.memo.snapshot(read, || self.source.snapshot())
+    }
+}
+
+// What a node gave during its last read, so that the other paths of that read reach it once:
+// once for its version, and once more for its value if the read asks for it after the version.
+// A read from another thread meanwhile replaces it: the next path then reads the node again.
+//
+// Unlocked while the node is read: the node may be slow, and reading it on two paths at once,
+// from two threads, only reads it twice.
+struct Memo<T> {
+    last: Mutex<Option<Memoized<T>>>,
+}
+
+struct Memoized<T> {
+    read: ReadId,
+    version: Version,
+    // Unless the read only asked for the version.
+    snapshot: Option<Snapshot<T>>,
+}
+
+impl<T: Send + Sync + 'static> Memo<T> {
+    fn new() -> Self {
+        Memo {
+            last: Mutex::new(None),
+        }
+    }
+
+    // The version during `read`, from `version` unless the read already knows it.
+    fn version(&self, read: &Read, version: impl FnOnce() -> Version) -> Version {
+        if let Some(last) = &*self.last.lock()
+            && last.read == read.id
+        {
+            return last.version;
+        }
+        let version = version();
+        self.remember(
+            read,
+            Memoized {
+                read: read.id,
+                version,
+                snapshot: None,
+            },
+        );
+        version
+    }
+
+    // The value during `read`, from `snapshot` unless the read already has it.
+    fn snapshot(&self, read: &Read, snapshot: impl FnOnce() -> Snapshot<T>) -> Snapshot<T> {
+        if let Some(last) = &*self.last.lock()
+            && last.read == read.id
+            && let Some(snapshot) = &last.snapshot
+        {
+            return snapshot.clone();
+        }
+        let snapshot = snapshot();
+        self.remember(
+            read,
+            Memoized {
+                read: read.id,
+                version: snapshot.version,
+                snapshot: Some(snapshot.clone()),
+            },
+        );
+        snapshot
+    }
+
+    fn remember(&self, read: &Read, memoized: Memoized<T>) {
+        let outdated = self.last.lock().replace(memoized);
+        // Its destructor may read the node.
+        read.discard(
+            outdated
+                .and_then(|outdated| outdated.snapshot)
+                .map(|s| s.value),
+        );
+    }
+}
+
 /// Something that can be read: a shared value, or a value derived from others.
 trait Node<T>: Send + Sync {
     /// The current version, computing the value only if that is the only way to know it.
@@ -442,13 +676,24 @@ struct Root<T> {
     origin: Origin,
 }
 
-/// Where a `Shared` value was created.
+/// Where a `Shared` value or a source was created.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Origin {
     /// In the function of a derived value, as a part of its result.
     DerivedFunction,
     /// Anywhere else.
     Outside,
+}
+
+impl Origin {
+    /// Where a value created now is created.
+    fn current() -> Self {
+        if is_in_derived_function() {
+            Origin::DerivedFunction
+        } else {
+            Origin::Outside
+        }
+    }
 }
 
 struct RootState<T> {
@@ -505,15 +750,15 @@ impl<T> RootState<T> {
     // the value was read earlier in the current scope, that notifier is marked stale instead (see
     // `Notifier::take_stale`).
     fn bump(&mut self) -> Vec<Subscriber> {
-        self.version = Version::next();
         // Fails only while the thread exits, outside of any scope.
         let current = CURRENT
             .try_with(|current| current.borrow().clone())
             .ok()
             .flatten();
         let Some(current) = current else {
-            return std::mem::take(&mut self.subscribers);
+            return self.bump_all();
         };
+        self.version = Version::new();
         let (kept, others): (Vec<_>, _) = std::mem::take(&mut self.subscribers)
             .into_iter()
             .partition(|subscriber| subscriber.is_for(&current));
@@ -523,6 +768,13 @@ impl<T> RootState<T> {
         }
         self.subscribers = kept;
         others
+    }
+
+    // Moves to a new version, and returns all the subscribers to notify, the notifier of the
+    // current scope included.
+    fn bump_all(&mut self) -> Vec<Subscriber> {
+        self.version = Version::new();
+        std::mem::take(&mut self.subscribers)
     }
 }
 
@@ -642,17 +894,13 @@ impl<T: Send + Sync + 'static> Shared<T> {
                 state: Lock::new(
                     RootState {
                         value: Arc::new(value),
-                        version: Version::next(),
+                        version: Version::new(),
                         subscribers: Vec::new(),
                     },
                     "a `Shared` value was used while it was being changed, directly or through \
                      a value derived from it",
                 ),
-                origin: if is_in_derived_function() {
-                    Origin::DerivedFunction
-                } else {
-                    Origin::Outside
-                },
+                origin: Origin::current(),
             }),
         }
     }
@@ -848,6 +1096,50 @@ impl<T: Send + Sync + 'static> Node<T> for Shared<T> {
     }
 }
 
+impl Shared<()> {
+    /// Returns a [`Waker`] that changes this value when woken.
+    ///
+    /// For a [`Source`] that learns about its changes through a `Waker`, such as a future that it
+    /// polls: reading this value in the source subscribes the screens reading the source, and
+    /// waking the `Waker` refreshes them.
+    ///
+    /// Each call creates a new `Waker`: a source that hands one out at each read can create it
+    /// once and clone it. Unlike [`set`](Self::set), a wake refreshes the screen even while it is
+    /// laid out or drawn: it asks for another read. A future that wakes its waker while it is
+    /// polled, as some do to yield, then changes this value at each poll, and the screens
+    /// reading it refresh continuously.
+    ///
+    /// The `Waker` doesn't keep this value alive: once nothing else uses it, a wake does nothing.
+    pub fn waker(&self) -> Waker {
+        struct Wakes(Weak<Root<()>>);
+
+        impl Wakes {
+            fn wake(&self) {
+                // Once nothing uses the value, there is nothing to refresh.
+                let Some(root) = self.0.upgrade() else {
+                    return;
+                };
+                let mut state = root.lock();
+                let subscribers = state.bump_all();
+                drop(state);
+                notify(subscribers);
+            }
+        }
+
+        impl Wake for Wakes {
+            fn wake(self: Arc<Self>) {
+                Wakes::wake(&self);
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                Wakes::wake(self);
+            }
+        }
+
+        Waker::from(Arc::new(Wakes(Arc::downgrade(&self.root))))
+    }
+}
+
 impl<T: Default + Send + Sync + 'static> Default for Shared<T> {
     fn default() -> Self {
         Shared::new(T::default())
@@ -1007,7 +1299,7 @@ impl<K: PartialEq, T> Cache<K, T> {
         Lock::new(
             Cache {
                 inputs: None,
-                version: Version::next(),
+                version: Version::new(),
                 value: None,
                 checked: None,
             },
@@ -1024,7 +1316,7 @@ impl<K: PartialEq, T> Cache<K, T> {
             return None;
         }
         self.inputs = Some(inputs);
-        self.version = Version::next();
+        self.version = Version::new();
         self.value.take()
     }
 
@@ -1063,8 +1355,8 @@ where
                 version: cache.version,
             };
         }
-        // If an input changed since, this may be the last holder of its value, whose destructor
-        // may read this derived value, or a value computed from it.
+        // If an input changed since, or comes from a `Source`, this may be the last holder of its
+        // value, whose destructor may read this derived value, or a value computed from it.
         let inputs = Held::new(self.inputs.snapshots(read), read);
         read.discard(cache.follow(I::versions_of(&inputs)));
         cache.checked = Some(read.id);
@@ -1160,6 +1452,22 @@ impl<T: Send + Sync + 'static> Derived<T> {
             (self.clone(), other.into()),
             move |(first, second): &(Snapshot<T>, Snapshot<U>)| f(&first.value, &second.value),
         )
+    }
+
+    /// Returns a value following `source`.
+    ///
+    /// See [`Source`] for what a source must do.
+    pub fn from_source<S>(source: S) -> Self
+    where
+        S: Source<T> + 'static,
+    {
+        Derived {
+            node: Arc::new(External {
+                source,
+                origin: Origin::current(),
+                memo: Memo::new(),
+            }),
+        }
     }
 
     // A value computed by `f` from `inputs`.
@@ -1678,7 +1986,7 @@ mod tests {
 
     #[test]
     fn an_outdated_result_of_a_source_can_read_the_value_derived_from_it_when_dropped() {
-        let slot: Slot = Arc::default();
+        let slot: Slot<ReadOnDrop> = Arc::default();
         let source = Shared::new(0);
         let results = source.map({
             let slot = Arc::clone(&slot);
@@ -1781,11 +2089,11 @@ mod tests {
         .unwrap();
     }
 
-    // Holds the derived value that computes a `ReadOnDrop`, once it exists.
-    type Slot = Arc<Mutex<Option<Derived<ReadOnDrop>>>>;
+    // Holds the derived value that computes a `T`, once it exists.
+    type Slot<T> = Arc<Mutex<Option<Derived<T>>>>;
 
     // Reads the derived value that computed it, when dropped.
-    struct ReadOnDrop(Slot);
+    struct ReadOnDrop(Slot<ReadOnDrop>);
 
     impl Drop for ReadOnDrop {
         fn drop(&mut self) {
@@ -1797,7 +2105,7 @@ mod tests {
 
     #[test]
     fn an_outdated_result_can_read_its_derived_value_when_dropped() {
-        let slot: Slot = Arc::default();
+        let slot: Slot<ReadOnDrop> = Arc::default();
         let source = Shared::new(0);
         let derived = source.map({
             let slot = Arc::clone(&slot);
@@ -1813,7 +2121,7 @@ mod tests {
 
     #[test]
     fn a_panicking_function_drops_the_outdated_result_once_unlocked() {
-        let slot: Slot = Arc::default();
+        let slot: Slot<ReadOnDrop> = Arc::default();
         let source = Shared::new(0);
         let derived = source.map({
             let slot = Arc::clone(&slot);
@@ -1829,6 +2137,179 @@ mod tests {
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| derived.get()));
         assert!(panicked.is_err());
         slot.lock().take();
+    }
+
+    // A `Shared` value, counting the reads of its version or value.
+    struct CountedReads {
+        shared: Shared<u64>,
+        reads: Calls,
+    }
+
+    impl Source<u64> for CountedReads {
+        fn version(&self) -> Version {
+            self.reads.count();
+            self.shared.version()
+        }
+
+        fn snapshot(&self) -> Snapshot<u64> {
+            self.reads.count();
+            self.shared.snapshot()
+        }
+    }
+
+    #[test]
+    fn a_source_value_replaced_while_computed_can_read_a_value_computed_from_it_when_dropped() {
+        // Reads a derived value when dropped.
+        struct Input(Arc<Mutex<Option<Derived<u64>>>>);
+
+        impl Drop for Input {
+            fn drop(&mut self) {
+                let derived = self.0.lock().clone();
+                if let Some(derived) = derived {
+                    derived.version();
+                }
+            }
+        }
+
+        struct Following(Shared<Input>);
+
+        impl Source<Input> for Following {
+            fn version(&self) -> Version {
+                self.0.version()
+            }
+
+            fn snapshot(&self) -> Snapshot<Input> {
+                self.0.snapshot()
+            }
+        }
+
+        let slot: Arc<Mutex<Option<Derived<u64>>>> = Arc::default();
+        let input = Shared::new(Input(Arc::clone(&slot)));
+        let source = Derived::from_source(Following(input.clone()));
+        let computing = Arc::new(std::sync::Barrier::new(2));
+        let replaced = Arc::new(std::sync::Barrier::new(2));
+        let derived = source.map({
+            let (computing, replaced) = (Arc::clone(&computing), Arc::clone(&replaced));
+            move |_| {
+                computing.wait();
+                replaced.wait();
+                0_u64
+            }
+        });
+        let outer = derived.map(|v| *v);
+        *slot.lock() = Some(outer.clone());
+        // Replaces the value, and the one that the source remembers: `derived` then holds the
+        // first one last.
+        let writer = std::thread::spawn({
+            let (source, slot) = (source.clone(), Arc::clone(&slot));
+            move || {
+                computing.wait();
+                input.set(Input(slot));
+                source.get();
+                replaced.wait();
+            }
+        });
+        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| *outer.get()));
+        writer.join().unwrap();
+        slot.lock().take();
+        assert_eq!(read.ok(), Some(0));
+    }
+
+    #[test]
+    fn a_source_read_by_two_values_is_read_once_per_read() {
+        let reads = Calls::default();
+        let source = Derived::from_source(CountedReads {
+            shared: Shared::new(1),
+            reads: reads.clone(),
+        });
+        let both = source
+            .map(|v| v + 1)
+            .map2(source.map(|v| v * 2), |a, b| a + b);
+        both.get();
+        assert_eq!(reads.get(), 1);
+        both.version();
+        assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn reading_a_diamond_reads_its_source_once_per_read() {
+        let reads = Calls::default();
+        let source = Shared::new(1);
+        let counted = Derived::from_source(CountedReads {
+            shared: source.clone(),
+            reads: reads.clone(),
+        });
+        // Each level reaches the previous one through two paths, and every path leads to the
+        // source.
+        let mut value = counted.map(|v| *v);
+        for _ in 0..20 {
+            let doubled = value.map(|v| v * 2);
+            value = value.map2(&doubled, |a, b| (a + b) % 1_000_003);
+        }
+
+        value.get();
+        assert_eq!(reads.get(), 1);
+        value.version();
+        assert_eq!(reads.get(), 2);
+
+        source.set(2);
+        assert_eq!(*value.get(), 3_u64.pow(20) * 2 % 1_000_003);
+        assert_eq!(reads.get(), 3);
+    }
+
+    // A counter that changes without any `Shared` value changing, which `Source` allows,
+    // although screens don't refresh then.
+    struct Counter {
+        count: Arc<AtomicU64>,
+        last: Mutex<Snapshot<u64>>,
+    }
+
+    impl Source<u64> for Counter {
+        fn version(&self) -> Version {
+            self.snapshot().version()
+        }
+
+        fn snapshot(&self) -> Snapshot<u64> {
+            let count = self.count.load(Ordering::SeqCst);
+            let mut last = self.last.lock();
+            if *last.value != count {
+                *last = Snapshot::new(Arc::new(count), Version::new());
+            }
+            last.clone()
+        }
+    }
+
+    // A value following `count` through a `Counter`.
+    fn counted(count: &Arc<AtomicU64>) -> Derived<u64> {
+        Derived::from_source(Counter {
+            count: Arc::clone(count),
+            last: Mutex::new(Snapshot::new(
+                Arc::new(count.load(Ordering::SeqCst)),
+                Version::new(),
+            )),
+        })
+    }
+
+    #[test]
+    fn a_value_derived_from_a_source_follows_it() {
+        let count = Arc::new(AtomicU64::new(1));
+        // Two levels: each must know that it derives from the source.
+        let label = counted(&count)
+            .map(|count| count * 10)
+            .map(|count| format!("{count} items"));
+        assert_eq!(*label.get(), "10 items");
+        count.store(2, Ordering::SeqCst);
+        assert_eq!(*label.get(), "20 items");
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "used in the function of a derived value")]
+    fn a_derived_function_reading_a_value_from_a_source_panics() {
+        // Reads no `Shared` value, which would check it.
+        let count = counted(&Arc::new(AtomicU64::new(3)));
+        let label = Shared::new("items").map(move |unit| format!("{} {unit}", count.get()));
+        label.get();
     }
 
     #[test]
@@ -1857,5 +2338,35 @@ mod tests {
         assert_eq!(edit, Edit::Changed);
         assert_ne!(shared.version(), before);
         assert_eq!(calls.get(), 2);
+    }
+
+    // Reads the value in its slot when dropped.
+    struct ReadsOnDrop(Slot<i32>);
+    impl Drop for ReadsOnDrop {
+        fn drop(&mut self) {
+            if let Some(derived) = self.0.lock().clone() {
+                derived.version();
+            }
+        }
+    }
+    // A source giving a new value at each read, which only the reader owns.
+    struct FreshValues(Slot<i32>);
+    impl Source<ReadsOnDrop> for FreshValues {
+        fn version(&self) -> Version {
+            Version::new()
+        }
+        fn snapshot(&self) -> Snapshot<ReadsOnDrop> {
+            Snapshot::new(Arc::new(ReadsOnDrop(Arc::clone(&self.0))), Version::new())
+        }
+    }
+
+    #[test]
+    fn an_input_reading_the_computed_value_when_dropped_is_dropped_once_unlocked() {
+        let slot: Slot<i32> = Arc::default();
+        let mapped = Derived::from_source(FreshValues(Arc::clone(&slot))).map(|_| 1);
+        *slot.lock() = Some(mapped.clone());
+        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| *mapped.get()));
+        slot.lock().take();
+        assert_eq!(read.ok(), Some(1));
     }
 }

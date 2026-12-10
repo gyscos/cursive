@@ -493,8 +493,10 @@ mod test_shared_values {
     use crate::view::View;
     use parking_lot::Mutex;
     use std::cell::Cell;
+    use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::task::{Context, Poll};
     use std::time::Instant;
 
     const POLL: Duration = Duration::from_millis(INPUT_POLL_DELAY_MS);
@@ -522,6 +524,82 @@ mod test_shared_values {
         fn draw(&self, _: &Printer) {
             self.value.get();
             self.draws.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    // Where a view polls its future.
+    #[derive(Clone, Copy, Debug)]
+    enum PolledIn {
+        Layout,
+        Draw,
+    }
+
+    // Polls a future that wakes its waker at each poll, as a future yielding to its executor
+    // does, and counts its polls.
+    struct Poller {
+        signal: Shared<()>,
+        polled_in: PolledIn,
+        polls: Arc<AtomicUsize>,
+    }
+
+    impl Poller {
+        fn poll(&self) {
+            struct Yields;
+
+            impl Future for Yields {
+                type Output = ();
+
+                fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            }
+
+            // As a source does: reads the value that its waker changes, then polls.
+            self.signal.get();
+            let waker = self.signal.waker();
+            let _ = Pin::new(&mut Yields).poll(&mut Context::from_waker(&waker));
+            self.polls.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    impl View for Poller {
+        fn layout(&mut self, _: Vec2) {
+            if let PolledIn::Layout = self.polled_in {
+                self.poll();
+            }
+        }
+
+        fn draw(&self, _: &Printer) {
+            if let PolledIn::Draw = self.polled_in {
+                self.poll();
+            }
+        }
+    }
+
+    #[test]
+    fn a_future_waking_itself_while_polled_is_polled_again_at_the_next_steps() {
+        const STEPS: usize = 3;
+
+        for polled_in in [PolledIn::Layout, PolledIn::Draw] {
+            let polls = Arc::new(AtomicUsize::new(0));
+            let mut siv = Cursive::new();
+            siv.add_layer(Poller {
+                signal: Shared::new(()),
+                polled_in,
+                polls: Arc::clone(&polls),
+            });
+            let mut runner =
+                CursiveRunner::new(siv, Box::new(WigglyBackend::new(vec![Vec2::new(20, 5)])));
+            runner.refresh();
+            let before = polls.load(Ordering::Relaxed);
+
+            // No input: only the wakes refresh the screen.
+            for _ in 0..STEPS {
+                runner.step();
+            }
+            let polled = polls.load(Ordering::Relaxed) - before;
+            assert!(polled >= STEPS, "{polled} polls in {polled_in:?}");
         }
     }
 
