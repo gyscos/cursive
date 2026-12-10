@@ -256,7 +256,7 @@ struct SourceState {
 
 // The versions of a `Derived` source and of the content, just after the first was published to
 // the second.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 struct Published {
     source: Version,
     content: Version,
@@ -427,9 +427,10 @@ impl TextView {
     /// # When the content is read
     ///
     /// The source is read at most once per layout pass, which is once per
-    /// screen refresh: the first time during a refresh that a parent asks
+    /// screen refresh, or twice when the screen is laid out again (see
+    /// [`set_content`](Self::set_content)): the first time that a parent asks
     /// this view for its layout key, whether it needs a relayout, its size,
-    /// or lays it out. The result is kept until the next refresh, so the text
+    /// or lays it out. The result is kept until the next pass, so the text
     /// that is drawn is the text that was measured, and parents see a
     /// consistent size for the whole pass. If the text is different from last
     /// time, the layout key changes, so containers that cache sizes (such as
@@ -522,10 +523,9 @@ impl TextView {
     ///
     /// If this view shares its content (see
     /// [`new_with_content`](Self::new_with_content)), the source writes into
-    /// the shared content, so the other views sharing it follow. The ones
-    /// laid out before this view show it at the next refresh, which only
-    /// happens when something else triggers it (an event, a change to a
-    /// shared value, or [`Cursive::set_fps`](crate::Cursive::set_fps)).
+    /// the shared content, so the other views sharing it follow, in the
+    /// same refresh: when the ones laid out before this view read the
+    /// content, the screen is laid out once more before it is drawn.
     pub fn set_source<T, S>(&mut self, source: T)
     where
         T: IntoTextSource<S>,
@@ -580,12 +580,15 @@ impl TextView {
             }
             SourceKind::Derived(derived) => {
                 let snapshot = derived.snapshot();
-                // Unless the content changed since, through a shared handle.
-                let unchanged = Published {
-                    source: snapshot.version(),
-                    content: self.content.version(),
-                };
-                if state.published == Some(unchanged) {
+                // The content is only read when the source didn't change: reading it before
+                // writing it would make this view a reader that the write leaves out of date,
+                // and the screen would be laid out again.
+                let is_published = state.published.is_some_and(|published| {
+                    published.source == snapshot.version()
+                        // Unless the content changed since, through a shared handle.
+                        && published.content == self.content.version()
+                });
+                if is_published {
                     return;
                 }
                 state.published = Some(Published {
@@ -693,6 +696,12 @@ impl TextView {
     ///
     /// On a [live](Self::live) view, this stops using the closure: the given
     /// content stays.
+    ///
+    /// During a layout (from the `layout` of a parent view), this doesn't
+    /// refresh the screen again. If a view read the content earlier in the
+    /// same layout, such as this view when its parent measured it, the screen
+    /// is laid out a second time before it is drawn: a parent setting a
+    /// different text at each layout lays the screen out twice per refresh.
     pub fn set_content<S>(&mut self, content: S)
     where
         S: Into<StyledString>,
@@ -1069,6 +1078,50 @@ mod tests {
         // Nothing shows it.
         content.set_content("elsewhere");
         assert!(!siv.take_shared_changes());
+    }
+
+    #[test]
+    fn a_view_laid_out_before_a_live_view_sharing_its_content_shows_its_text() {
+        let status = Shared::new("offline");
+        let content = TextContent::new("");
+        let mut siv = Cursive::new();
+        // The layers are laid out from the back.
+        siv.add_fullscreen_layer(TextView::new_with_content(content.clone()));
+        siv.add_layer(TextView::new_with_content(content).source(status.map(|s| s.to_string())));
+        let size = Vec2::new(12, 5);
+        let first_row = |siv: &mut Cursive| {
+            siv.layout(size);
+            let printed = buffer(size);
+            siv.draw(&printed);
+            lines(&printed).swap_remove(0)
+        };
+        assert_eq!(first_row(&mut siv), "offline.....");
+        siv.take_shared_changes();
+
+        status.set("online");
+        assert!(siv.take_shared_changes());
+        assert_eq!(first_row(&mut siv), "online......");
+        assert!(!siv.take_shared_changes());
+    }
+
+    #[test]
+    fn a_live_view_showing_a_new_value_lays_the_screen_out_once() {
+        let status = Shared::new("offline");
+        // Counts the layout passes.
+        let probe = Probe::new("");
+        let mut siv = Cursive::new();
+        siv.add_layer(
+            LinearLayout::vertical()
+                .child(probe.view())
+                .child(TextView::live(status.map(|s| s.to_string()))),
+        );
+        let size = Vec2::new(12, 5);
+        siv.layout(size);
+
+        status.set("online");
+        let before = probe.calls();
+        siv.layout(size);
+        assert_eq!(probe.calls() - before, 1);
     }
 
     #[test]

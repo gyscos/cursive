@@ -80,8 +80,11 @@
 //! values change, it doesn't refresh more than once per poll.
 //!
 //! A change made while `Cursive` lays out or draws the screen, such as a view writing a value in
-//! its `layout`, doesn't refresh that screen: the views laid out after the change show it, and
-//! the ones laid out before it show it at the next refresh. Other screens refresh as usual.
+//! its `layout`, doesn't refresh that screen: the views laid out after the change show it. If a
+//! view laid out before it read the value, `Cursive` lays the screen out once more before drawing
+//! it, so that this view shows it too. There is no third pass: if views change values in a chain,
+//! each writing a value that a view laid out before it reads, the end of the chain shows at the
+//! next refresh, whatever triggers it. Other screens refresh as usual.
 //!
 //! A subscription only lasts until the next change, and the refresh it triggers subscribes again
 //! whatever is still read. A value that no view reads anymore stops refreshing the screen. Values
@@ -124,7 +127,7 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
 /// Identifies one state of one shared or derived value.
@@ -181,6 +184,11 @@ impl<T> Clone for Snapshot<T> {
 /// `Cursive` uses one to know when to refresh the screen.
 pub(crate) struct Notifier {
     notify: Box<dyn Fn() + Send + Sync>,
+    // How many times a scope of this notifier was entered: tells reads made in the current scope
+    // from older ones.
+    scopes: AtomicU64,
+    // Set when a value read in a scope is changed later in the same scope.
+    stale: AtomicBool,
 }
 
 thread_local! {
@@ -280,7 +288,17 @@ impl Notifier {
     pub(crate) fn new(notify: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Notifier {
             notify: Box::new(notify),
+            scopes: AtomicU64::new(0),
+            stale: AtomicBool::new(false),
         })
+    }
+
+    /// Returns whether, since the last call, a value read in a scope of this notifier was changed
+    /// later in the same scope.
+    ///
+    /// What the scope computed from that value before the change is then out of date.
+    pub(crate) fn take_stale(&self) -> bool {
+        self.stale.swap(false, Ordering::AcqRel)
     }
 
     /// Runs `f` in the scope of this notifier.
@@ -297,6 +315,7 @@ impl Notifier {
             }
         }
 
+        self.scopes.fetch_add(1, Ordering::Relaxed);
         let previous = CURRENT.with_borrow_mut(|current| current.replace(Arc::clone(self)));
         let _restore = Restore(previous);
         f()
@@ -402,8 +421,21 @@ struct Root<T> {
 struct RootState<T> {
     value: Arc<T>,
     version: Version,
-    // Notifiers to call at the next change. Weak, so that a value never keeps a `Cursive` alive.
-    subscribers: Vec<Weak<Notifier>>,
+    // Notifiers to call at the next change.
+    subscribers: Vec<Subscriber>,
+}
+
+struct Subscriber {
+    // Weak, so that a value never keeps a `Cursive` alive.
+    notifier: Weak<Notifier>,
+    // The scope of `notifier` that last read the value (see `Notifier::scopes`).
+    scope: u64,
+}
+
+impl Subscriber {
+    fn is_for(&self, notifier: &Arc<Notifier>) -> bool {
+        std::ptr::eq(self.notifier.as_ptr(), Arc::as_ptr(notifier))
+    }
 }
 
 impl<T> RootState<T> {
@@ -411,46 +443,62 @@ impl<T> RootState<T> {
     fn track(&mut self) {
         // `try_with` fails only while the thread exits, outside of any scope: nothing to track.
         let _ = CURRENT.try_with(|current| {
-            let current = current.borrow();
-            let Some(current) = current.as_ref() else {
-                return;
-            };
-            // Drop the subscriptions of the `Cursive` instances that are gone.
-            self.subscribers
-                .retain(|subscriber| subscriber.strong_count() > 0);
-            let subscribed = self
-                .subscribers
-                .iter()
-                .any(|subscriber| std::ptr::eq(subscriber.as_ptr(), Arc::as_ptr(current)));
-            if !subscribed {
-                self.subscribers.push(Arc::downgrade(current));
+            if let Some(current) = current.borrow().as_ref() {
+                self.subscribe(current);
             }
         });
+    }
+
+    // Subscribes `notifier`, or records that its current scope read the value.
+    fn subscribe(&mut self, notifier: &Arc<Notifier>) {
+        // Drop the subscriptions of the `Cursive` instances that are gone.
+        self.subscribers
+            .retain(|subscriber| subscriber.notifier.strong_count() > 0);
+        let scope = notifier.scopes.load(Ordering::Relaxed);
+        match self.subscribers.iter_mut().find(|s| s.is_for(notifier)) {
+            Some(subscriber) => subscriber.scope = scope,
+            None => self.subscribers.push(Subscriber {
+                notifier: Arc::downgrade(notifier),
+                scope,
+            }),
+        }
     }
 
     // Moves to a new version, and returns the subscribers to notify: subscriptions end with the
     // change they wait for.
     //
     // The notifier of the current scope is not returned, and stays subscribed for the next
-    // change: a change made while a screen is laid out or drawn doesn't refresh that screen.
-    fn bump(&mut self) -> Vec<Weak<Notifier>> {
+    // change: a change made while a screen is laid out or drawn doesn't refresh that screen. If
+    // the value was read earlier in the current scope, that notifier is marked stale instead (see
+    // `Notifier::take_stale`).
+    fn bump(&mut self) -> Vec<Subscriber> {
         self.version = Version::next();
         // Fails only while the thread exits, outside of any scope.
         let current = CURRENT
-            .try_with(|current| current.borrow().as_ref().map(Arc::as_ptr))
+            .try_with(|current| current.borrow().clone())
             .ok()
             .flatten();
-        let (kept, others) = std::mem::take(&mut self.subscribers)
+        let Some(current) = current else {
+            return std::mem::take(&mut self.subscribers);
+        };
+        let (kept, others): (Vec<_>, _) = std::mem::take(&mut self.subscribers)
             .into_iter()
-            .partition(|subscriber| Some(subscriber.as_ptr()) == current);
+            .partition(|subscriber| subscriber.is_for(&current));
+        let scope = current.scopes.load(Ordering::Relaxed);
+        if kept.iter().any(|subscriber| subscriber.scope == scope) {
+            current.stale.store(true, Ordering::Release);
+        }
         self.subscribers = kept;
         others
     }
 }
 
 // Calls the subscribers, once the lock is released.
-fn notify(subscribers: Vec<Weak<Notifier>>) {
-    for notifier in subscribers.iter().filter_map(Weak::upgrade) {
+fn notify(subscribers: Vec<Subscriber>) {
+    for notifier in subscribers
+        .iter()
+        .filter_map(|subscriber| subscriber.notifier.upgrade())
+    {
         (notifier.notify)();
     }
 }
@@ -1121,6 +1169,25 @@ mod tests {
         notifier.scope(|| shared.version());
         shared.set(4);
         assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn a_change_after_a_read_in_the_same_scope_marks_it_stale() {
+        let shared = Shared::new(0);
+        let Counted { notifier, calls } = counted_notifier();
+        notifier.scope(|| shared.get());
+
+        // Read in an earlier scope only: what this scope reads comes after the change.
+        notifier.scope(|| shared.set(1));
+        assert!(!notifier.take_stale());
+
+        notifier.scope(|| {
+            shared.get();
+            shared.set(2);
+        });
+        assert!(notifier.take_stale());
+        assert!(!notifier.take_stale());
+        assert_eq!(calls.get(), 0);
     }
 
     #[test]

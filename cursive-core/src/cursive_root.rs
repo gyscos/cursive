@@ -141,7 +141,17 @@ impl Cursive {
         // One pass for the whole tree, so containers can share memoized sizes.
         // Shared values read by the views mark the screen for a refresh when they change.
         let notifier = Arc::clone(&self.notifier);
-        notifier.scope(|| crate::view::layout_pass::in_layout_pass(|| self.root.layout(size)));
+        let mut lay_out = || {
+            notifier.scope(|| crate::view::layout_pass::in_layout_pass(|| self.root.layout(size)))
+        };
+        notifier.take_stale();
+        lay_out();
+        // A view changed a value during layout, after another view had read it: once more, so
+        // that the screen shows the value. A value still out of date after that waits for the
+        // next refresh.
+        if notifier.take_stale() {
+            lay_out();
+        }
     }
 
     /// Returns whether a shared value read by the views changed since the last call.
@@ -1259,8 +1269,7 @@ mod test_shared_values {
     }
 
     #[test]
-    fn a_change_during_layout_asks_for_no_refresh() {
-        // The reader is laid out before the value changes: it shows it at the next refresh.
+    fn a_change_during_layout_shows_in_the_views_laid_out_before_it() {
         let value = Shared::new(0);
         let mut siv = Cursive::new();
         siv.add_layer(
@@ -1269,11 +1278,9 @@ mod test_shared_values {
                 .child(Writer(value.clone())),
         );
         siv.layout(SIZE);
-        assert!(!siv.take_shared_changes());
-
-        siv.layout(SIZE);
         let seen = siv.call_on_name("reader", |reader: &mut Reader| reader.seen);
         assert_eq!(seen, Some(7));
+        assert!(!siv.take_shared_changes());
     }
 
     #[test]
