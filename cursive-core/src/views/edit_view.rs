@@ -5,7 +5,8 @@ use crate::{
     rect::Rect,
     style::{PaletteStyle, StyleType},
     utils::lines::simple::{simple_prefix, simple_suffix},
-    view::{CannotFocus, View},
+    utils::shared::{Edit, Shared, Version},
+    view::{CannotFocus, View, layout_pass::current_pass},
 };
 use std::sync::{Arc, Mutex};
 use unicode_segmentation::UnicodeSegmentation;
@@ -67,10 +68,21 @@ pub type OnSubmit = dyn Fn(&mut Cursive, &str) + Send + Sync;
 ///     }
 /// }
 /// ```
+///
+/// The content can also be shared with the rest of the application through a [`Shared`] value
+/// (see [`shared_content`](EditView::shared_content)), instead of reading it from callbacks.
 pub struct EditView {
-    /// Current content.
+    /// Current content, as of `version` of `shared`.
+    ///
+    /// The cursor and offset are positions in it.
     #[allow(clippy::rc_buffer)] // Arc::make_mut is what we want here.
     content: Arc<String>,
+
+    /// The content, possibly shared with other code: edits are made there.
+    shared: Shared<String>,
+
+    /// The version of `shared` that `content` comes from.
+    version: Version,
 
     /// Cursor position in the content, in bytes.
     cursor: usize,
@@ -117,8 +129,12 @@ impl EditView {
 
     /// Creates a new, empty edit view.
     pub fn new() -> Self {
+        let shared = Shared::new(String::new());
+        let snapshot = shared.snapshot();
         EditView {
-            content: Arc::new(String::new()),
+            version: snapshot.version,
+            content: snapshot.value,
+            shared,
             cursor: 0,
             offset: 0,
             last_length: 0, // scrollable: false,
@@ -361,10 +377,13 @@ impl EditView {
     ///
     /// You should run this callback with a `&mut Cursive`.
     pub fn set_content<S: Into<String>>(&mut self, content: S) -> Callback {
-        let content = content.into();
+        let content = Arc::new(content.into());
         let len = content.len();
 
-        self.content = Arc::new(content);
+        self.edit(|view| {
+            view.content = content;
+            Edit::Changed
+        });
         self.offset = 0;
         self.set_cursor(len);
 
@@ -372,9 +391,113 @@ impl EditView {
     }
 
     /// Get the current text.
+    ///
+    /// This is the text the view shows, which the [cursor](Self::get_cursor) is a position in.
+    /// With a [shared content](Self::set_shared_content), a change made elsewhere shows at the
+    /// next layout or event: until then, the shared value is ahead of this.
     #[allow(clippy::rc_buffer)]
     pub fn get_content(&self) -> Arc<String> {
         Arc::clone(&self.content)
+    }
+
+    /// Shares the content of this view with `content`.
+    ///
+    /// Typing in the view changes `content`, and changes made to `content` from anywhere,
+    /// including other threads, show up in the view at the next refresh, which they trigger
+    /// (see [`shared`](crate::utils::shared)). The cursor stays where it was, or at the end of the
+    /// text if it was there.
+    ///
+    /// Edits are made on the latest value, under its lock: typing never overwrites a change
+    /// made elsewhere. Only edits made from this view run the `on_edit` callback.
+    ///
+    /// The current content of the view is dropped, and the cursor moves to the end.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use cursive_core::utils::shared::Shared;
+    /// use cursive_core::views::EditView;
+    ///
+    /// let query = Shared::new(String::new());
+    /// let view = EditView::new().shared_content(query.clone());
+    ///
+    /// // Later, from anywhere.
+    /// query.set(String::from("cursive"));
+    /// ```
+    pub fn set_shared_content(&mut self, content: Shared<String>) {
+        let snapshot = content.snapshot();
+        self.shared = content;
+        self.version = snapshot.version;
+        self.content = snapshot.value;
+        self.offset = 0;
+        self.set_cursor(self.content.len());
+    }
+
+    /// Shares the content of this view with `content`.
+    ///
+    /// Chainable variant of [`set_shared_content`](Self::set_shared_content).
+    #[must_use]
+    pub fn shared_content(self, content: Shared<String>) -> Self {
+        self.with(|s| s.set_shared_content(content))
+    }
+
+    /// Returns the content of this view, which can be changed from anywhere.
+    ///
+    /// See [`set_shared_content`](Self::set_shared_content).
+    pub fn get_shared_content(&self) -> Shared<String> {
+        self.shared.clone()
+    }
+
+    // Catches up with changes made to the shared content elsewhere.
+    fn pull(&mut self) {
+        let snapshot = self.shared.snapshot();
+        if snapshot.version != self.version {
+            self.version = snapshot.version;
+            self.adopt(snapshot.value);
+        }
+    }
+
+    // Shows `content`, keeping the cursor at the same place if it is still in
+    // the text, or at the end if it was there.
+    fn adopt(&mut self, content: Arc<String>) {
+        if content == self.content {
+            self.content = content;
+            return;
+        }
+        let at_end = self.cursor == self.content.len();
+        self.content = content;
+        self.cursor = if at_end {
+            self.content.len()
+        } else {
+            char_boundary_before(&self.content, self.cursor)
+        };
+        self.offset = char_boundary_before(&self.content, self.offset.min(self.cursor));
+        self.keep_cursor_in_view();
+    }
+
+    // Applies `edit` to the latest shared content, under its lock, so that no
+    // change made elsewhere is lost.
+    //
+    // `edit` changes `self.content` (and the cursor), and tells whether it did.
+    fn edit(&mut self, edit: impl FnOnce(&mut Self) -> Edit) -> Edit {
+        let shared = self.shared.clone();
+        let mut outcome = Edit::Unchanged;
+        let apply = |value: &mut Arc<String>| {
+            self.adopt(Arc::clone(value));
+            outcome = edit(self);
+            if outcome == Edit::Changed {
+                *value = Arc::clone(&self.content);
+            }
+            outcome
+        };
+        // During layout, the view is about to show the change: refreshing would only lay it out
+        // again.
+        self.version = if current_pass().is_some() {
+            shared.edit_quietly(apply)
+        } else {
+            shared.edit(apply)
+        };
+        outcome
     }
 
     /// Sets the current content to the given value.
@@ -394,7 +517,10 @@ impl EditView {
     }
 
     /// Sets the cursor position.
+    ///
+    /// It is a byte position in the [current content](Self::get_content).
     pub fn set_cursor(&mut self, cursor: usize) {
+        self.pull();
         self.cursor = cursor;
 
         self.keep_cursor_in_view();
@@ -406,24 +532,29 @@ impl EditView {
     ///
     /// You should run this callback with a `&mut Cursive`.
     pub fn insert(&mut self, ch: char) -> Callback {
-        // First, make sure we can actually insert anything.
-        if let Some(width) = self.max_content_width {
-            // XXX: we assume here that the widths are linearly additive.
-            // Is that true? What about weird combined unicode thingies?
-            // Also, say the user copy+paste some content, do we want to
-            // stop halfway through a possibly split grapheme?
-            if ch.width().unwrap_or(0) + self.content.width() > width {
-                // ABORT
-                return Callback::dummy();
+        let outcome = self.edit(|view| {
+            // First, make sure we can actually insert anything.
+            if let Some(width) = view.max_content_width {
+                // XXX: we assume here that the widths are linearly additive.
+                // Is that true? What about weird combined unicode thingies?
+                // Also, say the user copy+paste some content, do we want to
+                // stop halfway through a possibly split grapheme?
+                if ch.width().unwrap_or(0) + view.content.width() > width {
+                    // ABORT
+                    return Edit::Unchanged;
+                }
             }
+
+            // `make_mut` applies copy-on-write
+            // It means it'll just return a ref if no one else has a ref,
+            // and it will clone it into `view.content` otherwise.
+            Arc::make_mut(&mut view.content).insert(view.cursor, ch);
+            view.cursor += ch.len_utf8();
+            Edit::Changed
+        });
+        if outcome == Edit::Unchanged {
+            return Callback::dummy();
         }
-
-        // `make_mut` applies copy-on-write
-        // It means it'll just return a ref if no one else has a ref,
-        // and it will clone it into `self.content` otherwise.
-
-        Arc::make_mut(&mut self.content).insert(self.cursor, ch);
-        self.cursor += ch.len_utf8();
 
         self.keep_cursor_in_view();
 
@@ -436,9 +567,15 @@ impl EditView {
     ///
     /// You should run this callback with a `&mut Cursive`.
     pub fn remove(&mut self, len: usize) -> Callback {
-        let start = self.cursor;
-        let end = self.cursor + len.min(self.content.len() - self.cursor);
-        for _ in Arc::make_mut(&mut self.content).drain(start..end) {}
+        self.edit(|view| {
+            let start = view.cursor;
+            let end = view.cursor + len.min(view.content.len() - view.cursor);
+            if start == end {
+                return Edit::Unchanged;
+            }
+            Arc::make_mut(&mut view.content).drain(start..end);
+            Edit::Changed
+        });
 
         self.keep_cursor_in_view();
 
@@ -504,6 +641,15 @@ impl EditView {
     }
 }
 
+/// Returns the last char boundary of `text` at or before `index`.
+fn char_boundary_before(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
 /// Returns a `&str` with `length` characters `*`.
 ///
 /// Only works for small `length` (1 or 2).
@@ -520,9 +666,10 @@ fn make_small_stars(length: usize) -> &'static str {
 
 impl View for EditView {
     fn layout_key(&self) -> u64 {
+        // The width of the latest content: `required_size` catches up with it.
         crate::view::combine_layout_key(
             crate::view::layout_key_seed::<Self>(),
-            &self.content.width(),
+            &self.shared.get().width(),
         )
     }
 
@@ -611,11 +758,13 @@ impl View for EditView {
     }
 
     fn required_size(&mut self, constraint: Vec2) -> Vec2 {
+        self.pull();
         let content_width = self.content.width();
         constraint.or_min((content_width + 1, 1))
     }
 
     fn layout(&mut self, size: Vec2) {
+        self.pull();
         self.last_length = size.x;
         self.keep_cursor_in_view();
     }
@@ -628,6 +777,7 @@ impl View for EditView {
         if !self.enabled {
             return EventResult::Ignored;
         }
+        self.pull();
         match event {
             Event::Char(ch) => {
                 return EventResult::Consumed(Some(self.insert(ch)));
@@ -797,6 +947,28 @@ crate::fn_blueprint!("EditView.with_content", |config, context| {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::buffer::PrintBuffer;
+    use crate::theme::Theme;
+    use std::cell::RefCell;
+
+    /// Lays out and draws the view on one row, and returns the text shown.
+    fn render(view: &mut EditView, width: usize) -> String {
+        let size = Vec2::new(width, 1);
+        view.layout(size);
+        let buffer = RefCell::new(PrintBuffer::new());
+        buffer.borrow_mut().resize(size);
+        view.draw(&Printer::new(size, &Theme::retro(), &buffer).focused(true));
+        let buffer = buffer.borrow();
+        (0..width)
+            .map(|x| buffer.cell_text(Vec2::new(x, 0)).unwrap_or_default())
+            .collect()
+    }
+
+    fn type_text(view: &mut EditView, text: &str) {
+        for ch in text.chars() {
+            view.on_event(Event::Char(ch));
+        }
+    }
 
     #[test]
     fn ctrl_key_events() {
@@ -824,5 +996,102 @@ mod tests {
         view.on_event(Event::CtrlChar('k'));
         assert_eq!(view.get_cursor(), 3);
         assert_eq!(*view.get_content(), "bar");
+    }
+
+    #[test]
+    fn shared_content_goes_both_ways() {
+        let text = Shared::new(String::from("ab"));
+        let mut view = EditView::new().shared_content(text.clone());
+        assert_eq!(render(&mut view, 6), "ab____");
+
+        type_text(&mut view, "cd");
+        assert_eq!(*text.get(), "abcd");
+
+        text.set(String::from("xyz"));
+        // Until the next layout, the view gives the text that its cursor is a position in.
+        assert_eq!(&view.get_content()[..view.get_cursor()], "abcd");
+        assert_eq!(render(&mut view, 6), "xyz___");
+        assert_eq!(*view.get_content(), "xyz");
+        // The cursor was at the end, and stays there.
+        assert_eq!(view.get_cursor(), 3);
+
+        // Outside changes don't run `on_edit`, typing does.
+        let edits = Arc::new(Mutex::new(Vec::new()));
+        view.set_on_edit({
+            let edits = Arc::clone(&edits);
+            move |_, text, _| edits.lock().unwrap().push(text.to_owned())
+        });
+        text.set(String::from("abc"));
+        let EventResult::Consumed(Some(callback)) = view.on_event(Event::Char('!')) else {
+            panic!("typing should give an edit callback");
+        };
+        callback(&mut Cursive::new());
+        assert_eq!(*edits.lock().unwrap(), ["abc!"]);
+    }
+
+    #[test]
+    fn setting_the_content_during_layout_does_not_refresh_again() {
+        // A parent showing a new text in the view at each layout.
+        struct Relabel {
+            view: EditView,
+            layouts: usize,
+        }
+
+        impl crate::view::ViewWrapper for Relabel {
+            crate::wrap_impl!(self.view: EditView);
+
+            fn wrap_layout(&mut self, size: Vec2) {
+                self.layouts += 1;
+                self.view.set_content(self.layouts.to_string());
+                self.view.layout(size);
+            }
+        }
+
+        let mut siv = Cursive::new();
+        siv.add_layer(Relabel {
+            view: EditView::new(),
+            layouts: 0,
+        });
+        for _ in 0..3 {
+            siv.layout(Vec2::new(10, 5));
+            assert!(!siv.take_shared_changes());
+        }
+    }
+
+    #[test]
+    fn typing_keeps_changes_made_elsewhere() {
+        let text = Shared::new(String::from("abc"));
+        let mut view = EditView::new().shared_content(text.clone());
+        render(&mut view, 10);
+
+        // Changed after the last refresh: the view hasn't shown it yet.
+        text.set(String::from("xyz"));
+        type_text(&mut view, "!");
+        assert_eq!(*text.get(), "xyz!");
+
+        text.update(|t| t.insert(0, '>'));
+        view.on_event(Event::Key(Key::Backspace));
+        assert_eq!(*text.get(), ">xyz");
+    }
+
+    #[test]
+    fn cursor_and_scroll_stay_valid_when_the_content_changes() {
+        let text = Shared::new(String::from("0123456789"));
+        let mut view = EditView::new().shared_content(text.clone());
+        // Scrolled to the end of a long text.
+        assert_eq!(render(&mut view, 4), "789_");
+
+        // Much shorter, with multi-byte characters.
+        text.set(String::from("éé"));
+        assert_eq!(render(&mut view, 4), "éé__");
+        assert_eq!(view.get_cursor(), "éé".len());
+
+        // A cursor in the middle stays there, or on a char boundary before it.
+        view.set_cursor(2);
+        text.set(String::from("aéb"));
+        assert_eq!(render(&mut view, 4), "aéb_");
+        assert_eq!(view.get_cursor(), 1);
+        type_text(&mut view, "X");
+        assert_eq!(*text.get(), "aXéb");
     }
 }

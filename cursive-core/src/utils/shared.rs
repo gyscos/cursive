@@ -56,6 +56,26 @@
 //! });
 //! ```
 //!
+//! # Views that change a value
+//!
+//! An [`EditView`](crate::views::EditView) can share its content with a `Shared<String>` (see
+//! [`EditView::shared_content`](crate::views::EditView::shared_content)): typing changes the
+//! value, and views following it show the change. Changing the value elsewhere changes what the
+//! `EditView` shows.
+//!
+//! ```rust
+//! use cursive_core::utils::shared::Shared;
+//! use cursive_core::views::{EditView, LinearLayout, TextView};
+//!
+//! let name = Shared::new(String::new());
+//! let form = LinearLayout::vertical()
+//!     .child(EditView::new().shared_content(name.clone()))
+//!     .child(TextView::live(name.map(|name| format!("Hello, {name}!"))));
+//!
+//! // From a button, for example: the `EditView` shows it.
+//! name.set(String::from("Ferris"));
+//! ```
+//!
 //! # How it works
 //!
 //! Values are pulled rather than pushed: a change doesn't run any code in the views that show
@@ -340,6 +360,79 @@ impl<T> Root<T> {
     }
 }
 
+/// Whether an edit changed the value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Edit {
+    Changed,
+    Unchanged,
+}
+
+/// A change in progress, under the lock of the value.
+///
+/// Dropping it without [`finish`](Self::finish) or [`cancel`](Self::cancel), when the function
+/// changing the value panics, still counts as a change: the value may have changed already.
+struct Change<'a, T>(Option<LockGuard<'a, RootState<T>>>);
+
+impl<'a, T> Change<'a, T> {
+    fn start(root: &'a Root<T>) -> Self {
+        Change(Some(root.lock()))
+    }
+
+    fn value(&mut self) -> &mut Arc<T> {
+        &mut self
+            .0
+            .as_mut()
+            .expect("the lock is held until the change ends")
+            .value
+    }
+
+    // Moves to a new version, unlocks the value and notifies its subscribers. Returns the new
+    // version.
+    fn finish(mut self) -> Version {
+        let mut state = self
+            .0
+            .take()
+            .expect("the lock is held until the change ends");
+        let subscribers = state.bump();
+        let version = state.version;
+        drop(state);
+        notify(subscribers);
+        version
+    }
+
+    // Like `finish`, except for the notifier of the current scope (see `RootState::bump_quietly`).
+    fn finish_quietly(mut self) -> Version {
+        let mut state = self
+            .0
+            .take()
+            .expect("the lock is held until the change ends");
+        let subscribers = state.bump_quietly();
+        let version = state.version;
+        drop(state);
+        notify(subscribers);
+        version
+    }
+
+    // Unlocks the value, as if nothing happened. Returns its version.
+    fn cancel(mut self) -> Version {
+        let state = self
+            .0
+            .take()
+            .expect("the lock is held until the change ends");
+        state.version
+    }
+}
+
+impl<T> Drop for Change<'_, T> {
+    fn drop(&mut self) {
+        if let Some(mut state) = self.0.take() {
+            let subscribers = state.bump();
+            drop(state);
+            notify(subscribers);
+        }
+    }
+}
+
 /// A value that can be read and changed from anywhere, and that views can follow.
 ///
 /// Cloning a `Shared` gives another handle to the same value. It can be sent to other threads
@@ -434,26 +527,33 @@ impl<T: Send + Sync + 'static> Shared<T> {
     where
         T: Clone,
     {
-        // Moves to a new version when dropped, even when `f` panics: it may have changed the
-        // value already.
-        struct Change<'a, T>(Option<LockGuard<'a, RootState<T>>>);
+        let mut change = Change::start(&self.root);
+        let result = f(Arc::make_mut(change.value()));
+        change.finish();
+        result
+    }
 
-        impl<T> Drop for Change<'_, T> {
-            fn drop(&mut self) {
-                if let Some(mut state) = self.0.take() {
-                    let subscribers = state.bump();
-                    drop(state);
-                    notify(subscribers);
-                }
-            }
+    /// Changes the `Arc` holding the value in place, and returns the version after the change.
+    ///
+    /// Like [`update`](Self::update), except that `f` can keep or replace the `Arc` without
+    /// copying the value, and that only [`Edit::Changed`] counts as a change.
+    pub(crate) fn edit(&self, f: impl FnOnce(&mut Arc<T>) -> Edit) -> Version {
+        let mut change = Change::start(&self.root);
+        match f(change.value()) {
+            Edit::Changed => change.finish(),
+            Edit::Unchanged => change.cancel(),
         }
+    }
 
-        let mut change = Change(Some(self.root.lock()));
-        let state = change
-            .0
-            .as_mut()
-            .expect("the lock is held until the change is dropped");
-        f(Arc::make_mut(&mut state.value))
+    /// Like [`edit`](Self::edit), without refreshing the screen of the current scope.
+    ///
+    /// See [`replace_quietly`](Self::replace_quietly).
+    pub(crate) fn edit_quietly(&self, f: impl FnOnce(&mut Arc<T>) -> Edit) -> Version {
+        let mut change = Change::start(&self.root);
+        match f(change.value()) {
+            Edit::Changed => change.finish_quietly(),
+            Edit::Unchanged => change.cancel(),
+        }
     }
 
     /// Replaces the value without refreshing the screen of the current scope.
