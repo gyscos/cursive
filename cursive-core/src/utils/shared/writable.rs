@@ -1,8 +1,6 @@
 //! Values that views can change: a whole [`Shared`] value, or a part of one.
 
-use super::{
-    Derived, Edit, Lock, MapCache, Read, Shared, Snapshot, Source, Version, in_derived_function,
-};
+use super::{Derived, Edit, Map, MapCache, Read, Shared, Snapshot, Version, in_derived_function};
 use std::fmt;
 use std::sync::Arc;
 
@@ -59,27 +57,15 @@ impl<T: Send + Sync + 'static> Target<T> for Shared<T> {
 ///
 /// Cloning it gives another handle to the same value.
 pub struct Writable<T> {
-    // Two handles on the same object, so that `source` can become a `Derived` as it is.
-    source: Arc<dyn Source<T>>,
+    source: Derived<T>,
     target: Arc<dyn Target<T>>,
 }
 
 impl<T> Clone for Writable<T> {
     fn clone(&self) -> Self {
         Writable {
-            source: Arc::clone(&self.source),
+            source: self.source.clone(),
             target: Arc::clone(&self.target),
-        }
-    }
-}
-
-impl<T> Writable<T> {
-    // A writable value that reads and changes `object`.
-    fn new<O: Source<T> + Target<T> + 'static>(object: O) -> Self {
-        let object = Arc::new(object);
-        Writable {
-            source: object.clone(),
-            target: object,
         }
     }
 }
@@ -87,7 +73,7 @@ impl<T> Writable<T> {
 impl<T: Send + Sync + 'static> Writable<T> {
     /// Returns the current value.
     pub fn get(&self) -> Arc<T> {
-        self.source.snapshot().value
+        self.source.get()
     }
 
     /// Returns the current value with its version.
@@ -164,19 +150,21 @@ impl<T: Send + Sync + 'static> Writable<T> {
         G: Fn(&T) -> U + Send + Sync + 'static,
         S: Fn(&mut T, U) + Send + Sync + 'static,
     {
-        Writable::new(Lens {
-            parent: self.clone(),
-            get,
-            set,
-            cache: Lock::new(
-                MapCache {
-                    sources: None,
-                    version: Version::next(),
-                    value: None,
-                },
-                "a lens was used while it was being changed: the function changing it uses it",
-            ),
-        })
+        let part = Arc::new(Map {
+            source: self.source.clone(),
+            f: get,
+            cache: MapCache::new(),
+        });
+        Writable {
+            source: Derived {
+                source: part.clone(),
+            },
+            target: Arc::new(Lens {
+                parent: self.clone(),
+                part,
+                set,
+            }),
+        }
     }
 }
 
@@ -244,37 +232,12 @@ impl<T: Send + Sync + 'static> Shared<T> {
     }
 }
 
-/// A part of a value, cached until the value changes.
+/// Writes a part of a value.
 struct Lens<P, T, G, S> {
     parent: Writable<P>,
-    get: G,
+    // Reads the part: the value derived from the parent by `get`.
+    part: Arc<Map<P, T, G>>,
     set: S,
-    cache: Lock<MapCache<Version, T>>,
-}
-
-impl<P, T, G, S> Source<T> for Lens<P, T, G, S>
-where
-    P: Send + Sync + 'static,
-    T: Send + Sync + 'static,
-    G: Fn(&P) -> T + Send + Sync,
-    S: Send + Sync,
-{
-    fn version(&self) -> Version {
-        // Declared before the cache, to be dropped after it is unlocked, even on panic.
-        let read = Read::start();
-        // Like derived values, locks are taken from the part to the whole.
-        let mut cache = self.cache.lock();
-        read.discard(cache.follow(self.parent.version()));
-        cache.version
-    }
-
-    fn snapshot(&self) -> Snapshot<T> {
-        let read = Read::start();
-        let mut cache = self.cache.lock();
-        let parent = self.parent.snapshot();
-        read.discard(cache.follow(parent.version));
-        cache.snapshot(|| in_derived_function(|| (self.get)(&parent.value)))
-    }
 }
 
 impl<P, T, G, S> Target<T> for Lens<P, T, G, S>
@@ -285,11 +248,13 @@ where
     S: Fn(&mut P, T) + Send + Sync,
 {
     fn edit(&self, compare: Compare<'_, T>, f: &mut dyn FnMut(&mut Arc<T>) -> Edit) -> Version {
+        // Declared before the cache, to be dropped after it is unlocked, even on panic.
         let read = Read::start();
-        let mut cache = self.cache.lock();
+        // Like for derived values, locks are taken from the part to the whole.
+        let mut cache = self.part.cache.lock();
         // The whole value is compared, once every lens of a chain has set its part: through
         // the parts that the lenses read back from it.
-        let get = |parent: &P| in_derived_function(|| (self.get)(parent));
+        let get = |parent: &P| in_derived_function(|| (self.part.f)(parent));
         let same_part;
         let compare = match compare {
             Compare::Never => Compare::Never,
@@ -306,6 +271,7 @@ where
             (self.set)(Arc::make_mut(parent), Arc::unwrap_or_clone(part));
             Edit::Changed
         });
+        // The version of the part that the change stored.
         read.discard(cache.follow(parent));
         cache.version
     }
@@ -318,7 +284,10 @@ where
 
 impl<T: Send + Sync + 'static> From<Shared<T>> for Writable<T> {
     fn from(shared: Shared<T>) -> Self {
-        Writable::new(shared)
+        Writable {
+            source: Derived::from(&shared),
+            target: Arc::new(shared),
+        }
     }
 }
 
@@ -336,9 +305,7 @@ impl<T> From<&Writable<T>> for Writable<T> {
 
 impl<T: Send + Sync + 'static> From<Writable<T>> for Derived<T> {
     fn from(writable: Writable<T>) -> Self {
-        Derived {
-            source: writable.source,
-        }
+        writable.source
     }
 }
 
