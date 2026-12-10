@@ -113,7 +113,7 @@ pub use self::margins::Margins;
 pub use self::nameable::Nameable;
 pub use self::position::{Offset, Position};
 pub use self::resizable::Resizable;
-pub use self::scroll::ScrollStrategy;
+pub use self::scroll::{ScrollAnchor, ScrollStrategy};
 #[allow(deprecated)]
 pub use self::scroll_base::ScrollBase;
 pub use self::scrollable::Scrollable;

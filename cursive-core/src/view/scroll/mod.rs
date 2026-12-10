@@ -39,6 +39,32 @@ pub enum ScrollStrategy {
     StickToBottom,
 }
 
+/// Defines what a [`ScrollView`](crate::views::ScrollView) keeps in place when
+/// its content changes.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ScrollAnchor {
+    /// Keeps the scroll offset: what shows on each row of the screen can
+    /// change.
+    #[default]
+    Offset,
+    /// Keeps the important area of the content (the selected item of a
+    /// [`SelectView`](crate::views::SelectView), the focused child of a
+    /// layout...) on the same row of the screen, if its top row was in view.
+    ImportantArea,
+}
+
+impl std::str::FromStr for ScrollAnchor {
+    type Err = ();
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Ok(match s {
+            "Offset" | "offset" => Self::Offset,
+            "ImportantArea" | "important_area" => Self::ImportantArea,
+            _ => return Err(()),
+        })
+    }
+}
+
 impl std::str::FromStr for ScrollStrategy {
     type Err = ();
     fn from_str(s: &str) -> Result<Self, Self::Err> {
