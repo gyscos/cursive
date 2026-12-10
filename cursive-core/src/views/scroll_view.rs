@@ -44,15 +44,26 @@ pub struct ScrollView<V> {
 
     // Where the inner view's important area showed before it changed, noted until the next
     // layout: views following a value catch up as soon as they are measured.
-    noted_row: Option<NotedRow>,
+    note: Option<Note>,
 
     on_scroll: Arc<InnerScrollCallback<V>>,
 }
 
 // Where a `ScrollView` showed the important area of its content when the content changed.
-struct NotedRow {
-    // The row of the view showing the top of the important area, if it was in view.
-    screen_row: Option<usize>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotedRow {
+    // Out of view, or on a view without rows: the offset stays.
+    OutOfView,
+    // The row of the view that showed the top of the area.
+    At(usize),
+}
+
+// A row noted for the next layout.
+struct Note {
+    row: NotedRow,
+    // The important area after the content was last measured, if it was. Another area at the
+    // layout means that the application moved it (`set_selection`...), which keeps the offset.
+    measured_area: Option<Rect>,
 }
 
 new_default!(ScrollView<V: Default>);
@@ -68,7 +79,7 @@ impl<V> ScrollView<V> {
             inner_key: None,
             scroll_anchor: ScrollAnchor::Offset,
             shown_area: None,
-            noted_row: None,
+            note: None,
             on_scroll: Arc::new(|_, _| EventResult::Ignored),
         }
     }
@@ -150,7 +161,7 @@ impl<V: 'static> ScrollView<V> {
     pub fn set_scroll_anchor(&mut self, scroll_anchor: ScrollAnchor) {
         self.scroll_anchor = scroll_anchor;
         self.shown_area = None;
-        self.noted_row = None;
+        self.note = None;
     }
 
     /// Defines what stays in place when the content changes.
@@ -421,19 +432,40 @@ impl<V: View> ScrollView<V> {
     // The content may report another area than the one shown: the application replaced it or
     // moved its focus, and the user never saw that area. Nothing is noted then.
     fn note_row(&mut self, inner_changed: bool) {
-        if !inner_changed || self.noted_row.is_some() {
+        if !inner_changed || self.note.is_some() {
             return;
         }
         let Some(shown) = self.shown_area else {
             return;
         };
         let area = self.important_area_now();
+        // At least one row tall, even when the view has none.
         let viewport = self.core.content_viewport();
+        let has_rows = self.core.last_available_size().y > 0;
         // Only the top row counts: an area that starts above the view isn't kept in place.
-        let screen_row = (area == shown
-            && (viewport.top()..=viewport.bottom()).contains(&area.top()))
-        .then(|| area.top() - viewport.top());
-        self.noted_row = Some(NotedRow { screen_row });
+        let row = if area == shown
+            && has_rows
+            && (viewport.top()..=viewport.bottom()).contains(&area.top())
+        {
+            NotedRow::At(area.top() - viewport.top())
+        } else {
+            NotedRow::OutOfView
+        };
+        self.note = Some(Note {
+            row,
+            measured_area: None,
+        });
+    }
+
+    // Forgets the noted row if the application moved the important area since the content was
+    // measured.
+    fn check_note(&mut self) {
+        let area = self.important_area_now();
+        if let Some(note) = &mut self.note
+            && note.measured_area.is_some_and(|measured| measured != area)
+        {
+            note.row = NotedRow::OutOfView;
+        }
     }
 
     fn important_area_now(&self) -> Rect {
@@ -481,7 +513,7 @@ where
         };
         if matches!(result, EventResult::Consumed(_)) {
             // What the user sees changed since the row was noted.
-            self.noted_row = None;
+            self.note = None;
         }
         match result {
             EventResult::Ignored => EventResult::Ignored,
@@ -496,6 +528,7 @@ where
         let inner_key = self.inner.layout_key();
         let inner_changed = self.inner_key != Some(inner_key);
         if self.scroll_anchor == ScrollAnchor::ImportantArea {
+            self.check_note();
             self.note_row(inner_changed);
         }
         scroll::layout(
@@ -505,7 +538,11 @@ where
             |s, si| s.inner.layout(si),
             |s, c| s.inner.required_size(c),
         );
-        if let Some(screen_row) = self.noted_row.take().and_then(|row| row.screen_row) {
+        if let Some(Note {
+            row: NotedRow::At(screen_row),
+            ..
+        }) = self.note.take()
+        {
             // Keep it on the same row of the screen, which the view may have lost.
             let last_row = self.core.last_available_size().y.saturating_sub(1);
             let top = self.important_area_now().top();
@@ -527,9 +564,16 @@ where
         if self.scroll_anchor == ScrollAnchor::ImportantArea {
             self.note_row(inner_changed);
         }
-        scroll::required_size(self, constraint, inner_changed, |s, c| {
+        let size = scroll::required_size(self, constraint, inner_changed, |s, c| {
             s.inner.required_size(c)
-        })
+        });
+        if self.note.is_some() {
+            let area = self.important_area_now();
+            if let Some(note) = &mut self.note {
+                note.measured_area = Some(area);
+            }
+        }
+        size
     }
 
     fn call_on_any(&mut self, selector: &Selector, cb: AnyCb) {
@@ -744,6 +788,35 @@ mod tests {
         text.set(lines(8));
         view.layout(SIZE);
         assert!(view.is_at_bottom());
+    }
+
+    #[test]
+    fn a_selection_that_the_application_moves_after_a_measure_keeps_the_offset() {
+        let list = Shared::new((0..30).collect::<Vec<u32>>());
+        let mut view = anchored(select(&list));
+        view.layout(SIZE);
+
+        // Measured first: the list catches up, and the row of the selected item is noted.
+        list.set((0..30).rev().collect());
+        view.required_size(SIZE);
+        view.get_inner_mut().set_selection(25);
+        view.layout(SIZE);
+        assert_eq!(view.content_viewport().top(), 0);
+    }
+
+    #[test]
+    fn a_view_without_rows_keeps_the_offset() {
+        let list = Shared::new((0..30).collect::<Vec<u32>>());
+        let mut view = anchored(select(&list).selected(0));
+        view.layout(SIZE);
+        let hidden = Vec2::new(SIZE.x, 0);
+        view.layout(hidden);
+
+        // The selected item was on no row.
+        list.set((0..30).rev().collect());
+        view.layout(hidden);
+        view.layout(SIZE);
+        assert_eq!(view.content_viewport().top(), 0);
     }
 
     #[test]
