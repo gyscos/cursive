@@ -120,6 +120,12 @@ This shows an editor with a live preview: an `EditView` shares its text with a `
 and `TextView`s show values computed from it, without naming views or reading them from
 callbacks.
 
+## [`contacts`](./contacts.rs)
+
+This shows a directory of 20000 contacts with a search box: a `SelectView` follows the contacts
+matching the search, sorted, and keeps the selected contact selected while the search, the order
+or the contacts change.
+
 ## [`radio`](./radio.rs)
 
 This shows how to use `RadioGroup` and `RadioButton`.
