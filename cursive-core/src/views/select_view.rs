@@ -17,7 +17,8 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::iter;
 use std::marker::PhantomData;
-use std::sync::atomic::AtomicUsize;
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::{Arc, Mutex};
 
 use unicode_width::UnicodeWidthStr;
@@ -97,7 +98,7 @@ pub struct SelectView<T = String> {
     // The list that `items` follow, if any (see `items_from`).
     source: Option<ItemsSource<T>>,
 
-    popup_state: Arc<PopupState<T>>,
+    popup_state: Arc<PopupState>,
 }
 
 impl<T: 'static + Send + Sync> Default for SelectView<T> {
@@ -397,7 +398,7 @@ impl<T: 'static + Send + Sync> SelectView<T> {
             // value too.
             self.apply_pick();
             Arc::get_mut(&mut self.items[i].value)?;
-            let item = &mut self.items_in_place()[i];
+            let item = &mut self.items_mut()[i];
             let value = Arc::get_mut(&mut item.value)?;
             Some((&mut item.label, value))
         }
@@ -417,7 +418,7 @@ impl<T: 'static + Send + Sync> SelectView<T> {
     where
         T: Clone,
     {
-        self.items_in_place()
+        self.items_mut()
             .iter_mut()
             .map(|item| (&mut item.label, Arc::make_mut(&mut item.value)))
     }
@@ -432,7 +433,7 @@ impl<T: 'static + Send + Sync> SelectView<T> {
         &mut self,
     ) -> impl iter::DoubleEndedIterator<Item = (&mut StyledString, Option<&mut T>)>
     + iter::ExactSizeIterator {
-        self.items_in_place()
+        self.items_mut()
             .iter_mut()
             .map(|item| (&mut item.label, Arc::get_mut(&mut item.value)))
     }
@@ -654,7 +655,7 @@ impl<T: 'static + Send + Sync> SelectView<T> {
         LabelFn: Fn(&T) -> S + Send + Sync + 'static,
     {
         self.source = Some(ItemsSource {
-            list: Arc::new(KeyedList {
+            list: Box::new(KeyedList {
                 list: list.into(),
                 key,
                 label,
@@ -688,15 +689,9 @@ impl<T: 'static + Send + Sync> SelectView<T> {
     // Catches up with what changed the items without the view: a pick from a popup menu built
     // for older items, and the list that the items follow.
     fn catch_up(&mut self) {
-        // The pick is found in the items that the menu showed, or else in those of the list.
-        let missing = self
-            .popup_state
-            .take_pick()
-            .and_then(|pick| self.select_pick(pick));
+        // Before the rebuild, which gives new ids to the items that moved.
+        self.apply_pick();
         self.rebuild();
-        if let Some(pick) = missing {
-            self.select_pick(pick);
-        }
     }
 
     // Rebuilds the items if the list that they follow changed since the last build.
@@ -711,6 +706,11 @@ impl<T: 'static + Send + Sync> SelectView<T> {
         // The rows shown before the first build didn't come from the list: its key function may
         // not read them. An empty list stands for the one before it, so its selection can come
         // back.
+        let shown: &[Item<T>] = if source.shown.is_none() {
+            &[]
+        } else {
+            &self.items
+        };
         let previous = if source.shown.is_none() {
             None
         } else if focus < self.items.len() {
@@ -724,7 +724,7 @@ impl<T: 'static + Send + Sync> SelectView<T> {
                 index: 0,
             })
         };
-        let rebuilt = source.list.rebuild(previous);
+        let rebuilt = source.list.rebuild(shown, previous);
         source.shown = Some(rebuilt.version);
         let mut old = std::mem::replace(&mut self.items, rebuilt.items);
         if self.items.is_empty() && focus < old.len() {
@@ -803,10 +803,7 @@ impl<T: 'static + Send + Sync> SelectView<T> {
         // A pick from a popup menu built for older items counts as soon as it's made.
         let picked = self
             .popup_state
-            .stale_pick
-            .lock()
-            .unwrap()
-            .as_ref()
+            .pick()
             .and_then(|pick| self.find_pick(pick));
         picked.unwrap_or_else(|| self.focus.load(std::sync::atomic::Ordering::Relaxed))
     }
@@ -1027,14 +1024,12 @@ impl<T: 'static + Send + Sync> SelectView<T> {
         // TODO: cache it?
         let mut tree = menu::Tree::new();
         let generation = self.popup_state.generation();
-        let list = self.source.as_ref().map(|source| Arc::clone(&source.list));
         for (i, item) in self.items.iter().enumerate() {
             let focus = Arc::clone(&self.focus);
             let popup_state = Arc::clone(&self.popup_state);
             let on_submit = self.on_submit.as_ref().cloned();
             let value = Arc::clone(&item.value);
             let id = item.id;
-            let list = list.clone();
             tree.add_leaf(item.label.source(), move |s| {
                 if popup_state.generation() == generation {
                     focus.store(i, std::sync::atomic::Ordering::Relaxed);
@@ -1042,11 +1037,7 @@ impl<T: 'static + Send + Sync> SelectView<T> {
                     popup_state.take_pick();
                 } else {
                     // The items changed since the menu was built: `i` may be another item.
-                    popup_state.set_pick(Pick {
-                        id,
-                        value: Arc::clone(&value),
-                        list: list.clone(),
-                    });
+                    popup_state.set_pick(id);
                 }
                 if let Some(ref on_submit) = on_submit {
                     on_submit(s, &value);
@@ -1400,49 +1391,27 @@ impl<T: 'static + Send + Sync> View for SelectView<T> {
 }
 
 impl<T> SelectView<T> {
-    // Where the items hold the item that a popup menu picked, or else one with the same key, if
-    // the view followed a list when the menu was built or follows one now.
-    fn find_pick(&self, pick: &Pick<T>) -> Option<usize> {
-        let list = pick
-            .list
-            .as_ref()
-            .or(self.source.as_ref().map(|source| &source.list));
-        self.items
-            .iter()
-            .position(|item| item.id == pick.id)
-            .or_else(|| list?.position(&self.items, &pick.value))
+    // Where the items hold the item that a popup menu picked.
+    fn find_pick(&self, pick: ItemId) -> Option<usize> {
+        self.items.iter().position(|item| item.id == pick)
     }
 
-    // Selects what a popup menu built for older items picked. Returns the pick if the items
-    // don't hold it.
-    fn select_pick(&mut self, pick: Pick<T>) -> Option<Pick<T>> {
-        let Some(index) = self.find_pick(&pick) else {
-            return Some(pick);
-        };
-        self.focus
-            .store(index, std::sync::atomic::Ordering::Relaxed);
-        None
-    }
-
-    // Selects what a popup menu built for older items picked, if the items hold it.
+    // Selects what a popup menu built for older items picked, if the items still hold it.
     fn apply_pick(&mut self) {
-        if let Some(pick) = self.popup_state.take_pick() {
-            self.select_pick(pick);
+        if let Some(index) = self
+            .popup_state
+            .take_pick()
+            .and_then(|pick| self.find_pick(pick))
+        {
+            self.focus
+                .store(index, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
     // The items, to change them: the view stops following its list, if any.
     fn items_mut(&mut self) -> &mut Vec<Item<T>> {
-        self.items_in_place();
-        self.popup_state.items_changed();
-        &mut self.items
-    }
-
-    // The items, to change them without moving any: open popup menus stay valid. The view stops
-    // following its list, if any.
-    fn items_in_place(&mut self) -> &mut [Item<T>] {
-        // A pick found by key needs the list.
         self.apply_pick();
+        self.popup_state.items_changed();
         self.source = None;
         self.invalidate();
         &mut self.items
@@ -1457,8 +1426,7 @@ impl<T> SelectView<T> {
 
 // The list a `SelectView` follows.
 struct ItemsSource<T> {
-    // Shared with the popup menus, to find their picks by key.
-    list: Arc<dyn ItemList<T>>,
+    list: Box<dyn ItemList<T>>,
     // The version of the list that the view's items were built from.
     shown: Option<Version>,
     // The item selected before the list became empty, to select it again if it comes back.
@@ -1471,11 +1439,9 @@ trait ItemList<T>: Send + Sync {
     fn version(&self) -> Version;
 
     // Builds the items of the current list, and finds where to select the item that `previous`
-    // selected.
-    fn rebuild(&self, previous: Option<Previous<'_, T>>) -> Rebuilt<T>;
-
-    // Where `items` hold the item with the key of `value`.
-    fn position(&self, items: &[Item<T>], value: &T) -> Option<usize>;
+    // selected. An item that keeps its key at its index in `shown` keeps its id, so that open
+    // popup menus still find it.
+    fn rebuild(&self, shown: &[Item<T>], previous: Option<Previous<'_, T>>) -> Rebuilt<T>;
 }
 
 // The items a view showed before a rebuild, and which one was selected.
@@ -1551,14 +1517,19 @@ where
         self.list.version()
     }
 
-    fn rebuild(&self, previous: Option<Previous<'_, T>>) -> Rebuilt<T> {
+    fn rebuild(&self, shown: &[Item<T>], previous: Option<Previous<'_, T>>) -> Rebuilt<T> {
         let snapshot = self.list.snapshot();
         let version = snapshot.version();
         let list = snapshot.into_value();
-        let items: Vec<Item<T>> = L::as_ref(&list)
+        let mut items: Vec<Item<T>> = L::as_ref(&list)
             .iter()
             .map(|value| Item::new((self.label)(value).into(), value.clone()))
             .collect();
+        for (item, old) in items.iter_mut().zip(shown) {
+            if (self.key)(&item.value) == (self.key)(&old.value) {
+                item.id = old.id;
+            }
+        }
         let focus = self.reselect(previous, &items);
         Rebuilt {
             items,
@@ -1566,35 +1537,22 @@ where
             focus,
         }
     }
-
-    fn position(&self, items: &[Item<T>], value: &T) -> Option<usize> {
-        let key = (self.key)(value);
-        items.iter().position(|item| (self.key)(&item.value) == key)
-    }
 }
 
 // What a `SelectView` shares with the popup menus that it opens.
-struct PopupState<T> {
-    // Changes whenever items move, or get added or removed: from then on, menus built before can't select by index.
+struct PopupState {
+    // Changes whenever the items change: from then on, menus built before can't select by
+    // index, and select by item id instead.
     generation: AtomicUsize,
-    // What such a menu picked last, for the view to select.
-    stale_pick: Mutex<Option<Pick<T>>>,
+    // The id of the item that such a menu picked last, for the view to select, or 0.
+    stale_pick: AtomicU64,
 }
 
-// What a popup menu picked.
-struct Pick<T> {
-    // The id of the item, which in-place changes keep, unlike its value.
-    id: u64,
-    value: Arc<T>,
-    // The list that the view followed when the menu was built, to find the value by key.
-    list: Option<Arc<dyn ItemList<T>>>,
-}
-
-impl<T> PopupState<T> {
+impl PopupState {
     fn new() -> Arc<Self> {
         Arc::new(PopupState {
             generation: AtomicUsize::new(0),
-            stale_pick: Mutex::new(None),
+            stale_pick: AtomicU64::new(0),
         })
     }
 
@@ -1607,12 +1565,21 @@ impl<T> PopupState<T> {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
-    fn set_pick(&self, pick: Pick<T>) {
-        *self.stale_pick.lock().unwrap() = Some(pick);
+    fn pick(&self) -> Option<ItemId> {
+        let id = self.stale_pick.load(std::sync::atomic::Ordering::Relaxed);
+        NonZeroU64::new(id).map(ItemId)
     }
 
-    fn take_pick(&self) -> Option<Pick<T>> {
-        self.stale_pick.lock().unwrap().take()
+    fn set_pick(&self, pick: ItemId) {
+        self.stale_pick
+            .store(pick.0.get(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn take_pick(&self) -> Option<ItemId> {
+        let id = self
+            .stale_pick
+            .swap(0, std::sync::atomic::Ordering::Relaxed);
+        NonZeroU64::new(id).map(ItemId)
     }
 }
 
@@ -1620,17 +1587,21 @@ impl<T> PopupState<T> {
 struct Item<T> {
     label: StyledString,
     value: Arc<T>,
-    // Unique to the item, and kept when it changes in place: a popup menu finds its pick with it.
-    id: u64,
+    id: ItemId,
 }
 
+// Identifies an item, also when it changes in place: a popup menu finds its pick with it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ItemId(NonZeroU64);
+
 // The id of the next item that any `SelectView` builds.
-static NEXT_ITEM_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NEXT_ITEM_ID: AtomicU64 = AtomicU64::new(1);
 
 impl<T> Item<T> {
     fn new(label: StyledString, value: T) -> Self {
         let value = Arc::new(value);
         let id = NEXT_ITEM_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = ItemId(NonZeroU64::new(id).expect("item ids start at 1, and don't wrap around"));
         Item { label, value, id }
     }
 }
@@ -1981,27 +1952,6 @@ mod list_tests {
     }
 
     #[test]
-    fn a_popup_menu_opened_before_the_list_changed_selects_what_it_showed() {
-        let list = Shared::new(rows(0..5));
-        let (mut siv, submits) = open_popup(following(&list));
-        list.set(rows([9, 0, 1, 2, 3, 4]));
-        siv.layout(SIZE);
-
-        // "row 2".
-        pick(&mut siv, 2);
-        assert_eq!(
-            *submits.lock().unwrap(),
-            [Submit {
-                picked: 2,
-                selected: Some(2)
-            }]
-        );
-        assert_eq!(selected_in(&mut siv), Some(2));
-        siv.layout(SIZE);
-        assert_eq!(selected_in(&mut siv), Some(2));
-    }
-
-    #[test]
     fn a_popup_pick_that_the_list_dropped_keeps_the_selection() {
         let list = Shared::new(rows(0..5));
         let (mut siv, _) = open_popup(following(&list));
@@ -2016,25 +1966,41 @@ mod list_tests {
         siv.on_event(Event::Key(Key::Enter));
     }
 
-    #[test]
-    fn a_popup_pick_is_found_in_the_list_that_comes_next() {
-        let list = Shared::new(rows(0..5));
-        let (mut siv, _) = open_popup(following(&list));
-        list.set(rows(0..2));
+    // Inserts "row 9" above the items of the view.
+    fn insert_above(siv: &mut Cursive) {
+        with_list(siv, |view| {
+            view.insert_item(0, "row 9", rows([9]).remove(0))
+        });
         siv.layout(SIZE);
-
-        // "row 4", gone, then back.
-        pick(&mut siv, 4);
-        list.set(rows(0..5));
-        siv.layout(SIZE);
-        assert_eq!(selected_in(&mut siv), Some(4));
     }
 
     #[test]
-    fn a_popup_without_a_list_selects_the_picked_item_after_an_insertion() {
-        let (mut siv, _) = open_popup(plain());
-        with_list(&mut siv, |view| {
-            view.insert_item(0, "row 9", rows([9]).remove(0));
+    fn a_popup_menu_opened_before_an_insertion_selects_what_it_showed() {
+        let (mut siv, submits) = open_popup(plain());
+        insert_above(&mut siv);
+
+        // "row 2".
+        pick(&mut siv, 2);
+        assert_eq!(
+            *submits.lock().unwrap(),
+            [Submit {
+                picked: 2,
+                selected: Some(2)
+            }]
+        );
+        siv.layout(SIZE);
+        assert_eq!(selected_in(&mut siv), Some(2));
+    }
+
+    #[test]
+    fn a_popup_menu_stays_valid_when_its_list_grows_at_the_end() {
+        let list = Shared::new(rows(0..5));
+        let (mut siv, _) = open_popup(following(&list));
+        list.update(|rows| {
+            rows.push(Row {
+                id: 5,
+                name: String::from("row 5"),
+            })
         });
         siv.layout(SIZE);
 
@@ -2042,6 +2008,19 @@ mod list_tests {
         pick(&mut siv, 2);
         siv.layout(SIZE);
         assert_eq!(selected_in(&mut siv), Some(2));
+    }
+
+    #[test]
+    fn a_popup_pick_of_an_item_that_its_list_moved_selects_nothing() {
+        let list = Shared::new(rows(0..5));
+        let (mut siv, _) = open_popup(following(&list));
+        list.set(rows([9, 0, 1, 2, 3, 4]));
+        siv.layout(SIZE);
+
+        // "row 2", whose index changed.
+        pick(&mut siv, 2);
+        siv.layout(SIZE);
+        assert_eq!(selected_in(&mut siv), Some(0));
     }
 
     // A plain view of rows 0 to 4.
@@ -2072,10 +2051,7 @@ mod list_tests {
     #[test]
     fn the_last_popup_pick_wins() {
         let (mut siv, _) = open_popup(plain());
-        with_list(&mut siv, |view| {
-            view.insert_item(0, "row 9", rows([9]).remove(0));
-        });
-        siv.layout(SIZE);
+        insert_above(&mut siv);
 
         // "row 2" from the menu built before the insertion, then "row 3" from a new one.
         pick(&mut siv, 2);
@@ -2087,28 +2063,9 @@ mod list_tests {
     }
 
     #[test]
-    fn a_popup_pick_is_found_by_key_after_the_view_stopped_following() {
-        let list = Shared::new(rows(0..5));
-        let (mut siv, _) = open_popup(following(&list));
-        list.set(rows([9, 0, 1, 2, 3, 4]));
-        siv.layout(SIZE);
-        with_list(&mut siv, |view| {
-            view.add_item("row 10", rows([10]).remove(0))
-        });
-        siv.layout(SIZE);
-
-        // "row 2".
-        pick(&mut siv, 2);
-        siv.layout(SIZE);
-        assert_eq!(selected_in(&mut siv), Some(2));
-    }
-
-    #[test]
     fn a_selection_made_after_a_popup_pick_wins() {
-        let list = Shared::new(rows(0..5));
-        let (mut siv, _) = open_popup(following(&list));
-        list.set(rows([9, 0, 1, 2, 3, 4]));
-        siv.layout(SIZE);
+        let (mut siv, _) = open_popup(plain());
+        insert_above(&mut siv);
 
         pick(&mut siv, 2);
         with_list(&mut siv, |view| {
@@ -2120,10 +2077,8 @@ mod list_tests {
 
     #[test]
     fn events_after_a_popup_pick_start_from_the_picked_item() {
-        let list = Shared::new(rows(0..5));
-        let (mut siv, _) = open_popup(following(&list));
-        list.set(rows([9, 0, 1, 2, 3, 4]));
-        siv.layout(SIZE);
+        let (mut siv, _) = open_popup(plain());
+        insert_above(&mut siv);
 
         // "row 2", then autojump to the next item starting with 'r'.
         pick(&mut siv, 2);
@@ -2134,10 +2089,8 @@ mod list_tests {
 
     #[test]
     fn removing_a_picked_item_selects_its_neighbour() {
-        let list = Shared::new(rows(0..5));
-        let (mut siv, _) = open_popup(following(&list));
-        list.set(rows([9, 0, 1, 2, 3, 4]));
-        siv.layout(SIZE);
+        let (mut siv, _) = open_popup(plain());
+        insert_above(&mut siv);
 
         // "row 2", at index 3.
         pick(&mut siv, 2);
