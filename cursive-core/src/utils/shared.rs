@@ -284,7 +284,7 @@ fn check_outside_derived_function() {
     debug_assert!(
         DERIVED_DEPTH.try_with(Cell::get).unwrap_or(0) == 0,
         "a `Shared` or `Derived` value was used in the function of a derived value: such a \
-         function must only use its arguments (use `map2` to follow two values)"
+         function must only use its arguments (use `map2` or `zip` to follow several values)"
     );
 }
 
@@ -893,9 +893,85 @@ impl<T: Send + Sync + 'static> Inputs for Derived<T> {
     }
 }
 
-// Implements `Inputs` for a tuple of `$n` derived values.
-macro_rules! tuple_inputs {
-    ($n:literal; $($value:ident $index:tt),+) => {
+impl<T: Send + Sync + 'static> Inputs for Vec<Derived<T>> {
+    type Versions = Vec<Version>;
+    type Snapshots = Vec<Snapshot<T>>;
+
+    fn versions(&self, read: Read) -> Vec<Version> {
+        self.iter().map(|input| input.node.version(read)).collect()
+    }
+
+    fn snapshots(&self, read: Read) -> Vec<Snapshot<T>> {
+        self.iter().map(|input| input.node.snapshot(read)).collect()
+    }
+
+    fn versions_of(snapshots: &Vec<Snapshot<T>>) -> Vec<Version> {
+        snapshots.iter().map(|snapshot| snapshot.version).collect()
+    }
+}
+
+// Public, but not reachable from outside the crate: `Zip` can't be implemented elsewhere.
+mod sealed {
+    use super::Derived;
+
+    // Something a derived value can follow: a `Shared` or `Derived` value, or a reference to one.
+    pub trait IntoDerived {
+        type Value: Send + Sync + 'static;
+
+        fn into_derived(self) -> Derived<Self::Value>;
+    }
+
+    // Implemented by the tuples that `Zip` is implemented for.
+    pub trait Sealed {
+        fn zip(self) -> Derived<<Self as super::Zip>::Values>
+        where
+            Self: super::Zip;
+    }
+}
+
+impl<T: Send + Sync + 'static> sealed::IntoDerived for Shared<T> {
+    type Value = T;
+
+    fn into_derived(self) -> Derived<T> {
+        Derived::from(self)
+    }
+}
+
+impl<T: Send + Sync + 'static> sealed::IntoDerived for &Shared<T> {
+    type Value = T;
+
+    fn into_derived(self) -> Derived<T> {
+        Derived::from(self)
+    }
+}
+
+impl<T: Send + Sync + 'static> sealed::IntoDerived for Derived<T> {
+    type Value = T;
+
+    fn into_derived(self) -> Derived<T> {
+        self
+    }
+}
+
+impl<T: Send + Sync + 'static> sealed::IntoDerived for &Derived<T> {
+    type Value = T;
+
+    fn into_derived(self) -> Derived<T> {
+        self.clone()
+    }
+}
+
+/// Values that [`Derived::zip`] combines: a tuple of 2 to 8 [`Shared`] or [`Derived`] values, or
+/// references to them.
+pub trait Zip: sealed::Sealed {
+    /// A tuple of the values, as [`Arc`]s: `(Arc<A>, Arc<B>)` for a [`Shared<A>`] and a
+    /// [`Derived<B>`].
+    type Values: Send + Sync + 'static;
+}
+
+// For a tuple of `$n` values, implements `Inputs` (for derived values) and `Zip`.
+macro_rules! tuples {
+    ($n:literal; $($input:ident $value:ident $index:tt),+) => {
         impl<$($value: Send + Sync + 'static),+> Inputs for ($(Derived<$value>,)+) {
             type Versions = [Version; $n];
             type Snapshots = ($(Snapshot<$value>,)+);
@@ -912,10 +988,31 @@ macro_rules! tuple_inputs {
                 [$(snapshots.$index.version),+]
             }
         }
+
+        impl<$($input: sealed::IntoDerived),+> Zip for ($($input,)+) {
+            type Values = ($(Arc<$input::Value>,)+);
+        }
+
+        impl<$($input: sealed::IntoDerived),+> sealed::Sealed for ($($input,)+) {
+            fn zip(self) -> Derived<<Self as Zip>::Values> {
+                Derived::computed(
+                    ($(self.$index.into_derived(),)+),
+                    |snapshots: &($(Snapshot<$input::Value>,)+)| {
+                        ($(Arc::clone(&snapshots.$index.value),)+)
+                    },
+                )
+            }
+        }
     };
 }
 
-tuple_inputs!(2; A 0, B 1);
+tuples!(2; A0 V0 0, A1 V1 1);
+tuples!(3; A0 V0 0, A1 V1 1, A2 V2 2);
+tuples!(4; A0 V0 0, A1 V1 1, A2 V2 2, A3 V3 3);
+tuples!(5; A0 V0 0, A1 V1 1, A2 V2 2, A3 V3 3, A4 V4 4);
+tuples!(6; A0 V0 0, A1 V1 1, A2 V2 2, A3 V3 3, A4 V4 4, A5 V5 5);
+tuples!(7; A0 V0 0, A1 V1 1, A2 V2 2, A3 V3 3, A4 V4 4, A5 V5 5, A6 V6 6);
+tuples!(8; A0 V0 0, A1 V1 1, A2 V2 2, A3 V3 3, A4 V4 4, A5 V5 5, A6 V6 6, A7 V7 7);
 
 /// A value computed by `f` from `inputs`, cached until they change.
 struct Computed<I: Inputs, T, F> {
@@ -1112,8 +1209,8 @@ impl<T: Send + Sync + 'static> Derived<T> {
     ///
     /// `f` must only use its argument: the result doesn't follow other values that it would
     /// read, and keeps showing what it computed from them. Using a `Shared` value in `f`,
-    /// directly or through a derived one, panics in debug builds: use
-    /// [`map2`](Self::map2) to follow two values.
+    /// directly or through a derived one, panics in debug builds: use [`map2`](Self::map2) or
+    /// [`zip`](Self::zip) to follow several values.
     pub fn map<U, F>(&self, f: F) -> Derived<U>
     where
         U: Send + Sync + 'static,
@@ -1125,9 +1222,8 @@ impl<T: Send + Sync + 'static> Derived<T> {
     /// Returns a value computed by `f` from this one and `other`.
     ///
     /// `f` runs when the result is read, and only if either value changed since the last time.
-    /// Like for [`map`](Self::map), it must only use its arguments. To combine more values,
-    /// combine the results again, or keep the values that change together in a single
-    /// [`Shared`].
+    /// Like for [`map`](Self::map), it must only use its arguments. To combine more values, use
+    /// [`zip`](Self::zip), or keep the values that change together in a single [`Shared`].
     ///
     /// The two values are read one after the other: if a value reached through both paths
     /// changes in between, `f` sees its old version on one side and its new one on the other.
@@ -1197,6 +1293,33 @@ impl<T: Send + Sync + 'static> Derived<T> {
         }
     }
 
+    /// Returns a value made of several others, to compute a value from all of them with
+    /// [`map`](Self::map).
+    ///
+    /// `sources` is a tuple of 2 to 8 [`Shared`] or [`Derived`] values, or references to them.
+    /// The result is a tuple of their values, as [`Arc`]s, and changes when any of them does.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use cursive_core::utils::shared::{Derived, Shared};
+    ///
+    /// let cpu = Shared::new(12);
+    /// let memory = Shared::new(2048);
+    /// let alerts = Shared::new(vec!["disk almost full"]);
+    /// let status = Derived::zip((&cpu, &memory, &alerts))
+    ///     .map(|(cpu, mem, alerts)| format!("{cpu}%, {mem} MiB, {} alerts", alerts.len()));
+    ///
+    /// cpu.set(50);
+    /// assert_eq!(*status.get(), "50%, 2048 MiB, 1 alerts");
+    /// ```
+    pub fn zip<Z>(sources: Z) -> Self
+    where
+        Z: Zip<Values = T>,
+    {
+        sealed::Sealed::zip(sources)
+    }
+
     // A value computed by `f` from `inputs`.
     fn computed<I, F>(inputs: I, f: F) -> Self
     where
@@ -1210,6 +1333,39 @@ impl<T: Send + Sync + 'static> Derived<T> {
                 cache: Cache::new(),
             }),
         }
+    }
+}
+
+impl<T: Send + Sync + 'static> Derived<Vec<Arc<T>>> {
+    /// Returns a value made of all the values of `sources`, to compute a value from all of them
+    /// with [`map`](Self::map).
+    ///
+    /// The result is a list of their values, as [`Arc`]s, in the same order, and changes when any
+    /// of them does. For a few values of different types, see [`zip`](Self::zip).
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use cursive_core::utils::shared::{Derived, Shared};
+    ///
+    /// let fields = vec![
+    ///     Shared::new(String::from("Ferris")),
+    ///     Shared::new(String::new()),
+    /// ];
+    /// let complete = Derived::zip_all(fields.iter().map(Derived::from).collect())
+    ///     .map(|fields| fields.iter().all(|field| !field.is_empty()));
+    ///
+    /// assert!(!*complete.get());
+    /// fields[1].set(String::from("ferris@example.com"));
+    /// assert!(*complete.get());
+    /// ```
+    pub fn zip_all(sources: Vec<Derived<T>>) -> Self {
+        Derived::computed(sources, |snapshots: &Vec<Snapshot<T>>| {
+            snapshots
+                .iter()
+                .map(|snapshot| Arc::clone(&snapshot.value))
+                .collect()
+        })
     }
 }
 
@@ -1761,6 +1917,20 @@ mod tests {
         items.update(|items| items.push(7));
         assert_eq!(*text.get(), "4 items");
         assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn zip_follows_values_of_each_kind() {
+        let name = Shared::new("disk");
+        let used = Shared::new(10);
+        let total = Shared::new(100).map(|total| *total);
+        let status = Derived::zip((&name, used.clone(), &total))
+            .map(|(name, used, total)| format!("{name}: {used}/{total}"));
+        assert_eq!(*status.get(), "disk: 10/100");
+
+        name.set("ssd");
+        used.set(20);
+        assert_eq!(*status.get(), "ssd: 20/100");
     }
 
     #[test]
