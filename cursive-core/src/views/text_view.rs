@@ -581,15 +581,15 @@ impl TextView {
                 let snapshot = derived.snapshot();
                 // Unless the content changed since, through a shared handle.
                 let unchanged = Published {
-                    source: snapshot.version,
+                    source: snapshot.version(),
                     content: self.content.version(),
                 };
                 if state.published == Some(unchanged) {
                     return;
                 }
                 state.published = Some(Published {
-                    source: snapshot.version,
-                    content: self.publish(snapshot.value),
+                    source: snapshot.version(),
+                    content: self.publish(snapshot.into_value()),
                 });
             }
         }
@@ -599,8 +599,8 @@ impl TextView {
     fn publish(&self, text: InnerContentType) -> Version {
         let current = self.content.snapshot();
         // Equal text is not a change: don't invalidate every cached layout.
-        if *current.value == *text {
-            return current.version;
+        if **current.value() == *text {
+            return current.version();
         }
         self.content.replace_quietly(text)
     }
@@ -760,10 +760,9 @@ impl TextView {
     // Catches up with the shared content, dropping anything computed for
     // an older version.
     fn update_snapshot(&mut self) {
-        let Snapshot {
-            value: content,
-            version,
-        } = self.content.snapshot();
+        let snapshot = self.content.snapshot();
+        let version = snapshot.version();
+        let content = snapshot.into_value();
         if Some(version) != self.snapshot_version {
             // If text was only appended since, most rows are still valid.
             match self.rows_width {
