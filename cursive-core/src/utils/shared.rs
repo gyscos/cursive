@@ -422,10 +422,14 @@ impl<T> Root<T> {
     }
 }
 
-/// Whether an edit changed the value.
+/// Whether a change left a value as it was.
+///
+/// See [`Shared::set_if_changed`] and [`Shared::update_if_changed`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Edit {
+pub enum Edit {
+    /// The value changed, and so did its version.
     Changed,
+    /// The value stayed as it was, and so did its version.
     Unchanged,
 }
 
@@ -570,7 +574,8 @@ impl<T: Send + Sync + 'static> Shared<T> {
     /// Views following it show the new value at the next refresh, which this triggers (see the
     /// [module documentation](self)). This counts as a change even if the value is equal to the
     /// previous one: a view setting a value at each layout or draw, which a view reads, makes the
-    /// screen refresh at every poll of the event loop.
+    /// screen refresh at every poll of the event loop. [`set_if_changed`](Self::set_if_changed)
+    /// skips equal values.
     pub fn set(&self, value: T) {
         let mut state = self.root.lock();
         // Dropping the old value can wait until the lock is released.
@@ -589,6 +594,7 @@ impl<T: Send + Sync + 'static> Shared<T> {
     ///
     /// This always counts as a change, even if `f` leaves the value as it was, or panics after
     /// changing it (see [`set`](Self::set) about changes made at each layout).
+    /// [`update_if_changed`](Self::update_if_changed) lets `f` say whether it changed the value.
     ///
     /// If a view or a [`Snapshot`] still holds the current value, `f` runs on a copy of it (see
     /// [large values](self#large-values)).
@@ -600,6 +606,81 @@ impl<T: Send + Sync + 'static> Shared<T> {
         let result = f(Arc::make_mut(change.value()));
         change.finish();
         result
+    }
+
+    /// Replaces the value, unless it is equal to the current one.
+    ///
+    /// An equal value doesn't count as a change: the version stays the same, and the screen
+    /// doesn't refresh. The comparison and the change happen under the lock of the value, so a
+    /// change made by another thread in between is never lost.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use cursive_core::utils::shared::{Edit, Shared};
+    ///
+    /// let status = Shared::new("connected");
+    /// // A poller sets the status it found, again and again.
+    /// assert_eq!(status.set_if_changed("connected"), Edit::Unchanged);
+    /// assert_eq!(status.set_if_changed("offline"), Edit::Changed);
+    /// ```
+    pub fn set_if_changed(&self, value: T) -> Edit
+    where
+        T: PartialEq,
+    {
+        let mut change = Change::start(&self.root);
+        if **change.value() == value {
+            change.cancel();
+            // Dropped once the lock is released.
+            drop(value);
+            return Edit::Unchanged;
+        }
+        // Dropped once the lock is released.
+        let _old = std::mem::replace(change.value(), Arc::new(value));
+        change.finish();
+        Edit::Changed
+    }
+
+    /// Changes the value in place, counting it as a change only if `f` says so.
+    ///
+    /// Like [`update`](Self::update), except that `f` returns whether it changed the value. If it
+    /// returns [`Edit::Unchanged`], the version stays the same, and the screen doesn't refresh. It
+    /// must then leave the value as it was: views that already show it wouldn't show the change.
+    ///
+    /// As with `update`, `f` runs on a copy of the value if a view or a [`Snapshot`] still holds
+    /// it, even if it changes nothing.
+    ///
+    /// Returns what `f` returned.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use cursive_core::utils::shared::{Edit, Shared};
+    ///
+    /// let tags = Shared::new(vec![String::from("urgent")]);
+    /// let add = |tag: &str| {
+    ///     tags.update_if_changed(|tags| {
+    ///         if tags.iter().any(|t| t == tag) {
+    ///             return Edit::Unchanged;
+    ///         }
+    ///         tags.push(tag.to_owned());
+    ///         Edit::Changed
+    ///     })
+    /// };
+    /// assert_eq!(add("urgent"), Edit::Unchanged);
+    /// assert_eq!(add("later"), Edit::Changed);
+    /// ```
+    pub fn update_if_changed(&self, f: impl FnOnce(&mut T) -> Edit) -> Edit
+    where
+        T: Clone,
+    {
+        let mut change = Change::start(&self.root);
+        let edit = f(Arc::make_mut(change.value()));
+        match edit {
+            Edit::Changed => change.finish(),
+            Edit::Unchanged => change.cancel(),
+        };
+        edit
     }
 
     /// Changes the `Arc` holding the value in place, and returns the version after the change.
@@ -1316,5 +1397,24 @@ mod tests {
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| derived.get()));
         assert!(panicked.is_err());
         slot.lock().take();
+    }
+
+    #[test]
+    fn changes_that_keep_the_value_dont_refresh() {
+        let Counted { notifier, calls } = counted_notifier();
+        let shared = Shared::new(1);
+        let before = notifier.scope(|| shared.version());
+
+        assert_eq!(shared.set_if_changed(1), Edit::Unchanged);
+        assert_eq!(
+            shared.update_if_changed(|_| Edit::Unchanged),
+            Edit::Unchanged
+        );
+        assert_eq!(shared.version(), before);
+        assert_eq!(calls.get(), 0);
+
+        assert_eq!(shared.set_if_changed(2), Edit::Changed);
+        assert_ne!(shared.version(), before);
+        assert_eq!(calls.get(), 1);
     }
 }
