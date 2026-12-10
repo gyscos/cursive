@@ -3,7 +3,7 @@ use crate::{
     direction::{Direction, Orientation},
     event::{Callback, Event, EventResult, Key, MouseButton, MouseEvent},
     style::PaletteStyle,
-    utils::shared::{Shared, Writable},
+    utils::shared::{Edit, Shared, Writable},
     view::{CannotFocus, SizeConstraint, View},
 };
 use std::ops::Range;
@@ -145,7 +145,8 @@ impl SliderView {
     /// A value outside of the range shows at its closest end. Only changes made from this view,
     /// or through [`set_value`](Self::set_value), run the `on_change` callback, with the value
     /// that `value` stored: a part of a larger value may store another one. A step that leaves
-    /// it as it was doesn't run `on_change`.
+    /// it as it was doesn't run `on_change`. A write from another thread at the same moment can
+    /// make `on_change` see that value, or not run.
     ///
     /// The current value of the slider is dropped.
     ///
@@ -213,8 +214,15 @@ impl SliderView {
     /// without calling `on_change`: set the range before the value.
     pub fn set_range(&mut self, range: Range<usize>) {
         self.range = range;
-        // Writes the value moved into the new range, if it was outside.
-        self.store(self.get_value());
+        // Under the write: a value that another thread writes meanwhile, in the range, stays.
+        super::shared_write::edit(&self.value, |value| {
+            let clamped = self.clamp(**value);
+            if clamped == **value {
+                return Edit::Unchanged;
+            }
+            *value = Arc::new(clamped);
+            Edit::Changed
+        });
     }
 
     /// Gets the range of values.

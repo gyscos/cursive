@@ -137,6 +137,52 @@ fn a_slider_reports_the_value_that_was_stored() {
 }
 
 #[test]
+fn resizing_a_slider_keeps_a_value_written_from_another_thread_meanwhile() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread::JoinHandle;
+    use std::time::Duration;
+    // How long reading the value waits for the other thread: the slider may hold the value
+    // locked, and then the other thread writes after it.
+    const WAIT: Duration = Duration::from_millis(100);
+    // Runs the next time that the slider reads the value.
+    type Hook = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+    let hook: Hook = Arc::default();
+    let volume = Shared::new(3_usize);
+    let mut slider = SliderView::horizontal(10).shared_value(volume.lens(
+        {
+            let hook = Arc::clone(&hook);
+            move |volume| {
+                if let Some(hook) = hook.lock().unwrap().take() {
+                    hook();
+                }
+                *volume
+            }
+        },
+        |volume, value| *volume = value,
+    ));
+    slider.get_value();
+    let writer: Arc<Mutex<Option<JoinHandle<()>>>> = Arc::default();
+    *hook.lock().unwrap() = Some(Box::new({
+        let (volume, writer) = (volume.clone(), Arc::clone(&writer));
+        move || {
+            let (done, written) = mpsc::channel();
+            *writer.lock().unwrap() = Some(std::thread::spawn(move || {
+                volume.set(5);
+                let _ = done.send(());
+            }));
+            let _ = written.recv_timeout(WAIT);
+        }
+    }));
+    // Read again.
+    volume.set(3);
+
+    slider.set_range(0..9);
+    writer.lock().unwrap().take().unwrap().join().unwrap();
+    assert_eq!(*volume.get(), 5);
+}
+
+#[test]
 fn a_select_view_follows_its_shared_selection_and_changes_it() {
     let city = Shared::new(String::from("Lyon"));
     let mut select = SelectView::new()
@@ -200,6 +246,54 @@ fn an_outside_change_selects_the_first_item_with_the_value() {
     assert_eq!(select.selected_id(), Some(2));
     size.set(1);
     assert_eq!(select.selected_id(), Some(0));
+}
+
+#[test]
+fn a_bound_list_lets_the_selected_item_change() {
+    let city = Shared::new(String::from("a"));
+    let mut select = SelectView::new()
+        .with_all_str(["a", "b"])
+        .shared_selection(&city);
+    select.set_selection(1);
+    assert!(select.get_item_mut(1).is_some());
+}
+
+#[test]
+fn removing_the_selected_first_item_runs_on_select() {
+    let city = Shared::new(String::from("a"));
+    let selected = Shared::new(String::new());
+    let mut select = SelectView::new()
+        .with_all_str(["a", "b"])
+        .shared_selection(&city)
+        .on_select({
+            let selected = selected.clone();
+            move |_, city: &String| selected.set(city.clone())
+        });
+    let callback = select.remove_item(0);
+    callback(&mut Cursive::new());
+    assert_eq!(*city.get(), "b");
+    assert_eq!(*selected.get(), "b");
+}
+
+#[test]
+fn enter_submits_the_highlighted_item_that_a_lens_stores_as_another() {
+    // At least one guest: no guest is stored as one.
+    let guests = Shared::new(5_u32);
+    let submitted = Shared::new(None);
+    let mut select = SelectView::new()
+        .with_all([("None", 0_u32), ("One", 1), ("Two", 2)])
+        .shared_selection(guests.lens(|guests| *guests, |guests, n| *guests = n.max(1)))
+        .on_submit({
+            let submitted = submitted.clone();
+            move |_, guests: &u32| submitted.set(Some(*guests))
+        });
+
+    // No item has 5: the first one is highlighted.
+    if let EventResult::Consumed(Some(callback)) = select.on_event(Event::Key(Key::Enter)) {
+        callback(&mut Cursive::new());
+    }
+    assert_eq!(*guests.get(), 1);
+    assert_eq!(*submitted.get(), Some(0));
 }
 
 #[test]
@@ -487,4 +581,43 @@ fn a_bound_text_view_is_laid_out_once_per_change() {
     siv.layout(size);
     let changed = passes.swap(0, Ordering::Relaxed);
     assert_eq!((first, unchanged, changed), (1, 1, 1));
+}
+
+#[test]
+fn an_edit_view_changed_while_it_is_measured_is_measured_again() {
+    use crate::view::ViewWrapper;
+    use crate::views::EditView;
+    use std::sync::Mutex;
+
+    // Changes the text right after the parent reads the key, as another thread could.
+    struct Racing {
+        inner: EditView,
+        text: Shared<String>,
+        next: Mutex<Option<String>>,
+    }
+
+    impl ViewWrapper for Racing {
+        crate::wrap_impl!(self.inner: EditView);
+
+        fn wrap_layout_key(&self) -> u64 {
+            let key = self.inner.layout_key();
+            if let Some(next) = self.next.lock().unwrap().take() {
+                self.text.set(next);
+            }
+            key
+        }
+    }
+
+    let text = Shared::new(String::from("ab"));
+    let mut layout = LinearLayout::horizontal().child(Racing {
+        inner: EditView::new().shared_content(&text),
+        text: text.clone(),
+        next: Mutex::new(Some(String::from("abcdefgh"))),
+    });
+    let constraint = Vec2::new(50, 1);
+    assert_eq!(layout.required_size(constraint), Vec2::new(9, 1));
+
+    // As wide as the text that the key was read from.
+    text.set(String::from("xy"));
+    assert_eq!(layout.required_size(constraint), Vec2::new(3, 1));
 }

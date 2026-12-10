@@ -750,10 +750,11 @@ fn make_small_stars(length: usize) -> &'static str {
 
 impl View for EditView {
     fn layout_key(&self) -> u64 {
-        // The width of the latest content: `required_size` catches up with it.
+        // The version of the content, rather than its width: if it changes before
+        // `required_size` reads it, this key is never given again.
         crate::view::combine_layout_key(
             crate::view::layout_key_seed::<Self>(),
-            &self.shared.get().width(),
+            &self.shared.version(),
         )
     }
 

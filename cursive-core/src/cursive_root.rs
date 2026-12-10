@@ -161,7 +161,8 @@ impl Cursive {
 
     /// Runs `f` on this thread, with the latest value of `source`, after it changes.
     ///
-    /// `source` is a [`Shared`](crate::utils::shared::Shared) or [`Derived`] value, or a
+    /// `source` is a [`Shared`](crate::utils::shared::Shared), [`Derived`] or
+    /// [`Writable`](crate::utils::shared::Writable) value (such as a part of a value), or a
     /// reference to one. Use it for side effects of a change that no view shows: saving a
     /// setting, moving the focus, or opening a dialog.
     ///

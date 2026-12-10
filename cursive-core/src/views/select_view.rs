@@ -32,18 +32,20 @@ struct Unmatched {
     items: u64,
 }
 
-/// A shared selection, with the value of it that the focus last moved to, or that the view set:
-/// while the value stays equal, the focus may stay on a later item that has it too.
+/// A shared selection, with the version of it that the focus last moved to, or that the view
+/// set: while the version stays, the focus may stay on a later item that has its value too.
+///
+/// A version rather than the value: keeping the `Arc` of an item would keep it from being
+/// changed (see `SelectView::get_item_mut`).
 struct Binding<T> {
     selection: SharedSelection<T>,
-    followed: Option<Arc<T>>,
+    followed: Option<Version>,
 }
 
 impl<T: Send + Sync + 'static> Binding<T> {
     // Sets the shared selection to a copy of `value`.
-    fn select(&mut self, value: &Arc<T>) {
-        self.selection.select(value);
-        self.followed = Some(Arc::clone(value));
+    fn select(&mut self, value: &T) {
+        self.followed = Some(self.selection.select(value));
     }
 }
 
@@ -502,9 +504,10 @@ impl<T: 'static + Send + Sync> SelectView<T> {
             // Its neighbour takes its place.
             self.share_selection();
         }
-        if focus < id || focus == 0 {
+        if focus < id {
             return Callback::dummy();
         }
+        // Another item at the index of the selection, or the same one at another index.
         self.make_select_cb().unwrap_or_else(Callback::dummy)
     }
 
@@ -727,10 +730,7 @@ impl<T: 'static + Send + Sync> SelectView<T> {
         let snapshot = shared.value().snapshot();
         let focus = self.focus.load(std::sync::atomic::Ordering::Relaxed);
         let matches = |item: &Item<T>| shared.matches(&item.value, snapshot.value());
-        let is_followed = binding
-            .followed
-            .as_ref()
-            .is_some_and(|followed| shared.matches(followed, snapshot.value()));
+        let is_followed = binding.followed == Some(snapshot.version());
         if is_followed && self.items.get(focus).is_some_and(matches) {
             return;
         }
@@ -745,7 +745,7 @@ impl<T: 'static + Send + Sync> SelectView<T> {
         match self.items.iter().position(matches) {
             Some(i) => {
                 self.focus.store(i, std::sync::atomic::Ordering::Relaxed);
-                binding.followed = Some(Arc::clone(snapshot.value()));
+                binding.followed = Some(snapshot.version());
             }
             None => {
                 *unmatched = Some(versions);
@@ -902,13 +902,13 @@ impl<T: 'static + Send + Sync> SelectView<T> {
     }
 
     fn submit(&mut self) -> EventResult {
-        self.share_highlighted();
+        // Taken before it is shared: a lens may store the value of another item, which the
+        // selection would then follow.
+        let selection = self.selection();
+        self.share_selection();
         let cb = self.on_submit.clone().unwrap();
         // We return a Callback Arc<|s| cb(s, &*v)>
-        EventResult::Consumed(
-            self.selection()
-                .map(|v| Callback::from_fn(move |s| cb(s, &v))),
-        )
+        EventResult::Consumed(selection.map(|v| Callback::from_fn(move |s| cb(s, &v))))
     }
 
     fn on_char_event(&mut self, c: char) -> EventResult {

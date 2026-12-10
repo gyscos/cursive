@@ -90,14 +90,15 @@ impl<T: Send + Sync + 'static> SharedSelection<T> {
         (self.eq)(item, value)
     }
 
-    /// Sets the value to a copy of `item`, unless it is equal already.
-    pub(crate) fn select(&self, item: &T) {
+    /// Sets the value to a copy of `item`, unless it is equal already, and returns the version
+    /// after the change.
+    pub(crate) fn select(&self, item: &T) -> Version {
         edit_by(&self.value, self.eq, |value| {
             if (self.eq)(item, value) {
                 return Edit::Unchanged;
             }
             *value = Arc::new((self.clone)(item));
             Edit::Changed
-        });
+        })
     }
 }

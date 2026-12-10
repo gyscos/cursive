@@ -91,9 +91,10 @@ impl<T: Send + Sync + 'static> Writable<T> {
     /// See [`Shared::set`]. For a part of a value, this changes the whole value, which every
     /// value derived from it follows.
     pub fn set(&self, value: T) {
-        let value = Arc::new(value);
+        // Swapped with the old value, which is dropped after the value is unlocked.
+        let mut value = Arc::new(value);
         self.edit(Compare::Never, |current| {
-            *current = value;
+            std::mem::swap(current, &mut value);
             Edit::Changed
         });
     }
@@ -430,6 +431,28 @@ mod tests {
         let before = name.version();
         form.update(|f| f.age += 1);
         assert_ne!(name.version(), before);
+    }
+
+    #[test]
+    fn a_value_replaced_through_a_writable_can_read_it_when_dropped() {
+        type Slot = Arc<parking_lot::Mutex<Option<Shared<ReadOnDrop>>>>;
+
+        // Reads the value that holds it, when dropped.
+        struct ReadOnDrop(Slot);
+
+        impl Drop for ReadOnDrop {
+            fn drop(&mut self) {
+                if let Some(shared) = self.0.lock().as_ref() {
+                    shared.version();
+                }
+            }
+        }
+
+        let slot = Slot::default();
+        let shared = Shared::new(ReadOnDrop(Arc::clone(&slot)));
+        *slot.lock() = Some(shared.clone());
+        Writable::from(shared.clone()).set(ReadOnDrop(Arc::clone(&slot)));
+        slot.lock().take();
     }
 
     #[test]

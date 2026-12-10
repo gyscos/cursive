@@ -30,7 +30,8 @@
   Callbacks such as `on_change` don't run for these changes.
 - Add `Cursive::observe(value, |siv, value| ..)`, which runs code on the UI thread after a value
   changes, at most once per poll of the event loop, and `Cursive::remove_observer`.
-- `SelectView::insert_item` into an empty list selects the new item.
+- `SelectView::remove_item` of the selected first item returns the `on_select` callback for the
+  item that takes its place.
 - `SliderView` no longer has to be drawn one cell per step: `SliderView::length` takes a
   `SizeConstraint` (`Fixed(n)`, `Full`...), and spreads the steps evenly over the cells. With more
   steps than cells, the arrow keys still move one step at a time and a click picks the closest

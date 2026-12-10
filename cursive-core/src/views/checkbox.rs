@@ -181,10 +181,9 @@ impl Checkbox {
 
     /// Creates a new, labelled, unchecked checkbox.
     pub fn labelled<S: Into<StyledString>>(label: S) -> Self {
-        Checkbox {
-            label: label.into(),
-            ..Self::new()
-        }
+        let mut checkbox = Self::new();
+        checkbox.label = label.into();
+        checkbox
     }
 
     /// Sets a callback to be used when the state changes.
@@ -302,7 +301,8 @@ impl Checkbox {
     /// (see [`shared`](crate::utils::shared)). Only changes made from this view, or through
     /// [`set_checked`](Self::set_checked), run the `on_change` callback, with the state that
     /// `checked` stored: a part of a larger value may refuse a change. A toggle that it refuses
-    /// doesn't run `on_change`.
+    /// doesn't run `on_change`. A write from another thread at the same moment can make
+    /// `on_change` see that state, or not run.
     ///
     /// The current state of the checkbox is dropped.
     ///
