@@ -58,10 +58,28 @@
 //!
 //! # Equal values
 //!
-//! Setting a value counts as a change even if the new value is equal to the previous one: the
-//! screen refreshes, and the values derived from it compute again. [`Shared::set_if_changed`]
-//! skips equal values, for example for a status that a poller sets again and again, and
-//! [`Shared::update_if_changed`] lets the change say whether it changed anything.
+//! Setting a value counts as a change even if the new value is equal to the previous one, and so
+//! does computing a derived value again with an equal result: the screen refreshes, and the values
+//! derived from it compute again. [`Shared::set_if_changed`] skips equal values, for example for a
+//! status that a poller sets again and again, and [`Shared::update_if_changed`] lets the change
+//! say whether it changed anything. [`Derived::dedup`] keeps the version of a derived value when
+//! it is computed again with an equal result, so that nothing derived from it computes again:
+//!
+//! ```rust
+//! use cursive_core::utils::shared::Shared;
+//! use cursive_core::views::TextView;
+//!
+//! #[derive(Clone, Default)]
+//! struct Mail {
+//!     unread: Vec<String>,
+//!     selected: usize,
+//! }
+//!
+//! let mail = Shared::new(Mail::default());
+//! // Selecting another message doesn't format the count again.
+//! let unread = mail.map(|mail| mail.unread.len()).dedup();
+//! let badge = TextView::live(unread.map(|n| format!("{n} unread")));
+//! ```
 //!
 //! # How it works
 //!
@@ -121,6 +139,8 @@
 //! Each read checks the sources again, and a value reached through several paths (such as
 //! `a.map2(&a.map(f), g)`, nested again and again) is checked once per read, not once per path,
 //! unless another thread reads it at the same moment.
+//! [`dedup`](Derived::dedup) computes the value that it follows to know its version: the value
+//! that it compares.
 //!
 //! ## Other sources
 //!
@@ -163,7 +183,7 @@ use std::task::{Wake, Waker};
 /// It changes with every change of the value: an unchanged version means an unchanged value. A
 /// new version doesn't mean a different value: setting a value equal to the previous one, or
 /// computing a derived value again with an equal result, gives a new version, unless
-/// [`Shared::set_if_changed`] compares them.
+/// [`Shared::set_if_changed`] or [`Derived::dedup`] compares them.
 ///
 /// A version identifies a state of one value: compare it with other versions of the same value
 /// only. Two values can have the same version: a [`Derived`] made from a [`Shared`] has the
@@ -1330,6 +1350,54 @@ impl<K: PartialEq, T> Cache<K, T> {
     }
 }
 
+impl<T: PartialEq> Cache<Version, T> {
+    // Moves to the version of `input`, taking its value unless it is equal to the current one:
+    // the version then stays the same.
+    //
+    // Returns the value replaced, for the caller to hand to `Read::discard`: its destructor may
+    // read this value, or a value derived from it, which the caller may have locked.
+    fn follow_value(&mut self, input: &Snapshot<T>) -> Option<Arc<T>> {
+        if self.inputs == Some(input.version) {
+            return None;
+        }
+        // Before changing anything: the comparison may panic.
+        let is_equal = self.value.as_ref().is_some_and(|value| {
+            Arc::ptr_eq(value, &input.value) || in_derived_function(|| **value == *input.value)
+        });
+        self.inputs = Some(input.version);
+        if is_equal {
+            return None;
+        }
+        self.version = Version::new();
+        self.value.replace(Arc::clone(&input.value))
+    }
+}
+
+/// A value following another, that keeps its version while the other one changes to equal
+/// values.
+struct Dedup<T> {
+    source: Derived<T>,
+    cache: Lock<Cache<Version, T>>,
+}
+
+impl<T: PartialEq + Send + Sync + 'static> Node<T> for Dedup<T> {
+    fn version(&self, read: &Read) -> Version {
+        self.snapshot(read).version
+    }
+
+    fn snapshot(&self, read: &Read) -> Snapshot<T> {
+        let mut cache = self.cache.lock();
+        if cache.checked != Some(read.id) {
+            // Unused if the value is equal to the current one: it may then be the last holder of
+            // that value, if the source changed since.
+            let source = Held::new(self.source.node.snapshot(read), read);
+            read.discard(cache.follow_value(&source));
+            cache.checked = Some(read.id);
+        }
+        cache.snapshot(|| unreachable!("a checked value is known"))
+    }
+}
+
 impl<I, T, F> Node<T> for Computed<I, T, F>
 where
     I: Inputs,
@@ -1392,6 +1460,9 @@ impl<T: Send + Sync + 'static> Derived<T> {
     }
 
     /// Returns the current version.
+    ///
+    /// This only reads the versions of its sources, and runs no function, except the one of the
+    /// value that a [`dedup`](Self::dedup) follows: its version depends on that value.
     pub fn version(&self) -> Version {
         self.node.version(&Read::start())
     }
@@ -1399,7 +1470,8 @@ impl<T: Send + Sync + 'static> Derived<T> {
     /// Returns a value computed from this one by `f`.
     ///
     /// `f` runs when the result is read, and only if this value changed since the last time.
-    /// Each run gives a new version, even if its result is equal to the previous one.
+    /// Each run gives a new version, even if its result is equal to the previous one (see
+    /// [`dedup`](Self::dedup)).
     ///
     /// `f` must only use its argument: the result doesn't follow other values that it would
     /// read, and keeps showing what it computed from them. Using a `Shared` value in `f`,
@@ -1452,6 +1524,42 @@ impl<T: Send + Sync + 'static> Derived<T> {
             (self.clone(), other.into()),
             move |(first, second): &(Snapshot<T>, Snapshot<U>)| f(&first.value, &second.value),
         )
+    }
+
+    /// Returns a value following this one, that keeps its version when this one changes to an
+    /// equal value.
+    ///
+    /// When this value is computed again with an equal result, or comes from a [`Shared`] value
+    /// set to an equal value, the values derived from the result don't compute again, and views
+    /// showing it don't lay out again. The screen still refreshes, since the `Shared` value
+    /// changed.
+    ///
+    /// To know whether it changed, reading the version of the result computes this value.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use cursive_core::utils::shared::Shared;
+    ///
+    /// let items = Shared::new(vec!["a", "b"]);
+    /// let count = items.map(Vec::len).dedup();
+    /// let label = count.map(|n| format!("{n} items"));
+    ///
+    /// let before = label.version();
+    /// items.set(vec!["c", "d"]);
+    /// // Still 2 items: `label` doesn't compute again.
+    /// assert_eq!(label.version(), before);
+    /// ```
+    pub fn dedup(&self) -> Derived<T>
+    where
+        T: PartialEq,
+    {
+        Derived {
+            node: Arc::new(Dedup {
+                source: self.clone(),
+                cache: Cache::new(),
+            }),
+        }
     }
 
     /// Returns a value following `source`.
@@ -1516,7 +1624,7 @@ impl<T> fmt::Debug for Derived<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     // Counts calls to a function.
     #[derive(Clone, Default)]
@@ -2257,6 +2365,61 @@ mod tests {
         assert_eq!(reads.get(), 3);
     }
 
+    #[test]
+    fn reading_a_deduped_value_through_two_paths_reads_its_source_once() {
+        let reads = Calls::default();
+        let deduped = Derived::from_source(CountedReads {
+            shared: Shared::new(1),
+            reads: reads.clone(),
+        })
+        .dedup();
+        let both = deduped.map2(deduped.map(|v| v * 2), |a, b| a + b);
+        assert_eq!(*both.get(), 3);
+        assert_eq!(reads.get(), 1);
+        both.version();
+        assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn a_version_read_through_a_map_and_a_dedup_reads_a_source_once_with_each_method() {
+        let reads = Calls::default();
+        let source = Derived::from_source(CountedReads {
+            shared: Shared::new(1),
+            reads: reads.clone(),
+        });
+        let both = source.map(|v| v + 1).map2(source.dedup(), |a, b| a + b);
+        both.get();
+        assert_eq!(reads.get(), 1);
+        // The map asks for the version, and the dedup for the value.
+        both.version();
+        assert_eq!(reads.get(), 3);
+    }
+
+    #[test]
+    fn one_read_sees_one_value_of_a_deduped_value() {
+        let shared = Shared::new(1);
+        let deduped = Derived::from(&shared).dedup();
+        let reading = Arc::new(std::sync::Barrier::new(2));
+        let changed = Arc::new(std::sync::Barrier::new(2));
+        // Lets another thread change the value between the two reads of `deduped`.
+        let first = deduped.map({
+            let (reading, changed) = (Arc::clone(&reading), Arc::clone(&changed));
+            move |v| {
+                reading.wait();
+                changed.wait();
+                *v
+            }
+        });
+        let both = first.map2(deduped.map(|v| *v), |a, b| (*a, *b));
+        let writer = std::thread::spawn(move || {
+            reading.wait();
+            shared.set(2);
+            changed.wait();
+        });
+        assert_eq!(*both.get(), (1, 1));
+        writer.join().unwrap();
+    }
+
     // A counter that changes without any `Shared` value changing, which `Source` allows,
     // although screens don't refresh then.
     struct Counter {
@@ -2310,6 +2473,229 @@ mod tests {
         let count = counted(&Arc::new(AtomicU64::new(3)));
         let label = Shared::new("items").map(move |unit| format!("{} {unit}", count.get()));
         label.get();
+    }
+
+    #[test]
+    fn a_deduped_value_keeps_its_version_on_an_equal_result() {
+        let calls = Calls::default();
+        let items = Shared::new(vec![1, 2, 3]);
+        let count = items.map(Vec::len).dedup();
+        let text = count.map({
+            let calls = calls.clone();
+            move |n| {
+                calls.count();
+                format!("{n} items")
+            }
+        });
+        let before = text.snapshot();
+
+        items.set(vec![4, 5, 6]);
+        assert_eq!(text.version(), before.version());
+        assert_eq!(*text.get(), "3 items");
+        assert_eq!(calls.get(), 1);
+
+        items.update(|items| items.push(7));
+        assert_eq!(*text.get(), "4 items");
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn a_deduped_shared_value_keeps_its_version_when_set_to_an_equal_value() {
+        let shared = Shared::new(String::from("idle"));
+        let deduped = Derived::from(&shared).dedup();
+        let before = deduped.snapshot();
+
+        shared.set(String::from("idle"));
+        assert_eq!(deduped.version(), before.version());
+        shared.set(String::from("busy"));
+        assert_eq!(*deduped.get(), "busy");
+    }
+
+    #[test]
+    fn an_outdated_value_of_a_deduped_value_can_read_it_when_dropped() {
+        // Reads the deduped value when dropped.
+        struct Reader {
+            id: u32,
+            slot: Slot<Reader>,
+        }
+
+        impl PartialEq for Reader {
+            fn eq(&self, other: &Self) -> bool {
+                self.id == other.id
+            }
+        }
+
+        impl Drop for Reader {
+            fn drop(&mut self) {
+                if let Some(deduped) = self.slot.lock().as_ref() {
+                    deduped.version();
+                }
+            }
+        }
+
+        let slot: Slot<Reader> = Arc::default();
+        let reader = |id| Reader {
+            id,
+            slot: Arc::clone(&slot),
+        };
+        let shared = Shared::new(reader(0));
+        let deduped = Derived::from(&shared).dedup();
+        *slot.lock() = Some(deduped.clone());
+        deduped.get();
+
+        // Then only `deduped` holds the value that it replaces.
+        shared.set(reader(1));
+        deduped.version();
+        slot.lock().take();
+    }
+
+    // Equal to every other, and panics when compared while `panics` is set.
+    #[derive(Debug)]
+    struct PanicsOnEq {
+        value: u32,
+        panics: Arc<AtomicBool>,
+    }
+
+    impl PartialEq for PanicsOnEq {
+        fn eq(&self, other: &Self) -> bool {
+            assert!(!self.panics.swap(false, Ordering::SeqCst), "comparing");
+            self.value == other.value
+        }
+    }
+
+    #[test]
+    fn a_deduped_value_follows_its_source_after_a_comparison_panics() {
+        let panics = Arc::new(AtomicBool::new(false));
+        let source = Shared::new(1);
+        let deduped = source
+            .map({
+                let panics = Arc::clone(&panics);
+                move |&value| PanicsOnEq {
+                    value,
+                    panics: Arc::clone(&panics),
+                }
+            })
+            .dedup();
+        deduped.get();
+        source.set(2);
+        panics.store(true, Ordering::SeqCst);
+        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| deduped.get()));
+        assert!(read.is_err());
+        assert_eq!(deduped.get().value, 2);
+    }
+
+    // Reads, once, the deduped value in `slot` when dropped.
+    struct ReadsOnceOnDrop(Slot<ReadsOnceOnDrop>);
+
+    impl PartialEq for ReadsOnceOnDrop {
+        fn eq(&self, _other: &Self) -> bool {
+            true
+        }
+    }
+
+    impl Drop for ReadsOnceOnDrop {
+        fn drop(&mut self) {
+            let derived = self.0.lock().take();
+            if let Some(derived) = derived {
+                derived.version();
+            }
+        }
+    }
+
+    // A new `ReadsOnceOnDrop` at each read, with the version of `shared`.
+    struct NewAtEachRead {
+        shared: Shared<()>,
+        slot: Slot<ReadsOnceOnDrop>,
+    }
+
+    impl Source<ReadsOnceOnDrop> for NewAtEachRead {
+        fn version(&self) -> Version {
+            self.shared.version()
+        }
+
+        fn snapshot(&self) -> Snapshot<ReadsOnceOnDrop> {
+            let version = self.shared.version();
+            Snapshot::new(Arc::new(ReadsOnceOnDrop(Arc::clone(&self.slot))), version)
+        }
+    }
+
+    #[test]
+    fn an_equal_value_replaced_while_compared_can_read_a_derived_value_when_dropped() {
+        // Equal to any other; reads `slot` when dropped, and runs `on_eq` at each comparison.
+        struct Input {
+            slot: Slot<u8>,
+            on_eq: Arc<dyn Fn() + Send + Sync>,
+        }
+
+        impl PartialEq for Input {
+            fn eq(&self, _: &Self) -> bool {
+                (self.on_eq)();
+                true
+            }
+        }
+
+        impl Drop for Input {
+            fn drop(&mut self) {
+                if let Some(derived) = self.slot.lock().as_ref() {
+                    derived.version();
+                }
+            }
+        }
+
+        let slot: Slot<u8> = Arc::default();
+        let comparing = Arc::new(std::sync::Barrier::new(2));
+        let replaced = Arc::new(std::sync::Barrier::new(2));
+        let on_eq: Arc<dyn Fn() + Send + Sync> = Arc::new({
+            let (comparing, replaced) = (Arc::clone(&comparing), Arc::clone(&replaced));
+            let is_first = AtomicBool::new(true);
+            move || {
+                if is_first.swap(false, Ordering::SeqCst) {
+                    comparing.wait();
+                    replaced.wait();
+                }
+            }
+        });
+        let input = || Input {
+            slot: Arc::clone(&slot),
+            on_eq: Arc::clone(&on_eq),
+        };
+        let shared = Shared::new(input());
+        let derived = Derived::from(&shared).dedup().map(|_| 0);
+        derived.get();
+        *slot.lock() = Some(derived.clone());
+        // Compared with the first one, and replaced meanwhile: the comparison holds it last.
+        shared.set(input());
+        let writer = std::thread::spawn({
+            let (shared, last) = (shared.clone(), input());
+            move || {
+                comparing.wait();
+                shared.set(last);
+                replaced.wait();
+            }
+        });
+        derived.get();
+        writer.join().unwrap();
+        slot.lock().take();
+    }
+
+    #[test]
+    fn an_equal_value_can_read_its_deduped_value_when_dropped() {
+        let slot: Slot<ReadsOnceOnDrop> = Arc::default();
+        let shared = Shared::new(());
+        let deduped = Derived::from_source(NewAtEachRead {
+            shared: shared.clone(),
+            slot: Arc::clone(&slot),
+        })
+        .dedup();
+        deduped.get();
+        *slot.lock() = Some(deduped.clone());
+
+        // The source keeps the value that it gave until its next read, which drops it.
+        for _ in 0..2 {
+            shared.set(());
+            deduped.get();
+        }
+        assert!(slot.lock().is_none(), "the equal value was dropped");
     }
 
     #[test]

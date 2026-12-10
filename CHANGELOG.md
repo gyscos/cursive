@@ -21,6 +21,8 @@
 - Other crates can write sources that derived values follow, such as an adapter to a channel: the
   `Source` trait, `Derived::from_source`, `Version::new`, `Snapshot` (`new`, `version`, `value`),
   and `Shared::waker` for sources that learn about their changes through a `Waker`.
+- `Derived::dedup` keeps its version when its value changes to an equal one, so that the values
+  derived from it don't compute again.
 - `SliderView` no longer has to be drawn one cell per step: `SliderView::length` takes a
   `SizeConstraint` (`Fixed(n)`, `Full`...), and spreads the steps evenly over the cells. With more
   steps than cells, the arrow keys still move one step at a time and a click picks the closest
