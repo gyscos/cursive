@@ -13,9 +13,10 @@ use crate::{
     cursive_run::CursiveRunner,
     direction,
     event::{Event, EventResult},
+    observers::{self, ObserverId, Observers},
     printer::Printer,
     theme,
-    utils::shared::Notifier,
+    utils::shared::{Derived, Notifier},
     view::{self, Finder, IntoBoxedView, Position, View, ViewNotFound},
     views::{self, LayerPosition},
 };
@@ -60,6 +61,9 @@ pub struct Cursive {
     // How many layouts in a row asked for a refresh because their second pass was stale: see
     // `MAX_STALE_REFRESHES`.
     stale_refreshes: u32,
+
+    // Added with `observe`.
+    observers: Observers,
 
     last_size: Vec2,
 
@@ -132,6 +136,7 @@ impl Cursive {
             shared_changed,
             notifier,
             stale_refreshes: 0,
+            observers: Observers::default(),
             fps: None,
             user_data: Box::new(()),
             backend_calls: Vec::new(),
@@ -176,6 +181,76 @@ impl Cursive {
         if self.stale_refreshes < MAX_STALE_REFRESHES {
             self.stale_refreshes += 1;
             self.shared_changed.store(true, Ordering::Release);
+        }
+    }
+
+    /// Runs `f` on this thread, with the latest value of `source`, after it changes.
+    ///
+    /// `source` is a [`Shared`](crate::utils::shared::Shared) or [`Derived`] value, or a
+    /// reference to one. Use it for side effects of a change that no view shows: saving a
+    /// setting, moving the focus, or opening a dialog.
+    ///
+    /// `f` doesn't run when the value is set, but at the next poll of the event loop, and only
+    /// once for all the changes made since: it sees the latest value, and may miss the ones in
+    /// between. It doesn't run for the current value. A change that `f` makes to `source` runs
+    /// it again at the next poll. Like a change of a value that the views show, a change runs
+    /// the observers and refreshes the screen at most once per poll.
+    ///
+    /// Each run of the observers is followed by a redraw. Observing a value that a view changes
+    /// at every layout, such as the content of a view whose parent sets a new text in it at each
+    /// layout, therefore redraws the screen at every poll.
+    ///
+    /// The observer belongs to this `Cursive`, not to a view: it runs, and keeps `source` and
+    /// what `f` captures, until [`remove_observer`](Self::remove_observer) is called with the
+    /// returned id, which `f` can do itself. An observer added for a dialog is removed where the
+    /// dialog closes. To change a view when a value changes, a
+    /// [`BoundView`](crate::views::BoundView) lives and goes with the view.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use cursive_core::Cursive;
+    /// use cursive_core::utils::shared::Shared;
+    ///
+    /// let volume = Shared::new(0.5_f32);
+    /// let mut siv = Cursive::new();
+    /// siv.observe(&volume, |_, volume| {
+    ///     // Save the setting, set the volume of the player...
+    /// });
+    /// ```
+    pub fn observe<T, S, F>(&mut self, source: S, f: F) -> ObserverId
+    where
+        T: Send + Sync + 'static,
+        S: Into<Derived<T>>,
+        F: FnMut(&mut Cursive, &T) + 'static,
+    {
+        self.observers.add(source.into(), f)
+    }
+
+    /// Removes an observer added with [`observe`](Self::observe).
+    ///
+    /// Does nothing if it was removed already.
+    pub fn remove_observer(&mut self, id: ObserverId) {
+        self.observers.remove(id);
+    }
+
+    /// Returns whether a value that an observer follows changed since the last call.
+    ///
+    /// See [`observe`](Self::observe).
+    pub(crate) fn take_observed_changes(&self) -> bool {
+        self.observers.take_changes()
+    }
+
+    /// Runs the observers whose value changed since they last ran.
+    pub(crate) fn run_observers(&mut self) {
+        for id in self.observers.ids() {
+            // Unless an observer that ran before removed it.
+            let Some(observer) = self.observers.get(id) else {
+                continue;
+            };
+            if observer.run(self) == observers::Run::Behind {
+                self.observers.mark_changed();
+            }
         }
     }
 
@@ -1060,6 +1135,7 @@ impl Cursive {
     /// * Menubar
     /// * User data
     /// * Callback sink
+    /// * Observers
     ///
     /// After calling this, the cursive object will be as if newly created.
     pub fn dump(&mut self) -> crate::Dump {
@@ -1074,6 +1150,12 @@ impl Cursive {
             root_view: std::mem::replace(&mut self.root, root),
             theme: std::mem::take(&mut self.theme),
             user_data: std::mem::replace(&mut self.user_data, Box::new(())),
+            observers: {
+                let observers = std::mem::take(&mut self.observers);
+                // The observers that come after one calling `dump` are not run this time.
+                observers.mark_changed();
+                observers
+            },
         }
     }
 
@@ -1085,6 +1167,7 @@ impl Cursive {
     /// * All callbacks will be replaced.
     /// * Menubar will be replaced.
     /// * User Data will be replaced.
+    /// * Observers will be replaced.
     /// * The callback channel will be replaced - any previous call to
     ///   `cb_sink` on this instance will be disconnected.
     pub fn restore(&mut self, dump: Dump) {
@@ -1095,6 +1178,7 @@ impl Cursive {
         self.root = dump.root_view;
         self.theme = dump.theme;
         self.user_data = dump.user_data;
+        self.observers = dump.observers;
         self.clear();
     }
 }

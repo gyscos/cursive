@@ -146,10 +146,11 @@ where
     ///
     /// You should call this after [`process_events`][3].
     ///
-    /// It refreshes the screen if something was received, at the next frame
+    /// It runs the [observers](Cursive::observe) whose value changed, and
+    /// refreshes the screen if something was received, at the next frame
     /// of [`set_fps`](Cursive::set_fps), or if a
-    /// [`Shared`](crate::utils::shared::Shared) value that the views read
-    /// changed.
+    /// [`Shared`](crate::utils::shared::Shared) value that the views or the
+    /// observers read changed.
     ///
     /// [1]: CursiveRunner::run()
     /// [2]: CursiveRunner::step()
@@ -170,15 +171,22 @@ where
             self.process_pending_backend_calls();
         }
 
-        // Taken after the `Refresh` event, so that the changes its callbacks make show in this
-        // refresh, and taken even when refreshing for another reason. Since nothing else wakes
-        // up the loop, values that change continuously refresh the screen at most once per poll.
+        // Like changes of the values that views show, below: at most once per poll.
+        let observed_changed = self.take_observed_changes();
+        if observed_changed {
+            self.run_observers();
+        }
+
+        // Taken after the `Refresh` event and the observers, so that the changes they make show
+        // in this refresh, and taken even when refreshing for another reason. Since nothing else
+        // wakes up the loop, values that change continuously refresh the screen at most once per
+        // poll.
         let shared_changed = self.take_shared_changes();
 
         if received_something || timed_out {
             // We deserve to draw something!
             self.refresh();
-        } else if shared_changed {
+        } else if shared_changed || observed_changed {
             // Not a frame of `set_fps`: the next `Refresh` event stays on time.
             self.redraw();
         }
@@ -474,7 +482,10 @@ mod test_shared_values {
     use crate::Printer;
     use crate::Vec2;
     use crate::utils::shared::Shared;
-    use crate::view::View;
+    use crate::view::{Bindable, View};
+    use crate::views::{Checkbox, EditView, SliderView};
+    use std::cell::Cell;
+    use std::rc::Rc;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Instant;
@@ -609,5 +620,158 @@ mod test_shared_values {
         }
         assert_eq!(ticking.ticks.load(Ordering::Relaxed), 3);
         assert_eq!(ticking.draws.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn an_observed_change_runs_its_observer_without_waking_up_the_event_loop() {
+        let count = Shared::new(0);
+        let seen = Rc::new(Cell::new(0));
+        let mut siv = Cursive::new();
+        siv.observe(&count, {
+            let seen = Rc::clone(&seen);
+            move |_, count| seen.set(*count)
+        });
+        let backend = Box::new(WigglyBackend::new(vec![Vec2::new(10, 5)]));
+        let mut runner = CursiveRunner::new(siv, backend);
+
+        count.set(1);
+        // Nothing to process: a value that keeps changing doesn't keep the loop busy.
+        assert!(!runner.process_events());
+        runner.post_events(false);
+        assert_eq!(seen.get(), 1);
+    }
+
+    #[derive(Clone)]
+    struct Form {
+        name: String,
+        terms: bool,
+        volume: f32,
+    }
+
+    impl Form {
+        fn new() -> Shared<Form> {
+            Shared::new(Form {
+                name: String::from("ADA"),
+                terms: true,
+                volume: 0.5,
+            })
+        }
+    }
+
+    // Runs the event loop of `siv` after `change`, and returns how many times an observer of
+    // `form` ran.
+    fn saves_after(mut siv: Cursive, form: &Shared<Form>, change: impl FnOnce()) -> usize {
+        let saves = Rc::new(Cell::new(0));
+        siv.observe(form, {
+            let saves = Rc::clone(&saves);
+            move |_, _| saves.set(saves.get() + 1)
+        });
+        let backend = Box::new(WigglyBackend::new(vec![Vec2::new(20, 5)]));
+        let mut runner = CursiveRunner::new(siv, backend);
+        runner.step();
+        change();
+        for _ in 0..10 {
+            runner.step();
+        }
+        saves.get()
+    }
+
+    #[test]
+    fn a_bound_checkbox_writing_the_form_it_follows_settles() {
+        let form = Form::new();
+        let mut siv = Cursive::new();
+        // The terms are unchecked when the name is cleared.
+        siv.add_layer(
+            Checkbox::new()
+                .shared_checked(form.lens(|f| f.terms, |f, terms| f.terms = terms))
+                .bound(form.map(|f| f.name.is_empty()), |checkbox, is_empty| {
+                    if *is_empty {
+                        checkbox.set_checked(false);
+                    }
+                }),
+        );
+
+        let saves = saves_after(siv, &form, || form.update(|f| f.name.clear()));
+        assert!(!form.get().terms);
+        // Once for the name, once for the terms.
+        assert_eq!(saves, 2);
+    }
+
+    #[test]
+    fn a_bound_edit_view_writing_through_a_normalizing_lens_settles() {
+        let form = Form::new();
+        let mut siv = Cursive::new();
+        // The name is stored in upper case, and reset when the terms are refused.
+        siv.add_layer(
+            EditView::new()
+                .shared_content(form.lens(
+                    |f| f.name.clone(),
+                    |f, name| {
+                        f.name = name.to_uppercase();
+                    },
+                ))
+                .bound(form.map(|f| f.terms), |edit, terms| {
+                    if !*terms {
+                        edit.set_content("anonymous");
+                    }
+                }),
+        );
+
+        let saves = saves_after(siv, &form, || form.update(|f| f.terms = false));
+        assert_eq!(form.get().name, "ANONYMOUS");
+        assert_eq!(saves, 2);
+    }
+
+    #[test]
+    fn a_bound_slider_writing_through_nested_lenses_settles() {
+        let form = Form::new();
+        let mut siv = Cursive::new();
+        // A volume in tenths, at most 0.5, from a slider in tenths; it is set too high when the
+        // terms are refused.
+        siv.add_layer(
+            SliderView::horizontal(11)
+                .shared_value(
+                    form.lens(|f| f.volume, |f, volume| f.volume = volume.min(0.5))
+                        .lens(
+                            |volume| (volume * 10.0).round() as usize,
+                            |volume, step| {
+                                *volume = step as f32 / 10.0;
+                            },
+                        ),
+                )
+                .bound(form.map(|f| f.terms), |slider, terms| {
+                    if !*terms {
+                        slider.set_value(8);
+                    }
+                }),
+        );
+
+        let saves = saves_after(siv, &form, || form.update(|f| f.terms = false));
+        assert_eq!(form.get().volume, 0.5);
+        assert_eq!(saves, 1);
+    }
+
+    #[test]
+    fn a_bound_slider_writing_through_a_rounding_lens_settles() {
+        let form = Form::new();
+        let mut siv = Cursive::new();
+        // The volume is stored in tenths, from a slider of 21 steps; it is muted when the terms
+        // are refused, which takes a step that is not a tenth.
+        siv.add_layer(
+            SliderView::horizontal(21)
+                .shared_value(form.lens(
+                    |f| (f.volume * 20.0).round() as usize,
+                    |f, step| f.volume = (step as f32 / 2.0).round() / 10.0,
+                ))
+                .bound(form.map(|f| f.terms), |slider, terms| {
+                    if !*terms {
+                        slider.set_value(1);
+                    }
+                }),
+        );
+
+        let saves = saves_after(siv, &form, || form.update(|f| f.terms = false));
+        assert_eq!(form.get().volume, 0.1);
+        assert_eq!(saves, 2);
     }
 }

@@ -21,7 +21,8 @@ use crate::{
 /// * `apply` returns nothing. Setters that return the callback of a change, such as
 ///   [`Checkbox::set_checked`](crate::views::Checkbox::set_checked), are called as a statement
 ///   (`{ checkbox.set_checked(on); }`), which drops that callback: callbacks such as `on_change`
-///   run for changes made by the user, not for changes that come from a value.
+///   run for changes made by the user, not for changes that come from a value. To run code when
+///   a value changes, use [`Cursive::observe`](crate::Cursive::observe).
 /// * A setter that changes another shared value, such as `set_checked` on a
 ///   [shared](crate::views::Checkbox::shared_checked) checkbox, refreshes the views reading that
 ///   value before the screen is drawn.
