@@ -32,7 +32,8 @@
   `Derived` values. Closures convert into `Derived` values this way, and so does a `Counter`.
 - Views that follow a value take a closure, or a `Shared` or `Derived` value, through
   `Into<Derived<T>>`: `TextView::live`, `source` and `set_source`, and `Gauge::live` and
-  `set_source`, which only took a closure. `TextView`'s `IntoTextSource` trait is gone.
+  `set_source`, which only took a closure, and `ProgressBar::source` and `set_source`, which now
+  also take a closure or a `Counter`. `TextView`'s `IntoTextSource` trait is gone.
 - `SliderView` no longer has to be drawn one cell per step: `SliderView::length` takes a
   `SizeConstraint` (`Fixed(n)`, `Full`...), and spreads the steps evenly over the cells. With more
   steps than cells, the arrow keys still move one step at a time and a click picks the closest
