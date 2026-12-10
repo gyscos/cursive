@@ -120,12 +120,19 @@
 //! from them: dropping a derived value frees it, and since nothing runs when a value changes,
 //! changes can't loop.
 //!
+//! Reading a version only reads the versions of the sources once per change: until a `Shared`
+//! value changes, a derived value that was checked already returns its version at once. A value
+//! reached through several paths (such as `a.map2(&a.map(f), g)`, nested again and again) is
+//! checked once per read, not once per path.
+//!
 //! ## Locks
 //!
 //! The function given to [`Shared::update`] runs while the value is locked, and the function of
 //! a derived value while its result is locked. Using the same value from inside them (directly,
-//! or through a value derived from it) panics, rather than deadlocking. If another thread reads
-//! a value derived from it at the same time, both threads can wait for each other instead.
+//! or through a value derived from it) panics, rather than deadlocking. In release builds, a
+//! value derived from it that is known since the last change anywhere is returned without
+//! reading it, and is the one from before the change. If another thread reads a value derived
+//! from it at the same time, both threads can wait for each other instead.
 //!
 //! ## Large values
 //!
@@ -152,10 +159,53 @@ use std::sync::{Arc, Weak};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Version(u64);
 
+// Counts the changes of `Shared` values so far. A derived value checked since the last one
+// can't have changed: see `Read`.
+static WRITES: AtomicU64 = AtomicU64::new(0);
+
 impl Version {
-    fn next() -> Self {
+    fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Version(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+}
+
+/// A read of derived values: when it started, and which notifier it subscribes.
+///
+/// Reading the version of a derived value reads the versions of its inputs, and of theirs, down
+/// to the `Shared` values, which subscribes the notifier of the current scope to them. A value
+/// reached through several paths would be checked once per path, which is exponential in the
+/// depth of diamond-shaped graphs. Instead, a derived value remembers the read that last checked
+/// its inputs. As long as no `Shared` value changes, its version can't have changed, and the
+/// notifier that read subscribed is still subscribed: a following read can use it as is.
+#[derive(Clone, Copy)]
+struct Read {
+    // `WRITES` when the read started.
+    writes: u64,
+    // The id of the notifier of the current scope, if any.
+    scope: Option<u64>,
+}
+
+impl Read {
+    fn start() -> Self {
+        Read {
+            // Loaded before reading any value. A change that it doesn't count is counted by the
+            // next read, which checks again. A change that it counts was made under the lock of
+            // its value: reading that value waits for the change to end, and sees it.
+            writes: WRITES.load(Ordering::SeqCst),
+            // Fails only while the thread exits, outside of any scope.
+            scope: CURRENT
+                .try_with(|current| current.borrow().as_ref().map(|notifier| notifier.id))
+                .ok()
+                .flatten(),
+        }
+    }
+
+    // Whether a value whose inputs were checked during `checked` can be used as is in this read:
+    // no `Shared` value changed since this read started, and this read subscribes no other
+    // notifier than `checked` did.
+    fn is_covered_by(self, checked: Read) -> bool {
+        checked.writes >= self.writes && (self.scope.is_none() || checked.scope == self.scope)
     }
 }
 
@@ -196,6 +246,8 @@ impl<T> Clone for Snapshot<T> {
 ///
 /// `Cursive` uses one to know when to refresh the screen.
 pub(crate) struct Notifier {
+    // Unique: unlike the address of the notifier, never reused for another.
+    id: u64,
     notify: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -205,6 +257,9 @@ thread_local! {
 
     // How many functions of derived values this thread is running.
     static DERIVED_DEPTH: Cell<u32> = const { Cell::new(0) };
+
+    // How many `Shared` values this thread is changing.
+    static CHANGES: Cell<u32> = const { Cell::new(0) };
 }
 
 // Runs `f`, the function of a derived value.
@@ -228,15 +283,17 @@ fn in_derived_function<R>(f: impl FnOnce() -> R) -> R {
 fn check_outside_derived_function() {
     debug_assert!(
         DERIVED_DEPTH.try_with(Cell::get).unwrap_or(0) == 0,
-        "a `Shared` value was used in the function of a derived value: such a function must \
-         only use its arguments (use `map2` to follow two values)"
+        "a `Shared` or `Derived` value was used in the function of a derived value: such a \
+         function must only use its arguments (use `map2` to follow two values)"
     );
 }
 
 impl Notifier {
     /// Creates a notifier that runs `notify` when a value read in its scope changes.
     pub(crate) fn new(notify: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         Arc::new(Notifier {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             notify: Box::new(notify),
         })
     }
@@ -342,12 +399,12 @@ impl<T> DerefMut for LockGuard<'_, T> {
 }
 
 /// Something that can be read: a shared value, or a value derived from others.
-trait Source<T>: Send + Sync {
+trait Node<T>: Send + Sync {
     /// The current version, computing the value only if that is the only way to know it.
-    fn version(&self) -> Version;
+    fn version(&self, read: Read) -> Version;
 
     /// The current value and its version.
-    fn snapshot(&self) -> Snapshot<T>;
+    fn snapshot(&self, read: Read) -> Snapshot<T>;
 }
 
 /// The value of a `Shared`, with everything that is locked with it.
@@ -387,14 +444,20 @@ impl<T> RootState<T> {
     // Moves to a new version, and returns the subscribers to notify: subscriptions end with the
     // change they wait for.
     fn bump(&mut self) -> Vec<Weak<Notifier>> {
-        self.version = Version::next();
+        self.next_version();
         std::mem::take(&mut self.subscribers)
+    }
+
+    // Moves to a new version, and counts the change (see `Read`).
+    fn next_version(&mut self) {
+        self.version = Version::new();
+        WRITES.fetch_add(1, Ordering::SeqCst);
     }
 
     // Moves to a new version, like `bump`, except for the notifier of the current scope: it is
     // not returned, and stays subscribed for the next change.
     fn bump_quietly(&mut self) -> Vec<Weak<Notifier>> {
-        self.version = Version::next();
+        self.next_version();
         // Fails only while the thread exits, outside of any scope.
         let current = CURRENT
             .try_with(|current| current.borrow().as_ref().map(Arc::as_ptr))
@@ -441,7 +504,9 @@ struct Change<'a, T>(Option<LockGuard<'a, RootState<T>>>);
 
 impl<'a, T> Change<'a, T> {
     fn start(root: &'a Root<T>) -> Self {
-        Change(Some(root.lock()))
+        let state = root.lock();
+        CHANGES.with(|changes| changes.set(changes.get() + 1));
+        Change(Some(state))
     }
 
     fn value(&mut self) -> &mut Arc<T> {
@@ -491,6 +556,7 @@ impl<'a, T> Change<'a, T> {
 
 impl<T> Drop for Change<'_, T> {
     fn drop(&mut self) {
+        let _ = CHANGES.try_with(|changes| changes.set(changes.get() - 1));
         if let Some(mut state) = self.0.take() {
             let subscribers = state.bump();
             drop(state);
@@ -534,7 +600,7 @@ impl<T: Send + Sync + 'static> Shared<T> {
                 state: Lock::new(
                     RootState {
                         value: Arc::new(value),
-                        version: Version::next(),
+                        version: Version::new(),
                         subscribers: Vec::new(),
                     },
                     "a `Shared` value was used while it was being changed, directly or through \
@@ -590,7 +656,8 @@ impl<T: Send + Sync + 'static> Shared<T> {
     /// The value is locked while `f` runs: changes from other threads wait, and none is lost,
     /// and so do reads, including the views' when the screen refreshes. `f` must not use this
     /// value, or values derived from it: that panics, or deadlocks if another thread reads a
-    /// value derived from it at the same time.
+    /// value derived from it at the same time. In release builds, a derived value known since the
+    /// last change anywhere is returned as it was before this change, without panicking.
     ///
     /// This always counts as a change, even if `f` leaves the value as it was, or panics after
     /// changing it (see [`set`](Self::set) about changes made at each layout).
@@ -762,12 +829,12 @@ impl<T: Send + Sync + 'static> Shared<T> {
     }
 }
 
-impl<T: Send + Sync + 'static> Source<T> for Shared<T> {
-    fn version(&self) -> Version {
+impl<T: Send + Sync + 'static> Node<T> for Shared<T> {
+    fn version(&self, _read: Read) -> Version {
         Shared::version(self)
     }
 
-    fn snapshot(&self) -> Snapshot<T> {
+    fn snapshot(&self, _read: Read) -> Snapshot<T> {
         Shared::snapshot(self)
     }
 }
@@ -800,10 +867,10 @@ trait Inputs: Send + Sync {
     type Snapshots;
 
     /// The current versions, without computing the values.
-    fn versions(&self) -> Self::Versions;
+    fn versions(&self, read: Read) -> Self::Versions;
 
     /// The current values, computing them if needed.
-    fn snapshots(&self) -> Self::Snapshots;
+    fn snapshots(&self, read: Read) -> Self::Snapshots;
 
     /// The versions of `snapshots`.
     fn versions_of(snapshots: &Self::Snapshots) -> Self::Versions;
@@ -813,12 +880,12 @@ impl<T: Send + Sync + 'static> Inputs for Derived<T> {
     type Versions = Version;
     type Snapshots = Snapshot<T>;
 
-    fn versions(&self) -> Version {
-        self.version()
+    fn versions(&self, read: Read) -> Version {
+        self.node.version(read)
     }
 
-    fn snapshots(&self) -> Snapshot<T> {
-        self.snapshot()
+    fn snapshots(&self, read: Read) -> Snapshot<T> {
+        self.node.snapshot(read)
     }
 
     fn versions_of(snapshot: &Snapshot<T>) -> Version {
@@ -833,12 +900,12 @@ macro_rules! tuple_inputs {
             type Versions = [Version; $n];
             type Snapshots = ($(Snapshot<$value>,)+);
 
-            fn versions(&self) -> Self::Versions {
-                [$(self.$index.version()),+]
+            fn versions(&self, read: Read) -> Self::Versions {
+                [$(self.$index.node.version(read)),+]
             }
 
-            fn snapshots(&self) -> Self::Snapshots {
-                ($(self.$index.snapshot(),)+)
+            fn snapshots(&self, read: Read) -> Self::Snapshots {
+                ($(self.$index.node.snapshot(read),)+)
             }
 
             fn versions_of(snapshots: &Self::Snapshots) -> Self::Versions {
@@ -867,6 +934,8 @@ struct Cache<K, T> {
     version: Version,
     // Computed lazily, from the inputs at `inputs`.
     value: Option<Arc<T>>,
+    // The last read that checked the inputs.
+    checked: Option<Read>,
 }
 
 impl<K: PartialEq, T> Cache<K, T> {
@@ -874,23 +943,39 @@ impl<K: PartialEq, T> Cache<K, T> {
         Lock::new(
             Cache {
                 inputs: None,
-                version: Version::next(),
+                version: Version::new(),
                 value: None,
+                checked: None,
             },
             "a `Derived` value was read while it was being computed: its function uses itself",
         )
     }
 
-    // Moves to new input versions, forgetting the value computed for the previous ones.
+    // Whether the inputs are known to be the same as when `read` started (see `Read`).
+    //
+    // In debug builds, never while the thread is changing a `Shared` value: reading a value
+    // derived from it then reaches it, and panics every time rather than only when another
+    // change made the derived value check its inputs again.
+    fn is_checked_for(&self, read: Read) -> bool {
+        if cfg!(debug_assertions) && CHANGES.try_with(Cell::get).unwrap_or(0) > 0 {
+            return false;
+        }
+        self.checked
+            .is_some_and(|checked| read.is_covered_by(checked))
+    }
+
+    // Moves to the input versions checked during `read`, forgetting the value computed for the
+    // previous ones.
     //
     // Returns that value, for the caller to drop once the cache is unlocked: its destructor may
     // read this derived value.
-    fn follow(&mut self, inputs: K) -> Option<Arc<T>> {
+    fn follow(&mut self, inputs: K, read: Read) -> Option<Arc<T>> {
+        self.checked = Some(read);
         if self.inputs.as_ref() == Some(&inputs) {
             return None;
         }
         self.inputs = Some(inputs);
-        self.version = Version::next();
+        self.version = Version::new();
         self.value.take()
     }
 
@@ -904,26 +989,36 @@ impl<K: PartialEq, T> Cache<K, T> {
     }
 }
 
-impl<I, T, F> Source<T> for Computed<I, T, F>
+impl<I, T, F> Node<T> for Computed<I, T, F>
 where
     I: Inputs,
     T: Send + Sync,
     F: Fn(&I::Snapshots) -> T + Send + Sync,
 {
-    fn version(&self) -> Version {
+    fn version(&self, read: Read) -> Version {
         // Declared before the cache, to be dropped after it is unlocked, even on panic.
         let _stale;
         // Locks are always taken from derived values to their inputs: no deadlock.
         let mut cache = self.cache.lock();
-        _stale = cache.follow(self.inputs.versions());
+        if !cache.is_checked_for(read) {
+            _stale = cache.follow(self.inputs.versions(read), read);
+        }
         cache.version
     }
 
-    fn snapshot(&self) -> Snapshot<T> {
+    fn snapshot(&self, read: Read) -> Snapshot<T> {
         let _stale;
         let mut cache = self.cache.lock();
-        let inputs = self.inputs.snapshots();
-        _stale = cache.follow(I::versions_of(&inputs));
+        if cache.is_checked_for(read)
+            && let Some(value) = &cache.value
+        {
+            return Snapshot {
+                value: Arc::clone(value),
+                version: cache.version,
+            };
+        }
+        let inputs = self.inputs.snapshots(read);
+        _stale = cache.follow(I::versions_of(&inputs), read);
         cache.snapshot(|| in_derived_function(|| (self.f)(&inputs)))
     }
 }
@@ -933,13 +1028,13 @@ where
 ///
 /// Cloning it gives another handle to the same value, sharing the computed result.
 pub struct Derived<T> {
-    source: Arc<dyn Source<T>>,
+    node: Arc<dyn Node<T>>,
 }
 
 impl<T> Clone for Derived<T> {
     fn clone(&self) -> Self {
         Derived {
-            source: Arc::clone(&self.source),
+            node: Arc::clone(&self.node),
         }
     }
 }
@@ -947,19 +1042,22 @@ impl<T> Clone for Derived<T> {
 impl<T: Send + Sync + 'static> Derived<T> {
     /// Returns the current value, computing it if needed.
     pub fn get(&self) -> Arc<T> {
-        self.source.snapshot().value
+        self.snapshot().value
     }
 
     /// Returns the current value with its version, computing it if needed.
     pub fn snapshot(&self) -> Snapshot<T> {
-        self.source.snapshot()
+        // The value may be known already, without reading any `Shared` value.
+        check_outside_derived_function();
+        self.node.snapshot(Read::start())
     }
 
     /// Returns the current version.
     ///
     /// This only reads the versions of its sources: it doesn't run any function.
     pub fn version(&self) -> Version {
-        self.source.version()
+        check_outside_derived_function();
+        self.node.version(Read::start())
     }
 
     /// Returns a value computed from this one by `f`.
@@ -985,10 +1083,6 @@ impl<T: Send + Sync + 'static> Derived<T> {
     /// Like for [`map`](Self::map), it must only use its arguments. To combine more values,
     /// combine the results again, or keep the values that change together in a single
     /// [`Shared`].
-    ///
-    /// Reading the version of a derived value reads the versions of all its sources, and of
-    /// theirs: a value reached through several paths (such as `a.map2(&a.map(f), g)`, nested
-    /// again and again) is checked once per path.
     ///
     /// The two values are read one after the other: if a value reached through both paths
     /// changes in between, `f` sees its old version on one side and its new one on the other.
@@ -1029,7 +1123,7 @@ impl<T: Send + Sync + 'static> Derived<T> {
         F: Fn(&I::Snapshots) -> T + Send + Sync + 'static,
     {
         Derived {
-            source: Arc::new(Computed {
+            node: Arc::new(Computed {
                 inputs,
                 f,
                 cache: Cache::new(),
@@ -1041,7 +1135,7 @@ impl<T: Send + Sync + 'static> Derived<T> {
 impl<T: Send + Sync + 'static> From<Shared<T>> for Derived<T> {
     fn from(shared: Shared<T>) -> Self {
         Derived {
-            source: Arc::new(shared),
+            node: Arc::new(shared),
         }
     }
 }
@@ -1303,7 +1397,15 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "read while it was being computed")]
+    // In debug builds, reading any value from a derived function panics first.
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "used in the function of a derived value")
+    )]
+    #[cfg_attr(
+        not(debug_assertions),
+        should_panic(expected = "read while it was being computed")
+    )]
     fn a_derived_value_reading_itself_panics() {
         let shared = Shared::new(1);
         let slot: Arc<Mutex<Option<Derived<i32>>>> = Arc::default();
@@ -1313,6 +1415,27 @@ mod tests {
         });
         *slot.lock() = Some(derived.clone());
         derived.get();
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "used while it was being changed")]
+    fn update_using_a_known_value_derived_from_itself_panics() {
+        let shared = Shared::new(1);
+        let doubled = shared.map(|v| v * 2);
+        // Known already: reading it again needs no `Shared` value.
+        doubled.get();
+        shared.update(|v| *v = *doubled.get());
+    }
+
+    #[test]
+    fn update_can_use_other_values() {
+        let price = Shared::new(10);
+        let total = price.map(|price| price * 3);
+        total.get();
+        let budget = Shared::new(0);
+        budget.update(|budget| *budget = *total.get());
+        assert_eq!(*budget.get(), 30);
     }
 
     #[test]
@@ -1427,6 +1550,112 @@ mod tests {
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| derived.get()));
         assert!(panicked.is_err());
         slot.lock().take();
+    }
+
+    // A `Shared` value, counting the reads of its version or value.
+    struct CountedReads {
+        shared: Shared<u64>,
+        reads: Calls,
+    }
+
+    impl Node<u64> for CountedReads {
+        fn version(&self, _read: Read) -> Version {
+            self.reads.count();
+            self.shared.version()
+        }
+
+        fn snapshot(&self, _read: Read) -> Snapshot<u64> {
+            self.reads.count();
+            self.shared.snapshot()
+        }
+    }
+
+    #[test]
+    fn reading_a_diamond_reads_its_source_once_per_read() {
+        let reads = Calls::default();
+        let source = Shared::new(1);
+        let counted = Derived {
+            node: Arc::new(CountedReads {
+                shared: source.clone(),
+                reads: reads.clone(),
+            }),
+        };
+        // Each level reaches the previous one through two paths: following every path would
+        // read the source 2^20 times.
+        let mut value = counted.map(|v| *v);
+        for _ in 0..20 {
+            let doubled = value.map(|v| v * 2);
+            value = value.map2(&doubled, |a, b| (a + b) % 1_000_003);
+        }
+
+        value.get();
+        assert_eq!(reads.get(), 1);
+
+        source.set(2);
+        assert_eq!(*value.get(), 3_u64.pow(20) * 2 % 1_000_003);
+        assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn a_value_read_before_a_scope_still_subscribes_it() {
+        // For example, read once before the event loop starts.
+        let Counted { notifier, calls } = counted_notifier();
+        let source = Shared::new(1);
+        let derived = source.map(|v| v + 1);
+        derived.get();
+
+        notifier.scope(|| derived.get());
+        source.set(2);
+        assert_eq!(calls.get(), 1);
+    }
+
+    // Changes `target` to 2 when read, as another thread could while a derived value reads its
+    // inputs.
+    struct ChangesWhenRead {
+        target: Shared<i32>,
+        version: Version,
+    }
+
+    impl Node<()> for ChangesWhenRead {
+        fn version(&self, _read: Read) -> Version {
+            self.target.set_if_changed(2);
+            self.version
+        }
+
+        fn snapshot(&self, _read: Read) -> Snapshot<()> {
+            self.target.set_if_changed(2);
+            Snapshot {
+                value: Arc::new(()),
+                version: self.version,
+            }
+        }
+    }
+
+    #[test]
+    fn a_change_made_during_a_read_shows_at_the_next_read() {
+        let first = Shared::new(1);
+        let second = Derived {
+            node: Arc::new(ChangesWhenRead {
+                target: first.clone(),
+                version: Version::new(),
+            }),
+        };
+        // Reads `first`, then `second`, which changes `first`.
+        let sum = first.map2(&second, |first, ()| *first);
+        assert_eq!(*sum.get(), 1);
+        assert_eq!(*sum.get(), 2);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "used in the function of a derived value")]
+    fn a_derived_function_reading_a_known_derived_value_panics() {
+        let celsius = Shared::new(20);
+        let unit = Shared::new("°C").map(|unit| *unit);
+        // Known already: reading it again reads no `Shared` value.
+        unit.get();
+        let label = celsius.map(move |c| format!("{c}{}", unit.get()));
+        label.get();
     }
 
     #[test]
