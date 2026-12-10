@@ -30,6 +30,9 @@
   once nothing uses it.
 - `Derived::from_fn` makes a value that a closure gives at each read, which can read `Shared` and
   `Derived` values. Closures convert into `Derived` values this way, and so does a `Counter`.
+- Views that follow a value take a closure, or a `Shared` or `Derived` value, through
+  `Into<Derived<T>>`: `TextView::live`, `source` and `set_source`. `TextView`'s
+  `IntoTextSource` trait is gone.
 - `SliderView` no longer has to be drawn one cell per step: `SliderView::length` takes a
   `SizeConstraint` (`Fixed(n)`, `Full`...), and spreads the steps evenly over the cells. With more
   steps than cells, the arrow keys still move one step at a time and a click picks the closest

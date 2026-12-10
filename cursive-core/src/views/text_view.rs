@@ -177,8 +177,8 @@ impl TextContent {
 ///   [`new_with_content`](TextView::new_with_content)) lets any other code
 ///   update the text, possibly from another thread.
 /// * Live: [`TextView::live`] takes a closure, re-evaluated on each screen
-///   refresh, or a [`Derived`] value, for text computed from application
-///   state.
+///   refresh, or a [`Shared`] or [`Derived`] value, for text computed from
+///   application state.
 ///
 /// A change of a [`TextContent`], or of a [`Shared`] value read by a live
 /// view, refreshes the screen (see [`shared`](crate::utils::shared)).
@@ -244,8 +244,9 @@ pub struct TextView {
 
 // Where the content of a live `TextView` comes from.
 struct Source {
-    // Read at most once per layout pass.
-    kind: SourceKind,
+    // Read at most once per layout pass. Deduped: an equal text keeps its version, and isn't
+    // published again.
+    text: Derived<StyledString>,
     state: Mutex<SourceState>,
 }
 
@@ -253,95 +254,26 @@ struct Source {
 struct SourceState {
     // The layout pass the source was last read in (unset outside of any pass).
     read_in: Option<u64>,
-    // What a `Derived` source last published.
+    // What the source last published.
     published: Option<Published>,
 }
 
-// The versions of a `Derived` source and of the content, just after the first was published to
-// the second.
+// The versions of the source and of the content, just after the first was published to the
+// second.
 #[derive(Clone, Copy)]
 struct Published {
     source: Version,
     content: Version,
 }
 
-// Public, but not reachable from outside the crate: `IntoTextSource` can't be implemented
-// elsewhere.
-mod sealed {
-    use super::{Derived, StyledString};
-
-    pub trait Sealed<S> {
-        fn into_kind(self) -> SourceKind;
-    }
-
-    pub enum SourceKind {
-        Closure(Box<dyn Fn() -> StyledString + Send + Sync>),
-        Derived(Derived<StyledString>),
-    }
-}
-
-use sealed::SourceKind;
-
-/// What a live [`TextView`] can show: a closure returning its text, or a
-/// [`Derived`] or [`Shared`] value (or a reference to one).
-///
-/// `S` is the type of the text: anything that converts into a
-/// [`StyledString`], such as a `String` or a `&'static str`. See
-/// [`TextView::live`].
-pub trait IntoTextSource<S>: sealed::Sealed<S> {}
-
-impl<T: sealed::Sealed<S>, S> IntoTextSource<S> for T {}
-
-impl<F, S> sealed::Sealed<S> for F
-where
-    F: Fn() -> S + Send + Sync + 'static,
-    S: Into<StyledString>,
-{
-    fn into_kind(self) -> SourceKind {
-        SourceKind::Closure(Box::new(move || self().into()))
-    }
-}
-
-impl<S> sealed::Sealed<S> for Derived<S>
-where
-    S: Into<StyledString> + Clone + Send + Sync + 'static,
-{
-    fn into_kind(self) -> SourceKind {
-        SourceKind::Derived(self.map(|text| text.clone().into()))
-    }
-}
-
-impl<S> sealed::Sealed<S> for &Derived<S>
-where
-    S: Into<StyledString> + Clone + Send + Sync + 'static,
-{
-    fn into_kind(self) -> SourceKind {
-        sealed::Sealed::<S>::into_kind(self.clone())
-    }
-}
-
-impl<S> sealed::Sealed<S> for Shared<S>
-where
-    S: Into<StyledString> + Clone + Send + Sync + 'static,
-{
-    fn into_kind(self) -> SourceKind {
-        sealed::Sealed::<S>::into_kind(Derived::from(self))
-    }
-}
-
-impl<S> sealed::Sealed<S> for &Shared<S>
-where
-    S: Into<StyledString> + Clone + Send + Sync + 'static,
-{
-    fn into_kind(self) -> SourceKind {
-        sealed::Sealed::<S>::into_kind(Derived::from(self))
-    }
-}
-
 impl Source {
-    fn new(kind: SourceKind) -> Self {
+    fn new<S, C>(source: S) -> Self
+    where
+        S: Into<Derived<C>>,
+        C: Into<StyledString> + Clone + Send + Sync + 'static,
+    {
         Source {
-            kind,
+            text: source.into().map(|text: &C| text.clone().into()).dedup(),
             state: Mutex::new(SourceState::default()),
         }
     }
@@ -418,14 +350,19 @@ impl TextView {
         TextView::new("")
     }
 
-    /// Creates a text view showing whatever a closure returns, re-evaluated
-    /// on each refresh, or a [`Derived`] value.
+    /// Creates a text view following `source`: a closure returning the text,
+    /// re-evaluated on each refresh, or a [`Shared`] or [`Derived`] value, or
+    /// a reference to one (see the [conversions](Derived#conversions)).
+    ///
+    /// `C` is the type of the text: anything that converts into a
+    /// [`StyledString`], such as a `String` or a `&'static str`.
     ///
     /// The text follows state that changes from anywhere (a [`Shared`]
     /// value, a mutex-protected struct, ...) without having to push a new
     /// string to a [`TextContent`] each time. It is shown like any other
     /// `TextView` text: same wrapping, alignment and styling, and styled
-    /// content keeps its styles.
+    /// content keeps its styles. A text equal to the previous one changes
+    /// nothing: the view keeps its layout.
     ///
     /// # When the content is read
     ///
@@ -498,25 +435,29 @@ impl TextView {
     /// requests.update(|r| *r += 1);
     /// ```
     ///
-    /// With a `Derived` value:
+    /// With a `Shared` value, or a `Derived` one:
     ///
     /// ```rust
     /// use cursive_core::utils::markup::cursup;
     /// use cursive_core::utils::shared::Shared;
     /// use cursive_core::views::TextView;
     ///
+    /// let status = Shared::new(String::from("Connecting"));
+    /// let view = TextView::live(&status);
+    ///
     /// let markup = Shared::new(String::from("/red{alert}"));
     /// let view = TextView::live(markup.map(|m| cursup::parse(m.as_str())));
     /// ```
-    pub fn live<T, S>(source: T) -> Self
+    pub fn live<S, C>(source: S) -> Self
     where
-        T: IntoTextSource<S>,
+        S: Into<Derived<C>>,
+        C: Into<StyledString> + Clone + Send + Sync + 'static,
     {
         Self::empty().source(source)
     }
 
-    /// Sets the closure or the [`Derived`] value this view takes its
-    /// content from.
+    /// Sets the closure, or the [`Shared`] or [`Derived`] value, that this
+    /// view takes its content from.
     ///
     /// The view becomes live, from its next layout: see
     /// [`live`](Self::live) for when the source is read, what it must not
@@ -529,33 +470,35 @@ impl TextView {
     /// the shared content, so the other views sharing it follow, in the
     /// same refresh: when the ones laid out before this view read the
     /// content, the screen is laid out once more before it is drawn.
-    pub fn set_source<T, S>(&mut self, source: T)
+    pub fn set_source<S, C>(&mut self, source: S)
     where
-        T: IntoTextSource<S>,
+        S: Into<Derived<C>>,
+        C: Into<StyledString> + Clone + Send + Sync + 'static,
     {
-        self.source = Some(Source::new(source.into_kind()));
+        self.source = Some(Source::new(source));
     }
 
-    /// Sets the closure or the [`Derived`] value this view takes its
-    /// content from.
+    /// Sets the closure, or the [`Shared`] or [`Derived`] value, that this
+    /// view takes its content from.
     ///
     /// Chainable variant of [`set_source`](Self::set_source).
     #[must_use]
-    pub fn source<T, S>(self, source: T) -> Self
+    pub fn source<S, C>(self, source: S) -> Self
     where
-        T: IntoTextSource<S>,
+        S: Into<Derived<C>>,
+        C: Into<StyledString> + Clone + Send + Sync + 'static,
     {
         self.with(|s| s.set_source(source))
     }
 
-    /// Stops updating the content from a closure or a `Derived` value.
+    /// Stops updating the content from its source.
     ///
     /// The current content stays. Does nothing on a view that isn't live.
     pub fn clear_source(&mut self) {
         self.source = None;
     }
 
-    /// Whether this view takes its content from a closure or a `Derived` value.
+    /// Whether this view takes its content from a source (see [`live`](Self::live)).
     pub fn is_live(&self) -> bool {
         self.source.is_some()
     }
@@ -576,30 +519,21 @@ impl TextView {
         }
         state.read_in = pass;
 
-        match &source.kind {
-            SourceKind::Closure(f) => {
-                drop(state);
-                self.content.publish(Arc::new(f()));
-            }
-            SourceKind::Derived(derived) => {
-                let snapshot = derived.snapshot();
-                // The content isn't read before it is written: that would make this view a
-                // reader that the write leaves out of date, and the screen would be laid out
-                // again.
-                let is_published = state.published.is_some_and(|published| {
-                    published.source == snapshot.version()
-                        // Unless the content changed since, through a shared handle.
-                        && published.content == self.content.untracked_version()
-                });
-                if is_published {
-                    return;
-                }
-                state.published = Some(Published {
-                    source: snapshot.version(),
-                    content: self.content.publish(snapshot.into_value()),
-                });
-            }
+        let snapshot = source.text.snapshot();
+        // The content isn't read before it is written: that would make this view a reader that
+        // the write leaves out of date, and the screen would be laid out again.
+        let is_published = state.published.is_some_and(|published| {
+            published.source == snapshot.version()
+                // Unless the content changed since, through a shared handle.
+                && published.content == self.content.untracked_version()
+        });
+        if is_published {
+            return;
         }
+        state.published = Some(Published {
+            source: snapshot.version(),
+            content: self.content.publish(snapshot.into_value()),
+        });
     }
 
     /// Sets the effect for the entire content.
@@ -683,7 +617,7 @@ impl TextView {
 
     /// Replace the text in this view.
     ///
-    /// On a [live](Self::live) view, this stops using the closure: the given
+    /// On a [live](Self::live) view, this stops using the source: the given
     /// content stays.
     ///
     /// Chainable variant.
@@ -697,7 +631,7 @@ impl TextView {
 
     /// Replace the text in this view.
     ///
-    /// On a [live](Self::live) view, this stops using the closure: the given
+    /// On a [live](Self::live) view, this stops using the source: the given
     /// content stays.
     ///
     /// During a layout (from the `layout` of a parent view), this doesn't
@@ -715,7 +649,7 @@ impl TextView {
 
     /// Append `content` to the end of a `TextView`.
     ///
-    /// On a [live](Self::live) view, this stops using the closure: the
+    /// On a [live](Self::live) view, this stops using the source: the
     /// resulting content stays.
     pub fn append<S>(&mut self, content: S)
     where
@@ -1869,13 +1803,21 @@ mod tests {
     }
 
     #[test]
-    fn live_views_take_shared_values_and_references() {
+    fn live_views_take_closures_shared_values_and_references() {
         let name = Shared::new(String::from("one"));
         let upper = name.map(|n| n.to_uppercase());
+        let styled: Derived<StyledString> = name.map(|n| StyledString::plain(n.as_str()));
         let mut views = [
             TextView::live(name.clone()),
             TextView::live(&name),
+            TextView::live(upper.clone()),
             TextView::live(&upper),
+            TextView::live(styled),
+            TextView::live({
+                let name = name.clone();
+                move || name.get().to_string()
+            }),
+            TextView::live(|| "two"),
             // The text type can be given, when the closure leaves it open.
             TextView::live::<_, String>({
                 let name = name.clone();
@@ -1885,7 +1827,19 @@ mod tests {
         let size = Vec2::new(3, 1);
         name.set(String::from("two"));
         let frames: Vec<_> = views.iter_mut().map(|v| frame(v, size)).collect();
-        assert_eq!(frames, [["two"], ["two"], ["TWO"], ["two"]]);
+        assert_eq!(
+            frames,
+            [
+                ["two"],
+                ["two"],
+                ["TWO"],
+                ["TWO"],
+                ["two"],
+                ["two"],
+                ["two"],
+                ["two"]
+            ]
+        );
     }
 
     #[test]
