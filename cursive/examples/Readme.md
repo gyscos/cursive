@@ -114,6 +114,12 @@ This shows a dashboard following a worker thread: the thread updates a `Shared` 
 and a progress bar computed from it follow, without naming views, sending callbacks or setting an
 fps.
 
+## [`markup_preview`](./markup_preview.rs)
+
+This shows an editor with a live preview: an `EditView` shares its text with a `Shared` value,
+and `TextView`s show values computed from it, without naming views or reading them from
+callbacks.
+
 ## [`radio`](./radio.rs)
 
 This shows how to use `RadioGroup` and `RadioButton`.

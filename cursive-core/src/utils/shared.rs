@@ -56,6 +56,26 @@
 //! });
 //! ```
 //!
+//! # Views that change a value
+//!
+//! An [`EditView`](crate::views::EditView) can share its content with a `Shared<String>` (see
+//! [`EditView::shared_content`](crate::views::EditView::shared_content)): typing changes the
+//! value, and views following it show the change. Changing the value elsewhere changes what the
+//! `EditView` shows.
+//!
+//! ```rust
+//! use cursive_core::utils::shared::Shared;
+//! use cursive_core::views::{EditView, LinearLayout, TextView};
+//!
+//! let name = Shared::new(String::new());
+//! let form = LinearLayout::vertical()
+//!     .child(EditView::new().shared_content(name.clone()))
+//!     .child(TextView::live(name.map(|name| format!("Hello, {name}!"))));
+//!
+//! // From a button, for example: the `EditView` shows it.
+//! name.set(String::from("Ferris"));
+//! ```
+//!
 //! # How it works
 //!
 //! Values are pulled rather than pushed: a change doesn't run any code in the views that show
@@ -131,6 +151,11 @@ use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
+
+mod writable;
+
+pub(crate) use writable::Compare;
+pub use writable::Writable;
 
 /// Identifies one state of one shared or derived value.
 ///
