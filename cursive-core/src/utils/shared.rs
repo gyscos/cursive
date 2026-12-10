@@ -143,8 +143,10 @@ use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
+mod weak;
 mod writable;
 
+pub use weak::WeakShared;
 pub(crate) use writable::Compare;
 pub use writable::Writable;
 
