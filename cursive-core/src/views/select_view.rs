@@ -556,8 +556,9 @@ impl<T: 'static + Send + Sync> SelectView<T> {
     /// first match.
     ///
     /// If the selected item is gone (removed or filtered out), the selection
-    /// moves to the closest item that followed it and is still in the list,
-    /// or else to the closest one before it. If the list becomes empty, the
+    /// moves to the closest item before it that is still in the list, as
+    /// [`remove_item`](Self::remove_item) does, or else to the closest one
+    /// after it. If the list becomes empty, the
     /// view remembers its selected item, and selects it again if it comes
     /// back.
     ///
@@ -1469,7 +1470,8 @@ struct KeyedList<L, K, S, KeyFn, LabelFn> {
 impl<L, K, S, KeyFn, LabelFn> KeyedList<L, K, S, KeyFn, LabelFn> {
     // Where to select, in `items`, the item that `previous` selected.
     //
-    // If it's gone, selects the closest one of those that followed it, else of those before.
+    // If it's gone, selects the closest one of those before it that are still there, else of
+    // those after it.
     fn reselect<T>(&self, previous: Option<Previous<'_, T>>, items: &[Item<T>]) -> usize
     where
         K: Eq + Hash,
@@ -1490,15 +1492,17 @@ impl<L, K, S, KeyFn, LabelFn> KeyedList<L, K, S, KeyFn, LabelFn> {
             return index;
         }
 
+        // A map rather than a scan per item: when a block before the selection goes, the scan
+        // would cost the size of the block times that of the list.
         let mut indices = HashMap::with_capacity(items.len());
         for (index, item) in items.iter().enumerate() {
             // With duplicate keys, the first one.
             indices.entry((self.key)(&item.value)).or_insert(index);
         }
-        let after = shown[selected + 1..].iter();
         let before = shown[..selected].iter().rev();
-        after
-            .chain(before)
+        let after = shown[selected + 1..].iter();
+        before
+            .chain(after)
             .find_map(|item| indices.get(&(self.key)(&item.value)).copied())
             .unwrap_or_else(|| selected.min(items.len() - 1))
     }
@@ -1793,19 +1797,19 @@ mod list_tests {
     }
 
     #[test]
-    fn a_removed_selected_item_passes_the_selection_to_its_closest_neighbour() {
+    fn a_removed_selected_item_passes_the_selection_to_the_closest_one_before_it() {
         let list = Shared::new(rows([1, 2, 3, 4, 5]));
-        let mut view = following(&list).selected(2);
+        let mut view = following(&list).selected(3);
 
-        // 4 followed 3, but is gone too.
+        // 3 came before 4, but is gone too.
         list.set(rows([0, 1, 2, 5]));
         view.layout(SIZE);
-        assert_eq!(selected_id(&view), Some(5));
-
-        // Nothing followed 5.
-        list.set(rows([1, 2]));
-        view.layout(SIZE);
         assert_eq!(selected_id(&view), Some(2));
+
+        // Nothing that came before 2 is left.
+        list.set(rows([5, 6]));
+        view.layout(SIZE);
+        assert_eq!(selected_id(&view), Some(5));
     }
 
     #[test]
