@@ -989,6 +989,49 @@ impl<K: PartialEq, T> Cache<K, T> {
     }
 }
 
+impl<T: PartialEq> Cache<Version, T> {
+    // Moves to the version of `input` checked during `read`, taking its value, unless it is
+    // equal to the current one: the version then stays the same.
+    //
+    // Returns the value replaced, for the caller to drop once the cache is unlocked.
+    fn follow_value(&mut self, input: Snapshot<T>, read: Read) -> Option<Arc<T>> {
+        self.checked = Some(read);
+        if self.inputs == Some(input.version) {
+            return None;
+        }
+        self.inputs = Some(input.version);
+        if let Some(value) = &self.value
+            && (Arc::ptr_eq(value, &input.value) || in_derived_function(|| **value == *input.value))
+        {
+            return None;
+        }
+        self.version = Version::new();
+        self.value.replace(input.value)
+    }
+}
+
+/// A value following another, that keeps its version while the other one changes to equal
+/// values.
+struct Dedupe<T> {
+    source: Derived<T>,
+    cache: Lock<Cache<Version, T>>,
+}
+
+impl<T: PartialEq + Send + Sync> Node<T> for Dedupe<T> {
+    fn version(&self, read: Read) -> Version {
+        self.snapshot(read).version
+    }
+
+    fn snapshot(&self, read: Read) -> Snapshot<T> {
+        let _stale;
+        let mut cache = self.cache.lock();
+        if !cache.is_checked_for(read) {
+            _stale = cache.follow_value(self.source.node.snapshot(read), read);
+        }
+        cache.snapshot(|| unreachable!("a checked value is known"))
+    }
+}
+
 impl<I, T, F> Node<T> for Computed<I, T, F>
 where
     I: Inputs,
@@ -1054,7 +1097,8 @@ impl<T: Send + Sync + 'static> Derived<T> {
 
     /// Returns the current version.
     ///
-    /// This only reads the versions of its sources: it doesn't run any function.
+    /// This only reads the versions of its sources, and runs no function, except the one of the
+    /// value that a [`dedupe`](Self::dedupe) follows: its version depends on that value.
     pub fn version(&self) -> Version {
         check_outside_derived_function();
         self.node.version(Read::start())
@@ -1063,7 +1107,8 @@ impl<T: Send + Sync + 'static> Derived<T> {
     /// Returns a value computed from this one by `f`.
     ///
     /// `f` runs when the result is read, and only if this value changed since the last time.
-    /// Each run gives a new version, even if its result is equal to the previous one.
+    /// Each run gives a new version, even if its result is equal to the previous one (see
+    /// [`dedupe`](Self::dedupe)).
     ///
     /// `f` must only use its argument: the result doesn't follow other values that it would
     /// read, and keeps showing what it computed from them. Using a `Shared` value in `f`,
@@ -1114,6 +1159,42 @@ impl<T: Send + Sync + 'static> Derived<T> {
             (self.clone(), other.into()),
             move |(first, second): &(Snapshot<T>, Snapshot<U>)| f(&first.value, &second.value),
         )
+    }
+
+    /// Returns a value following this one, that keeps its version when this one changes to an
+    /// equal value.
+    ///
+    /// When this value is computed again with an equal result, or comes from a [`Shared`] value
+    /// set to an equal value, the values derived from the result don't compute again, and views
+    /// showing it don't lay out again. The screen still refreshes, since the `Shared` value
+    /// changed.
+    ///
+    /// To know whether it changed, reading the version of the result computes this value.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use cursive_core::utils::shared::Shared;
+    ///
+    /// let items = Shared::new(vec!["a", "b"]);
+    /// let count = items.map(Vec::len).dedupe();
+    /// let label = count.map(|n| format!("{n} items"));
+    ///
+    /// let before = label.version();
+    /// items.set(vec!["c", "d"]);
+    /// // Still 2 items: `label` doesn't compute again.
+    /// assert_eq!(label.version(), before);
+    /// ```
+    pub fn dedupe(&self) -> Derived<T>
+    where
+        T: PartialEq,
+    {
+        Derived {
+            node: Arc::new(Dedupe {
+                source: self.clone(),
+                cache: Cache::new(),
+            }),
+        }
     }
 
     // A value computed by `f` from `inputs`.
@@ -1656,6 +1737,30 @@ mod tests {
         unit.get();
         let label = celsius.map(move |c| format!("{c}{}", unit.get()));
         label.get();
+    }
+
+    #[test]
+    fn a_deduped_value_keeps_its_version_on_an_equal_result() {
+        let calls = Calls::default();
+        let items = Shared::new(vec![1, 2, 3]);
+        let count = items.map(Vec::len).dedupe();
+        let text = count.map({
+            let calls = calls.clone();
+            move |n| {
+                calls.count();
+                format!("{n} items")
+            }
+        });
+        let before = text.snapshot();
+
+        items.set(vec![4, 5, 6]);
+        assert_eq!(text.version(), before.version());
+        assert_eq!(*text.get(), "3 items");
+        assert_eq!(calls.get(), 1);
+
+        items.update(|items| items.push(7));
+        assert_eq!(*text.get(), "4 items");
+        assert_eq!(calls.get(), 2);
     }
 
     #[test]
