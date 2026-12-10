@@ -149,6 +149,7 @@ use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
+use std::task::{Wake, Waker};
 
 /// Identifies one state of one shared or derived value.
 ///
@@ -165,7 +166,10 @@ pub struct Version(u64);
 static WRITES: AtomicU64 = AtomicU64::new(0);
 
 impl Version {
-    fn new() -> Self {
+    /// Returns a version that no value had before, for a new value of a [`Source`].
+    // `Default` would suggest that the version is the same at each call.
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         Version(NEXT.fetch_add(1, Ordering::Relaxed))
     }
@@ -218,6 +222,11 @@ pub struct Snapshot<T> {
 }
 
 impl<T> Snapshot<T> {
+    /// Creates a snapshot of a value at a version, for a [`Source`].
+    pub fn new(value: Arc<T>, version: Version) -> Self {
+        Snapshot { value, version }
+    }
+
     /// The value. It stays the same even if the shared value changes later.
     pub fn value(&self) -> &Arc<T> {
         &self.value
@@ -398,6 +407,114 @@ impl<T> Deref for LockGuard<'_, T> {
 impl<T> DerefMut for LockGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut T {
         &mut self.guard
+    }
+}
+
+/// A value that a [`Derived`] can follow, for adapters to values that are neither [`Shared`] nor
+/// derived from one, such as a channel that keeps its last message.
+///
+/// [`Derived::from_source`] turns one into a `Derived`.
+///
+/// Both methods return the version of the current value: a source creates a new version, with
+/// [`Version::new`], for each new value, and keeps it while the value stays the same.
+/// [`version`](Self::version) should be cheap: it is how readers learn that nothing changed.
+///
+/// A source signals each change when it happens, by changing a [`Shared`] value, such as a
+/// `Shared<()>`, that both methods read before anything else:
+/// - reading it subscribes the screens reading the source, and changing it refreshes them;
+/// - derived values reuse what they read until a `Shared` value changes: without that change,
+///   they would keep showing an old value.
+///
+/// For a source that learns about its changes through a [`Waker`], such as a future it polls,
+/// [`Shared::waker`] returns one that changes a `Shared<()>`.
+///
+/// # Examples
+///
+/// The last letter sent to a mailbox from other threads, which wakes the [`Waker`] that its
+/// last reader left (a `tokio::sync::watch` channel works the same way):
+///
+/// ```rust
+/// use cursive_core::utils::shared::{Derived, Shared, Snapshot, Source, Version};
+/// use std::sync::{Arc, Mutex};
+/// use std::task::Waker;
+///
+/// #[derive(Default)]
+/// struct Mailbox {
+///     letter: Option<String>,
+///     waker: Option<Waker>,
+/// }
+///
+/// fn send(mailbox: &Mutex<Mailbox>, letter: &str) {
+///     let waker = {
+///         let mut mailbox = mailbox.lock().unwrap();
+///         mailbox.letter = Some(letter.to_owned());
+///         mailbox.waker.take()
+///     };
+///     if let Some(waker) = waker {
+///         waker.wake();
+///     }
+/// }
+///
+/// struct LastLetter {
+///     mailbox: Arc<Mutex<Mailbox>>,
+///     // Changed when a letter arrives.
+///     arrived: Shared<()>,
+///     last: Mutex<Snapshot<String>>,
+/// }
+///
+/// impl Source<String> for LastLetter {
+///     fn version(&self) -> Version {
+///         self.snapshot().version()
+///     }
+///
+///     fn snapshot(&self) -> Snapshot<String> {
+///         // First: a letter arriving after this read changes `arrived` again.
+///         self.arrived.version();
+///         let mut mailbox = self.mailbox.lock().unwrap();
+///         mailbox.waker = Some(self.arrived.waker());
+///         let mut last = self.last.lock().unwrap();
+///         if let Some(letter) = mailbox.letter.take() {
+///             *last = Snapshot::new(Arc::new(letter), Version::new());
+///         }
+///         last.clone()
+///     }
+/// }
+///
+/// let mailbox = Arc::new(Mutex::new(Mailbox::default()));
+/// let letter = Derived::from_source(LastLetter {
+///     mailbox: Arc::clone(&mailbox),
+///     arrived: Shared::new(()),
+///     last: Mutex::new(Snapshot::new(Arc::new(String::new()), Version::new())),
+/// });
+/// let preview = letter.map(|letter| format!("Last letter: {letter}"));
+/// assert_eq!(*preview.get(), "Last letter: ");
+///
+/// std::thread::spawn({
+///     let mailbox = Arc::clone(&mailbox);
+///     move || send(&mailbox, "Hello")
+/// })
+/// .join()
+/// .unwrap();
+/// assert_eq!(*preview.get(), "Last letter: Hello");
+/// ```
+pub trait Source<T>: Send + Sync {
+    /// The current version, without computing the value if possible.
+    fn version(&self) -> Version;
+
+    /// The current value and its version.
+    fn snapshot(&self) -> Snapshot<T>;
+}
+
+/// A source written outside this module.
+struct External<S>(S);
+
+impl<T, S: Source<T>> Node<T> for External<S> {
+    fn version(&self, _read: Read) -> Version {
+        self.0.version()
+    }
+
+    fn snapshot(&self, _read: Read) -> Snapshot<T> {
+        self.0.snapshot()
     }
 }
 
@@ -851,6 +968,29 @@ impl<T: Send + Sync + 'static> Node<T> for Shared<T> {
 
     fn snapshot(&self, _read: Read) -> Snapshot<T> {
         Shared::snapshot(self)
+    }
+}
+
+impl Shared<()> {
+    /// Returns a [`Waker`] that changes this value when woken.
+    ///
+    /// For a [`Source`] that learns about its changes through a `Waker`, such as a future that it
+    /// polls: reading this value in the source subscribes the screens reading the source, and
+    /// waking the `Waker` refreshes them.
+    pub fn waker(&self) -> Waker {
+        struct SetOnWake(Shared<()>);
+
+        impl Wake for SetOnWake {
+            fn wake(self: Arc<Self>) {
+                self.0.set(());
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.set(());
+            }
+        }
+
+        Waker::from(Arc::new(SetOnWake(self.clone())))
     }
 }
 
@@ -1377,6 +1517,18 @@ impl<T: Send + Sync + 'static> Derived<T> {
         }
     }
 
+    /// Returns a value following `source`.
+    ///
+    /// See [`Source`] for what a source must do.
+    pub fn from_source<S>(source: S) -> Self
+    where
+        S: Source<T> + 'static,
+    {
+        Derived {
+            node: Arc::new(External(source)),
+        }
+    }
+
     /// Returns a value made of several others, to compute a value from all of them with
     /// [`map`](Self::map).
     ///
@@ -1879,13 +2031,13 @@ mod tests {
         reads: Calls,
     }
 
-    impl Node<u64> for CountedReads {
-        fn version(&self, _read: Read) -> Version {
+    impl Source<u64> for CountedReads {
+        fn version(&self) -> Version {
             self.reads.count();
             self.shared.version()
         }
 
-        fn snapshot(&self, _read: Read) -> Snapshot<u64> {
+        fn snapshot(&self) -> Snapshot<u64> {
             self.reads.count();
             self.shared.snapshot()
         }
@@ -1895,12 +2047,10 @@ mod tests {
     fn reading_a_diamond_reads_its_source_once_per_read() {
         let reads = Calls::default();
         let source = Shared::new(1);
-        let counted = Derived {
-            node: Arc::new(CountedReads {
-                shared: source.clone(),
-                reads: reads.clone(),
-            }),
-        };
+        let counted = Derived::from_source(CountedReads {
+            shared: source.clone(),
+            reads: reads.clone(),
+        });
         // Each level reaches the previous one through two paths: following every path would
         // read the source 2^20 times.
         let mut value = counted.map(|v| *v);
@@ -1937,30 +2087,25 @@ mod tests {
         version: Version,
     }
 
-    impl Node<()> for ChangesWhenRead {
-        fn version(&self, _read: Read) -> Version {
+    impl Source<()> for ChangesWhenRead {
+        fn version(&self) -> Version {
             self.target.set_if_changed(2);
             self.version
         }
 
-        fn snapshot(&self, _read: Read) -> Snapshot<()> {
+        fn snapshot(&self) -> Snapshot<()> {
             self.target.set_if_changed(2);
-            Snapshot {
-                value: Arc::new(()),
-                version: self.version,
-            }
+            Snapshot::new(Arc::new(()), self.version)
         }
     }
 
     #[test]
     fn a_change_made_during_a_read_shows_at_the_next_read() {
         let first = Shared::new(1);
-        let second = Derived {
-            node: Arc::new(ChangesWhenRead {
-                target: first.clone(),
-                version: Version::new(),
-            }),
-        };
+        let second = Derived::from_source(ChangesWhenRead {
+            target: first.clone(),
+            version: Version::new(),
+        });
         // Reads `first`, then `second`, which changes `first`.
         let sum = first.map2(&second, |first, ()| *first);
         assert_eq!(*sum.get(), 1);
