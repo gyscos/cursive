@@ -5,7 +5,7 @@ use crate::{
     event::{AnyCb, Event, EventResult, Key, MouseButton, MouseEvent, WheelPosition},
     rect::Rect,
     style::{PaletteStyle, StyleKey, StyleType},
-    utils::markup::StyledString,
+    utils::{markup::StyledString, shared::Derived},
     view::{
         CannotFocus, IntoBoxedView, Selector, View, ViewNotFound, combine_layout_key,
         fresh_layout_key, layout_key_seed, layout_pass::current_pass,
@@ -122,8 +122,8 @@ impl Area {
 
 type ChangeCallback = dyn Fn(&mut Cursive, usize) + Send + Sync;
 
-// A closure giving the title of a live tab.
-type TitleSource = dyn Fn() -> StyledString + Send + Sync;
+// The title of a live tab. In an `Arc`, to tell whether a tab still has the same source.
+type TitleSource = Derived<StyledString>;
 
 type TitleFormat = dyn Fn(&StyledString, TabState) -> StyledString + Send + Sync;
 
@@ -163,7 +163,7 @@ pub struct TabState {
 /// change.
 struct Shared {
     titles: Vec<StyledString>,
-    // The closure of each live tab, if any. Always as long as `titles`.
+    // The source of each live tab, if any. Always as long as `titles`.
     sources: Vec<Option<Arc<TitleSource>>>,
     // How many entries of `sources` are set: a cheap way to know there is nothing to evaluate.
     live_count: usize,
@@ -299,8 +299,8 @@ fn rendered_titles(shared: &Mutex<Shared>) -> Option<Arc<Rendered>> {
 
 /// Evaluates the live titles, unless they were already evaluated during this layout pass.
 ///
-/// A title that changed is replaced, which changes `titles_key`. The closures run with the lock
-/// released: they are taken out of the state first, and the results are stored afterwards.
+/// A title that changed is replaced, which changes `titles_key`. The sources are read with the
+/// lock released: they are taken out of the state first, and the results are stored afterwards.
 ///
 /// Does nothing (and takes the lock only once) when no title is live.
 fn refresh_live(shared: &Mutex<Shared>) {
@@ -323,7 +323,7 @@ fn refresh_live(shared: &Mutex<Shared>) {
             .collect()
     };
 
-    let texts: Vec<StyledString> = jobs.iter().map(|(_, source)| source()).collect();
+    let texts: Vec<Arc<StyledString>> = jobs.iter().map(|(_, source)| source.get()).collect();
 
     let mut shared = shared.lock();
     let mut changed = false;
@@ -335,8 +335,8 @@ fn refresh_live(shared: &Mutex<Shared>) {
             .and_then(Option::as_ref)
             .is_some_and(|current| Arc::ptr_eq(current, &source));
         // Equal text is not a change: no bar needs to measure again.
-        if current && shared.titles[i] != text {
-            shared.titles[i] = text;
+        if current && shared.titles[i] != *text {
+            shared.titles[i] = Arc::unwrap_or_clone(text);
             changed = true;
         }
     }
@@ -626,7 +626,8 @@ fn draw_title(
 /// title: where both set the same attribute (a color for example), the active style wins.
 ///
 /// [`title_format`](Self::title_format) changes the text drawn for each title (brackets around
-/// the active one, say), and [`tab_live`](Self::tab_live) makes a title follow a closure.
+/// the active one, say), and [`tab_live`](Self::tab_live) makes a title follow a closure, or a
+/// [`Shared`](crate::utils::shared::Shared) or [`Derived`] value.
 ///
 /// # A bar somewhere else
 ///
@@ -714,8 +715,8 @@ impl Drop for TabView {
         let mut shared = self.shared.lock();
         shared.owner_alive = false;
         shared.on_change = None;
-        // The titles freeze: nothing is left to evaluate them for, and what the closures captured
-        // is released. The formatter stays, so that the titles are still drawn the same way.
+        // The titles freeze: nothing is left to evaluate them for, and what the sources hold is
+        // released. The formatter stays, so that the titles are still drawn the same way.
         shared.sources.iter_mut().for_each(|source| *source = None);
         shared.live_count = 0;
     }
@@ -860,29 +861,34 @@ impl TabView {
         );
     }
 
-    /// Adds a tab at the end, with a title that follows a closure.
+    /// Adds a tab at the end, with a title that follows a closure, or a
+    /// [`Shared`](crate::utils::shared::Shared) or [`Derived`] value.
     ///
     /// See [`tab_live`](Self::tab_live).
-    pub fn add_tab_live<F, S, V>(&mut self, title: F, view: V)
+    pub fn add_tab_live<S, C, V>(&mut self, title: S, view: V)
     where
-        F: Fn() -> S + Send + Sync + 'static,
-        S: Into<StyledString>,
+        S: Into<Derived<C>>,
+        C: Into<StyledString> + Clone + Send + Sync + 'static,
         V: IntoBoxedView,
     {
         self.insert_tab_live(self.tabs.len(), title, view);
     }
 
-    /// Adds a tab at the end, with a title that follows a closure.
+    /// Adds a tab at the end, with a title that follows a closure, or a
+    /// [`Shared`](crate::utils::shared::Shared) or [`Derived`] value.
     ///
     /// Chainable variant of [`add_tab_live`](Self::add_tab_live).
     ///
-    /// The title is the text the closure gives, re-evaluated as the application state changes.
-    /// This is for titles like an unread counter, where the application would otherwise have to
-    /// call [`set_title`](Self::set_title) from everywhere the count changes.
+    /// The title is the text that `title` gives, read again as the application state changes:
+    /// a closure returning the text, or a `Shared` or `Derived` value, or a reference to one (see
+    /// the [conversions](Derived#conversions)). `C` is the type of the text: anything that
+    /// converts into a [`StyledString`], such as a `String` or a `&'static str`. This is for
+    /// titles like an unread counter, where the application would otherwise have to call
+    /// [`set_title`](Self::set_title) from everywhere the count changes.
     ///
-    /// # When the closure runs
+    /// # When the title is read
     ///
-    /// Like [`TextView::live`](crate::views::TextView::live), the closure runs at most once per
+    /// Like [`TextView::live`](crate::views::TextView::live), the title is read at most once per
     /// layout pass, which is once per screen refresh. That is the first time during a refresh that
     /// the `TabView` or any of its bars (the built-in one or a [`TabBar`]) is asked whether it
     /// needs a relayout, for its layout key, for its size, or to lay out. All the live titles
@@ -891,19 +897,19 @@ impl TabView {
     /// changes. If it is different, the title is replaced as [`set_title`](Self::set_title)
     /// would, so every bar measures again.
     ///
-    /// The closure never runs while drawing. It does not run when the tab is added either: the
-    /// title is empty until the first layout. A `TabView` without a live title never calls any
-    /// closure.
+    /// The title is never read while drawing. It is not read when the tab is added either: the
+    /// title is empty until the first layout. A `TabView` without a live title never reads any.
     ///
     /// Refreshes happen after events and callbacks, when a
-    /// [`Shared`](crate::utils::shared::Shared) value read by the closure changes, and every
-    /// frame when [`Cursive::set_fps`](crate::Cursive::set_fps) is set: set it if the closure
-    /// reads other state that can change without any event, such as an atomic.
+    /// [`Shared`](crate::utils::shared::Shared) value read by the closure (or that the `Derived`
+    /// value comes from) changes, and every frame when
+    /// [`Cursive::set_fps`](crate::Cursive::set_fps) is set: set it if the closure reads other
+    /// state that can change without any event, such as an atomic.
     ///
     /// Calling the methods of the view directly, outside of a refresh (for example in a test), is
-    /// not part of a layout pass: every such call may run the closure again.
+    /// not part of a layout pass: every such call may read the title again.
     ///
-    /// The closure runs on the UI thread, in the middle of the layout, but not while the state
+    /// A closure runs on the UI thread, in the middle of the layout, but not while the state
     /// shared with the bars is locked:
     ///
     /// * It must be fast.
@@ -911,7 +917,7 @@ impl TabView {
     ///
     /// # Changing the title by other means
     ///
-    /// [`set_title`](Self::set_title) stops using the closure of that tab: the title it was given
+    /// [`set_title`](Self::set_title) stops using the source of that tab: the title it was given
     /// stays. Use [`set_title_source`](Self::set_title_source) to make a tab live again.
     ///
     /// A live title can't be given in a config file (there is no blueprint for closures).
@@ -938,24 +944,44 @@ impl TabView {
     /// // Later, from anywhere: the next refresh shows the new value.
     /// unread.fetch_add(1, Ordering::Relaxed);
     /// ```
+    ///
+    /// With a `Shared` value, or a `Derived` one: a change refreshes the screen.
+    ///
+    /// ```rust
+    /// use cursive_core::utils::shared::Shared;
+    /// use cursive_core::views::{TabView, TextView};
+    ///
+    /// let status = Shared::new(String::from("Idle"));
+    /// let alerts = Shared::new(0);
+    ///
+    /// let tabs = TabView::new()
+    ///     .tab_live(&status, TextView::new("Status details."))
+    ///     .tab_live(
+    ///         alerts.map(|n| format!("Alerts ({n})")),
+    ///         TextView::new("No alerts."),
+    ///     );
+    ///
+    /// alerts.set(2);
+    /// ```
     #[must_use]
-    pub fn tab_live<F, S, V>(self, title: F, view: V) -> Self
+    pub fn tab_live<S, C, V>(self, title: S, view: V) -> Self
     where
-        F: Fn() -> S + Send + Sync + 'static,
-        S: Into<StyledString>,
+        S: Into<Derived<C>>,
+        C: Into<StyledString> + Clone + Send + Sync + 'static,
         V: IntoBoxedView,
     {
         crate::With::with(self, |s| s.add_tab_live(title, view))
     }
 
-    /// Inserts a tab at the given position, with a title that follows a closure.
+    /// Inserts a tab at the given position, with a title that follows a closure, or a
+    /// [`Shared`](crate::utils::shared::Shared) or [`Derived`] value.
     ///
     /// The position and the active tab are handled like in [`insert_tab`](Self::insert_tab).
-    /// See [`tab_live`](Self::tab_live) for when the closure runs.
-    pub fn insert_tab_live<F, S, V>(&mut self, index: usize, title: F, view: V)
+    /// See [`tab_live`](Self::tab_live) for when the title is read.
+    pub fn insert_tab_live<S, C, V>(&mut self, index: usize, title: S, view: V)
     where
-        F: Fn() -> S + Send + Sync + 'static,
-        S: Into<StyledString>,
+        S: Into<Derived<C>>,
+        C: Into<StyledString> + Clone + Send + Sync + 'static,
         V: IntoBoxedView,
     {
         self.insert_entry(
@@ -966,12 +992,12 @@ impl TabView {
         );
     }
 
-    fn source<F, S>(title: F) -> Arc<TitleSource>
+    fn source<S, C>(title: S) -> Arc<TitleSource>
     where
-        F: Fn() -> S + Send + Sync + 'static,
-        S: Into<StyledString>,
+        S: Into<Derived<C>>,
+        C: Into<StyledString> + Clone + Send + Sync + 'static,
     {
-        Arc::new(move || title().into())
+        Arc::new(title.into().map(|title: &C| title.clone().into()))
     }
 
     fn insert_entry(
@@ -1062,7 +1088,7 @@ impl TabView {
     ///
     /// Does nothing if `index >= self.len()`.
     ///
-    /// If the tab is live (see [`tab_live`](Self::tab_live)), this stops using its closure: the
+    /// If the tab is live (see [`tab_live`](Self::tab_live)), this stops using its source: the
     /// title given here stays, like [`TextView::set_content`](crate::views::TextView::set_content)
     /// does for a live `TextView`. Use [`set_title_source`](Self::set_title_source) to make it
     /// live again.
@@ -1185,16 +1211,17 @@ impl TabView {
         self.invalidate();
     }
 
-    /// Makes the title of a tab follow a closure.
+    /// Makes the title of a tab follow a closure, or a
+    /// [`Shared`](crate::utils::shared::Shared) or [`Derived`] value.
     ///
-    /// Does nothing if `index >= self.len()`. Replaces the closure of the tab, if it had one. The
-    /// current title stays until the closure first runs, at the next layout. See
-    /// [`tab_live`](Self::tab_live) for when the closure runs and what it must not do, and
+    /// Does nothing if `index >= self.len()`. Replaces the source of the tab, if it had one. The
+    /// current title stays until the source is first read, at the next layout. See
+    /// [`tab_live`](Self::tab_live) for when it is read and what a closure must not do, and
     /// [`set_title`](Self::set_title) for how to stop using it.
-    pub fn set_title_source<F, S>(&mut self, index: usize, title: F)
+    pub fn set_title_source<S, C>(&mut self, index: usize, title: S)
     where
-        F: Fn() -> S + Send + Sync + 'static,
-        S: Into<StyledString>,
+        S: Into<Derived<C>>,
+        C: Into<StyledString> + Clone + Send + Sync + 'static,
     {
         let mut shared = self.shared.lock();
         let Some(slot) = shared.sources.get_mut(index) else {
@@ -1203,7 +1230,7 @@ impl TabView {
         if slot.replace(Self::source(title)).is_none() {
             shared.live_count += 1;
         }
-        // Even within the current pass: this closure never ran.
+        // Even within the current pass: this source was never read.
         shared.evaluated_in = None;
     }
 
@@ -5193,6 +5220,7 @@ mod live_title_tests {
     use super::*;
     use crate::buffer::PrintBuffer;
     use crate::theme::Theme;
+    use crate::view::Nameable;
     use crate::view::layout_pass::in_layout_pass;
     use crate::views::TextView;
     use std::cell::RefCell;
@@ -5235,6 +5263,41 @@ mod live_title_tests {
 
     fn calls(calls: &AtomicUsize) -> usize {
         calls.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn a_live_title_follows_a_shared_value_and_refreshes_the_screen() {
+        use crate::utils::shared::Shared;
+
+        let unread = Shared::new(1);
+        let status = Shared::new(String::from("Idle"));
+        let mut siv = Cursive::new();
+        siv.add_layer(
+            TabView::new()
+                .tab_live(unread.map(|n| format!("Inbox ({n})")), text())
+                .tab_live(&status, text())
+                .with_name("tabs"),
+        );
+        let size = Vec2::new(30, 3);
+        let titles = |siv: &mut Cursive| {
+            siv.layout(size);
+            siv.call_on_name("tabs", |tabs: &mut TabView| {
+                tabs.shared
+                    .lock()
+                    .titles
+                    .iter()
+                    .map(|t| t.source().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap()
+        };
+        assert_eq!(titles(&mut siv), ["Inbox (1)", "Idle"]);
+        assert!(!siv.take_shared_changes());
+
+        unread.set(2);
+        assert!(siv.take_shared_changes());
+        status.set(String::from("Busy"));
+        assert_eq!(titles(&mut siv), ["Inbox (2)", "Busy"]);
     }
 
     #[test]
