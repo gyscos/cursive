@@ -154,8 +154,9 @@ use std::sync::{Arc, Weak};
 ///
 /// It changes with every change of the value: an unchanged version means an unchanged value. A
 /// new version doesn't mean a different value: setting a value equal to the previous one, or
-/// computing a derived value again with an equal result, gives a new version. Two values never
-/// share a version.
+/// computing a derived value again with an equal result, gives a new version. Two values only
+/// share a version when one follows the other as it is: a [`Derived`] made from a [`Shared`], or
+/// a [`switch`](Derived::switch) and the value it selected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Version(u64);
 
@@ -284,7 +285,9 @@ fn check_outside_derived_function() {
     debug_assert!(
         DERIVED_DEPTH.try_with(Cell::get).unwrap_or(0) == 0,
         "a `Shared` or `Derived` value was used in the function of a derived value: such a \
-         function must only use its arguments (use `map2` or `zip` to follow several values)"
+         function must only use its arguments (use `map2` or `zip` to follow several values, \
+         `switch` to follow a value selected by another, and \
+         `Derived::zip((&selection, &items)).switch(..)` to select from a value)"
     );
 }
 
@@ -827,6 +830,18 @@ impl<T: Send + Sync + 'static> Shared<T> {
     {
         Derived::from(self).map2(other, f)
     }
+
+    /// Returns a value following the one that `f` selects from this one.
+    ///
+    /// See [`Derived::switch`].
+    pub fn switch<U, D, F>(&self, f: F) -> Derived<U>
+    where
+        U: Send + Sync + 'static,
+        D: Into<Derived<U>>,
+        F: Fn(&T) -> D + Send + Sync + 'static,
+    {
+        Derived::from(self).switch(f)
+    }
 }
 
 impl<T: Send + Sync + 'static> Node<T> for Shared<T> {
@@ -1107,6 +1122,25 @@ impl<T: PartialEq> Cache<Version, T> {
     }
 }
 
+/// A value following the derived value that `selected` holds.
+struct Switch<T> {
+    selected: Derived<Derived<T>>,
+    // Held while reading the selected value, to panic if that reads this value again.
+    reading: Lock<()>,
+}
+
+impl<T: Send + Sync + 'static> Node<T> for Switch<T> {
+    fn version(&self, read: Read) -> Version {
+        let _reading = self.reading.lock();
+        self.selected.node.snapshot(read).value.node.version(read)
+    }
+
+    fn snapshot(&self, read: Read) -> Snapshot<T> {
+        let _reading = self.reading.lock();
+        self.selected.node.snapshot(read).value.node.snapshot(read)
+    }
+}
+
 /// A value following another, that keeps its version while the other one changes to equal
 /// values.
 struct Dedupe<T> {
@@ -1195,7 +1229,8 @@ impl<T: Send + Sync + 'static> Derived<T> {
     /// Returns the current version.
     ///
     /// This only reads the versions of its sources, and runs no function, except the one of the
-    /// value that a [`dedupe`](Self::dedupe) follows: its version depends on that value.
+    /// value that a [`dedupe`](Self::dedupe) follows, and the one selecting the value that a
+    /// [`switch`](Self::switch) follows: their versions depend on those values.
     pub fn version(&self) -> Version {
         check_outside_derived_function();
         self.node.version(Read::start())
@@ -1210,7 +1245,8 @@ impl<T: Send + Sync + 'static> Derived<T> {
     /// `f` must only use its argument: the result doesn't follow other values that it would
     /// read, and keeps showing what it computed from them. Using a `Shared` value in `f`,
     /// directly or through a derived one, panics in debug builds: use [`map2`](Self::map2) or
-    /// [`zip`](Self::zip) to follow several values.
+    /// [`zip`](Self::zip) to follow several values, or [`switch`](Self::switch) to follow a value
+    /// selected by this one.
     pub fn map<U, F>(&self, f: F) -> Derived<U>
     where
         U: Send + Sync + 'static,
@@ -1289,6 +1325,54 @@ impl<T: Send + Sync + 'static> Derived<T> {
             node: Arc::new(Dedupe {
                 source: self.clone(),
                 cache: Cache::new(),
+            }),
+        }
+    }
+
+    /// Returns a value following the one that `f` selects from this one.
+    ///
+    /// For example, a panel showing the details of the item selected in a list follows the
+    /// value of that item: `selection.switch(|&i| items[i].clone())`. When this value changes,
+    /// `f` selects a value again, and the result follows it instead of the previous one. `f` runs
+    /// when the result is read after this value changed.
+    ///
+    /// The result is the selected value as it is, with its versions. Like for
+    /// [`map`](Self::map), `f` must only use its argument: it selects a value without reading
+    /// it.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// use cursive_core::utils::shared::Shared;
+    ///
+    /// let notes = [
+    ///     Shared::new(String::from("Buy milk")),
+    ///     Shared::new(String::from("Call Bob")),
+    /// ];
+    /// let selection = Shared::new(0);
+    /// let detail = selection.switch({
+    ///     let notes = notes.clone();
+    ///     move |&i| notes[i].clone()
+    /// });
+    /// assert_eq!(*detail.get(), "Buy milk");
+    ///
+    /// selection.set(1);
+    /// notes[1].set(String::from("Call Alice"));
+    /// assert_eq!(*detail.get(), "Call Alice");
+    /// ```
+    pub fn switch<U, D, F>(&self, f: F) -> Derived<U>
+    where
+        U: Send + Sync + 'static,
+        D: Into<Derived<U>>,
+        F: Fn(&T) -> D + Send + Sync + 'static,
+    {
+        Derived {
+            node: Arc::new(Switch {
+                selected: self.map(move |value| f(value).into()),
+                reading: Lock::new(
+                    (),
+                    "a switched value was read while it was being read: it selects itself",
+                ),
             }),
         }
     }
@@ -1931,6 +2015,43 @@ mod tests {
         name.set("ssd");
         used.set(20);
         assert_eq!(*status.get(), "ssd: 20/100");
+    }
+
+    #[test]
+    fn a_switched_value_follows_the_selected_value_only() {
+        let Counted { notifier, calls } = counted_notifier();
+        let temperatures = [Shared::new(20), Shared::new(15)];
+        let selection = Shared::new(0);
+        let shown = selection.switch({
+            let temperatures = temperatures.clone();
+            move |&i| temperatures[i].clone()
+        });
+        assert_eq!(*shown.get(), 20);
+
+        selection.set(1);
+        assert_eq!(*shown.get(), 15);
+        let before = shown.version();
+        temperatures[0].set(25);
+        assert_eq!(shown.version(), before);
+
+        // Reading it subscribes to the selected value.
+        notifier.scope(|| shown.get());
+        temperatures[1].set(16);
+        assert_eq!(calls.get(), 1);
+        assert_ne!(shown.version(), before);
+        assert_eq!(*shown.get(), 16);
+    }
+
+    #[test]
+    #[should_panic(expected = "it selects itself")]
+    fn a_switched_value_selecting_itself_panics() {
+        let fallback = Derived::from(Shared::new(0));
+        let selected: Shared<Option<Derived<i32>>> = Shared::new(None);
+        let shown =
+            selected.switch(move |selected| selected.clone().unwrap_or_else(|| fallback.clone()));
+        shown.get();
+        selected.set(Some(shown.clone()));
+        shown.get();
     }
 
     #[test]
