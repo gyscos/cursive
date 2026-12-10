@@ -144,6 +144,9 @@ impl<V: 'static> ScrollView<V> {
     /// Defaults to [`ScrollAnchor::Offset`]. With
     /// [`ScrollAnchor::ImportantArea`], the view starts tracking the important
     /// area at its next layout: changes made before it keep the offset.
+    ///
+    /// Like those of the [`ScrollStrategy`], the offset changes that anchoring
+    /// makes happen during layout, and don't run the `on_scroll` callbacks.
     pub fn set_scroll_anchor(&mut self, scroll_anchor: ScrollAnchor) {
         self.scroll_anchor = scroll_anchor;
         self.shown_area = None;
@@ -476,6 +479,10 @@ where
             // The event may have moved it, and then we scrolled to show it.
             EventResult::Consumed(_) => Some(self.important_area_now()),
         };
+        if matches!(result, EventResult::Consumed(_)) {
+            // What the user sees changed since the row was noted.
+            self.noted_row = None;
+        }
         match result {
             EventResult::Ignored => EventResult::Ignored,
             // If the event was consumed, then we may have scrolled.
@@ -910,5 +917,43 @@ mod tests {
         // The next refresh, which the change triggers.
         view.layout(size);
         assert_eq!(view.core.inner_size().y, 5);
+    }
+
+    #[test]
+    fn a_popup_select_view_keeps_its_row_when_its_list_changes() {
+        let list = Shared::new((0..5).collect::<Vec<u32>>());
+        let popup = SelectView::new()
+            .items_source(&list, |id| *id, |id| format!("row {id}"))
+            .selected(2)
+            .popup();
+        let mut view = anchored(
+            LinearLayout::vertical()
+                .child(TextView::new(lines(20)))
+                .child(popup)
+                .child(TextView::new(lines(20))),
+        );
+        let _ = view.take_focus(Direction::none());
+        view.layout(SIZE);
+        view.set_offset((0, 15));
+
+        // The selected item is now the first one: the popup, one row tall, didn't move.
+        list.set(vec![2, 0, 1, 3, 4]);
+        view.layout(SIZE);
+        assert_eq!(view.content_viewport().top(), 15);
+    }
+
+    #[test]
+    fn an_event_between_a_measure_and_a_layout_moves_the_selection_from_where_it_shows() {
+        let list = Shared::new((0..30).collect::<Vec<u32>>());
+        let mut view = anchored(select(&list));
+        view.layout(SIZE);
+
+        // 8 moves to index 21, and the user moves to 9, at index 20, before the next layout.
+        list.set((0..30).rev().collect());
+        view.required_size(SIZE);
+        let _ = view.on_event(Event::Key(Key::Up));
+        view.layout(SIZE);
+        // Scrolled to show it on the last row, by the event.
+        assert_eq!(view.content_viewport().top(), 11);
     }
 }

@@ -29,6 +29,8 @@
   follows changes from a `Shared` value and from the application, except those that move the area
   itself (replaced content, a new focus, `SelectView::insert_item` above the selection). The
   default, `ScrollAnchor::Offset`, keeps the scroll offset as before.
+- A popup `SelectView` reports its single row as its important area, instead of the row that the
+  selected item would have in a list: a `ScrollView` around it no longer scrolls below it.
 - Fix a panic on Enter in an empty popup `SelectView`, and a popup menu opened before the items
   changed selecting another item, or one past the end: it now selects the item that it showed, if
   the view still holds it.
