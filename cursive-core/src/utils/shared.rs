@@ -94,11 +94,10 @@
 //!
 //! ## Derived values
 //!
-//! A derived value is lazy: reading its [`version`](Derived::version) only reads the versions of
-//! its sources, and its function runs when its value is read after a change. The result is kept
-//! until then, and shared by all its clones. Sources hold no reference to the values derived
-//! from them: dropping a derived value frees it, and since nothing runs when a value changes,
-//! changes can't loop.
+//! A derived value is lazy: its function runs when its value is read after a change of its
+//! sources, not when they change. The result is kept until the next one, and shared by all its
+//! clones. Sources hold no reference to the values derived from them: dropping a derived value
+//! frees it, and since nothing runs when a value changes, changes can't loop.
 //!
 //! ## Locks
 //!
@@ -117,6 +116,7 @@
 //! `update`.
 
 use parking_lot::{Mutex, MutexGuard};
+use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::ops::{Deref, DerefMut};
@@ -185,7 +185,58 @@ thread_local! {
 
     // How many functions of derived values this thread is running.
     static DERIVED_DEPTH: Cell<u32> = const { Cell::new(0) };
+
+    // The serial of the first value created while the outermost of those functions runs: the
+    // values from there on are its own, not values that it reads.
+    static DERIVED_LOCALS: Cell<u64> = const { Cell::new(0) };
+
+    // How many reads of derived values this thread is in, nested from a derived value to its
+    // sources, and the outdated results that they replaced (see `Read`).
+    static READS: Cell<u32> = const { Cell::new(0) };
+    static OUTDATED: RefCell<Vec<Box<dyn Any>>> = const { RefCell::new(Vec::new()) };
 }
+
+// A read of a derived value, which reads its sources, and theirs, each under its own lock.
+//
+// The outdated results that a read replaces are dropped once the outermost read ends, after
+// every lock is released: their destructors may read any of these values.
+struct Read;
+
+impl Read {
+    fn start() -> Self {
+        let _ = READS.try_with(|reads| reads.set(reads.get() + 1));
+        Read
+    }
+
+    // Drops `outdated` once the outermost read ends.
+    fn discard<T: 'static>(&self, outdated: Option<Arc<T>>) {
+        let Some(outdated) = outdated else {
+            return;
+        };
+        // Fails only while the thread exits: then it's dropped here.
+        let _ = OUTDATED.try_with(|list| list.borrow_mut().push(Box::new(outdated)));
+    }
+}
+
+impl Drop for Read {
+    fn drop(&mut self) {
+        let is_outermost = READS
+            .try_with(|reads| {
+                reads.set(reads.get() - 1);
+                reads.get() == 0
+            })
+            .unwrap_or(true);
+        if is_outermost {
+            // Taken first: the destructors may start reads of their own.
+            let outdated = OUTDATED.try_with(|list| std::mem::take(&mut *list.borrow_mut()));
+            drop(outdated);
+        }
+    }
+}
+
+// The serial of the next `Shared` value: tells values created by the function of a derived value
+// from the values that it would read.
+static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
 
 // Runs `f`, the function of a derived value.
 fn in_derived_function<R>(f: impl FnOnce() -> R) -> R {
@@ -198,16 +249,23 @@ fn in_derived_function<R>(f: impl FnOnce() -> R) -> R {
         }
     }
 
-    DERIVED_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    DERIVED_DEPTH.with(|depth| {
+        if depth.get() == 0 {
+            DERIVED_LOCALS.with(|locals| locals.set(NEXT_ROOT.load(Ordering::Relaxed)));
+        }
+        depth.set(depth.get() + 1);
+    });
     let _leave = Leave;
     f()
 }
 
-// Panics in debug builds when called from the function of a derived value: what it reads there
-// isn't followed, and what it changes there changes again at each computation.
-fn check_outside_derived_function() {
+// Panics in debug builds when the value with this serial is used from the function of a derived
+// value, unless the function created it (such as the content of a view that it builds): what it
+// reads there isn't followed, and what it changes there changes again at each computation.
+fn check_outside_derived_function(serial: u64) {
     debug_assert!(
-        DERIVED_DEPTH.try_with(Cell::get).unwrap_or(0) == 0,
+        DERIVED_DEPTH.try_with(Cell::get).unwrap_or(0) == 0
+            || serial >= DERIVED_LOCALS.try_with(Cell::get).unwrap_or(0),
         "a `Shared` value was used in the function of a derived value: such a function must \
          only use its arguments (use `map2` to follow two values)"
     );
@@ -333,6 +391,8 @@ trait Source<T>: Send + Sync {
 /// The value of a `Shared`, with everything that is locked with it.
 struct Root<T> {
     state: Lock<RootState<T>>,
+    // From `NEXT_ROOT`.
+    serial: u64,
 }
 
 struct RootState<T> {
@@ -397,8 +457,68 @@ fn notify(subscribers: Vec<Weak<Notifier>>) {
 
 impl<T> Root<T> {
     fn lock(&self) -> LockGuard<'_, RootState<T>> {
-        check_outside_derived_function();
+        check_outside_derived_function(self.serial);
         self.state.lock()
+    }
+}
+
+/// Whether an edit changed the value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Edit {
+    Changed,
+    Unchanged,
+}
+
+/// A change in progress, under the lock of the value.
+///
+/// Dropping it without [`finish`](Self::finish) or [`cancel`](Self::cancel), when the function
+/// changing the value panics, still counts as a change: the value may have changed already.
+struct Change<'a, T>(Option<LockGuard<'a, RootState<T>>>);
+
+impl<'a, T> Change<'a, T> {
+    fn start(root: &'a Root<T>) -> Self {
+        Change(Some(root.lock()))
+    }
+
+    fn value(&mut self) -> &mut Arc<T> {
+        &mut self
+            .0
+            .as_mut()
+            .expect("the lock is held until the change ends")
+            .value
+    }
+
+    // Moves to a new version, unlocks the value and notifies its subscribers. Returns the new
+    // version.
+    fn finish(mut self) -> Version {
+        let mut state = self
+            .0
+            .take()
+            .expect("the lock is held until the change ends");
+        let subscribers = state.bump();
+        let version = state.version;
+        drop(state);
+        notify(subscribers);
+        version
+    }
+
+    // Unlocks the value, as if nothing happened. Returns its version.
+    fn cancel(mut self) -> Version {
+        let state = self
+            .0
+            .take()
+            .expect("the lock is held until the change ends");
+        state.version
+    }
+}
+
+impl<T> Drop for Change<'_, T> {
+    fn drop(&mut self) {
+        if let Some(mut state) = self.0.take() {
+            let subscribers = state.bump();
+            drop(state);
+            notify(subscribers);
+        }
     }
 }
 
@@ -443,6 +563,7 @@ impl<T: Send + Sync + 'static> Shared<T> {
                     "a `Shared` value was used while it was being changed, directly or through \
                      a value derived from it",
                 ),
+                serial: NEXT_ROOT.fetch_add(1, Ordering::Relaxed),
             }),
         }
     }
@@ -503,26 +624,22 @@ impl<T: Send + Sync + 'static> Shared<T> {
     where
         T: Clone,
     {
-        // Moves to a new version when dropped, even when `f` panics: it may have changed the
-        // value already.
-        struct Change<'a, T>(Option<LockGuard<'a, RootState<T>>>);
+        let mut change = Change::start(&self.root);
+        let result = f(Arc::make_mut(change.value()));
+        change.finish();
+        result
+    }
 
-        impl<T> Drop for Change<'_, T> {
-            fn drop(&mut self) {
-                if let Some(mut state) = self.0.take() {
-                    let subscribers = state.bump();
-                    drop(state);
-                    notify(subscribers);
-                }
-            }
+    /// Changes the `Arc` holding the value in place, and returns the version after the change.
+    ///
+    /// Like [`update`](Self::update), except that `f` can keep or replace the `Arc` without
+    /// copying the value, and that only [`Edit::Changed`] counts as a change.
+    pub(crate) fn edit(&self, f: impl FnOnce(&mut Arc<T>) -> Edit) -> Version {
+        let mut change = Change::start(&self.root);
+        match f(change.value()) {
+            Edit::Changed => change.finish(),
+            Edit::Unchanged => change.cancel(),
         }
-
-        let mut change = Change(Some(self.root.lock()));
-        let state = change
-            .0
-            .as_mut()
-            .expect("the lock is held until the change is dropped");
-        f(Arc::make_mut(&mut state.value))
     }
 
     /// Replaces the value without refreshing the screen of the current scope.
@@ -654,8 +771,8 @@ impl<K: PartialEq, T> MapCache<K, T> {
 
     // Moves to new source versions, forgetting the value computed for the previous ones.
     //
-    // Returns that value, for the caller to drop once the cache is unlocked: its destructor may
-    // read this derived value.
+    // Returns that value, for the caller to drop once the cache is unlocked (see `Read`): its
+    // destructor may read this derived value.
     fn follow(&mut self, sources: K) -> Option<Arc<T>> {
         if self.sources.as_ref() == Some(&sources) {
             return None;
@@ -678,23 +795,23 @@ impl<K: PartialEq, T> MapCache<K, T> {
 impl<S, T, F> Source<T> for Map<S, T, F>
 where
     S: Send + Sync + 'static,
-    T: Send + Sync,
+    T: Send + Sync + 'static,
     F: Fn(&S) -> T + Send + Sync,
 {
     fn version(&self) -> Version {
         // Declared before the cache, to be dropped after it is unlocked, even on panic.
-        let _stale;
+        let read = Read::start();
         // Locks are always taken from derived values to their sources: no deadlock.
         let mut cache = self.cache.lock();
-        _stale = cache.follow(self.source.version());
+        read.discard(cache.follow(self.source.version()));
         cache.version
     }
 
     fn snapshot(&self) -> Snapshot<T> {
-        let _stale;
+        let read = Read::start();
         let mut cache = self.cache.lock();
         let source = self.source.snapshot();
-        _stale = cache.follow(source.version);
+        read.discard(cache.follow(source.version));
         cache.snapshot(|| in_derived_function(|| (self.f)(&source.value)))
     }
 }
@@ -703,23 +820,23 @@ impl<A, B, T, F> Source<T> for Map2<A, B, T, F>
 where
     A: Send + Sync + 'static,
     B: Send + Sync + 'static,
-    T: Send + Sync,
+    T: Send + Sync + 'static,
     F: Fn(&A, &B) -> T + Send + Sync,
 {
     fn version(&self) -> Version {
         // Declared before the cache, to be dropped after it is unlocked, even on panic.
-        let _stale;
+        let read = Read::start();
         let mut cache = self.cache.lock();
-        _stale = cache.follow([self.first.version(), self.second.version()]);
+        read.discard(cache.follow([self.first.version(), self.second.version()]));
         cache.version
     }
 
     fn snapshot(&self) -> Snapshot<T> {
-        let _stale;
+        let read = Read::start();
         let mut cache = self.cache.lock();
         let first = self.first.snapshot();
         let second = self.second.snapshot();
-        _stale = cache.follow([first.version, second.version]);
+        read.discard(cache.follow([first.version, second.version]));
         cache.snapshot(|| in_derived_function(|| (self.f)(&first.value, &second.value)))
     }
 }
@@ -752,8 +869,6 @@ impl<T: Send + Sync + 'static> Derived<T> {
     }
 
     /// Returns the current version.
-    ///
-    /// This only reads the versions of its sources: it doesn't run any function.
     pub fn version(&self) -> Version {
         self.source.version()
     }
@@ -1091,6 +1206,37 @@ mod tests {
         let unit = Shared::new("°C");
         let label = celsius.map(move |c| format!("{c}{}", unit.get()));
         label.get();
+    }
+
+    #[test]
+    fn a_derived_function_can_build_views_holding_their_own_values() {
+        let names = Shared::new(vec![String::from("Ada"), String::from("Grace")]);
+        let labels = names.map(|names| {
+            names
+                .iter()
+                .map(|name| crate::views::TextView::new("").content(name.clone()))
+                .map(|view| view.get_content().source().to_owned())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(*labels.get(), ["Ada", "Grace"]);
+    }
+
+    #[test]
+    fn an_outdated_result_of_a_source_can_read_the_value_derived_from_it_when_dropped() {
+        let slot: Slot = Arc::default();
+        let source = Shared::new(0);
+        let results = source.map({
+            let slot = Arc::clone(&slot);
+            move |_| ReadOnDrop(Arc::clone(&slot))
+        });
+        // Computed from `results`: the outdated results read it when dropped.
+        let derived = results.map(|result| ReadOnDrop(Arc::clone(&result.0)));
+        *slot.lock() = Some(derived.clone());
+        derived.get();
+
+        source.set(1);
+        derived.version();
+        slot.lock().take();
     }
 
     #[test]

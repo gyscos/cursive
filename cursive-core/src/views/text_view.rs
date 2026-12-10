@@ -8,7 +8,7 @@ use crate::align::*;
 use crate::style::{Effect, StyleType};
 use crate::utils::lines::spans::{LinesIterator, Row};
 use crate::utils::markup::StyledString;
-use crate::utils::shared::{Derived, Shared, Snapshot, Version};
+use crate::utils::shared::{Derived, Edit, Shared, Snapshot, Version};
 use crate::view::layout_pass::current_pass;
 use crate::view::{View, combine_layout_key, layout_key_seed};
 use crate::{Printer, Vec2, With};
@@ -106,9 +106,15 @@ impl TextContent {
         S: Into<StyledString>,
     {
         let content = content.into();
-        if *self.content.get() != content {
-            self.content.set(content);
-        }
+        // Compared under the lock: reading the content would subscribe the screen being laid
+        // out or drawn, which would then refresh after this change.
+        self.content.edit(|current| {
+            if **current == content {
+                return Edit::Unchanged;
+            }
+            *current = Arc::new(content);
+            Edit::Changed
+        });
     }
 
     /// Append `content` to the end of a `TextView`.
@@ -1063,6 +1069,34 @@ mod tests {
             view.layout(Vec2::min(wanted, size));
         });
         lines(&draw(view, size))
+    }
+
+    #[test]
+    fn writing_a_content_that_no_view_reads_does_not_refresh() {
+        // Writes a new text at each layout, which no view shows.
+        struct Writer {
+            content: TextContent,
+            layouts: usize,
+        }
+
+        impl View for Writer {
+            fn draw(&self, _: &Printer) {}
+
+            fn layout(&mut self, _: Vec2) {
+                self.layouts += 1;
+                self.content.set_content(self.layouts.to_string());
+            }
+        }
+
+        let mut siv = crate::Cursive::new();
+        siv.add_layer(Writer {
+            content: TextContent::new(""),
+            layouts: 0,
+        });
+        siv.layout(Vec2::new(10, 5));
+        siv.take_shared_changes();
+        siv.layout(Vec2::new(10, 5));
+        assert!(!siv.take_shared_changes());
     }
 
     #[test]
