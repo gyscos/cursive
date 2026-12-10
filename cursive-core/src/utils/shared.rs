@@ -84,8 +84,8 @@
 //! ## Versions
 //!
 //! Each value carries a [`Version`], which changes with every change of the value. A view that
-//! remembers the version it showed knows when nothing changed, without computing or comparing
-//! anything, and keeps its layout. [`Shared::set`] and [`Shared::update`] change the value and
+//! remembers the version it showed knows when nothing changed, without comparing values, and
+//! keeps its layout. [`Shared::set`] and [`Shared::update`] change the value and
 //! its version together, under a lock: a reader never sees a new value with an old version.
 //!
 //! ## Waking up the event loop
@@ -102,6 +102,12 @@
 //! A subscription only lasts until the next change, and the refresh it triggers subscribes again
 //! whatever is still read. A value that no view reads anymore stops refreshing the screen. Values
 //! only keep a weak reference to the `Cursive` that read them.
+//!
+//! Only reads made while laying out or drawing subscribe: a value read in an event handler or a
+//! callback doesn't refresh the screen when it changes. The refresh itself comes from
+//! [`CursiveRunner::post_events`](crate::CursiveRunner::post_events), which
+//! [`step`](crate::CursiveRunner::step) and [`run`](crate::CursiveRunner::run) call: a loop
+//! written by hand must call it too.
 //!
 //! Without a `Cursive` (in tests, or before the event loop starts), values work the same, and
 //! nothing is refreshed.
@@ -337,7 +343,7 @@ impl<T> DerefMut for LockGuard<'_, T> {
 
 /// Something that can be read: a shared value, or a value derived from others.
 trait Source<T>: Send + Sync {
-    /// The current version, without computing the value.
+    /// The current version, computing the value only if that is the only way to know it.
     fn version(&self) -> Version;
 
     /// The current value and its version.
@@ -491,8 +497,12 @@ impl<T> Drop for Change<'_, T> {
 
 /// A value that can be read and changed from anywhere, and that views can follow.
 ///
-/// Cloning a `Shared` gives another handle to the same value. It can be sent to other threads
-/// when `T` is `Send + Sync`.
+/// Cloning a `Shared` gives another handle to the same value, which can be sent to other
+/// threads: `T` must be `Send + Sync`. A model that isn't, such as one holding `Rc` or `RefCell`
+/// values, has to keep those out of what it shares.
+///
+/// To change the value based on its current value, use [`update`](Self::update):
+/// `value.set(*value.get() + 1)` can lose a change made by another thread in between.
 ///
 /// Reading the value is cheap: it is kept in an [`Arc`], and changes replace that `Arc` (or
 /// clone its content first if someone still holds it). Reading only holds the lock to clone the
@@ -642,11 +652,9 @@ impl<T: Send + Sync + 'static> Shared<T> {
     where
         T: Clone,
     {
-        let mut state = self.root.lock();
-        f(Arc::make_mut(&mut state.value));
-        let subscribers = state.bump_quietly();
-        drop(state);
-        notify(subscribers);
+        let mut change = Change::start(&self.root);
+        f(Arc::make_mut(change.value()));
+        change.finish_quietly();
     }
 
     /// Returns a value computed from this one by `f`.
@@ -841,7 +849,9 @@ impl<T: Send + Sync + 'static> Derived<T> {
         self.source.snapshot()
     }
 
-    /// Returns the current version, without computing the value.
+    /// Returns the current version.
+    ///
+    /// This only reads the versions of its sources: it doesn't run any function.
     pub fn version(&self) -> Version {
         self.source.version()
     }
@@ -872,8 +882,9 @@ impl<T: Send + Sync + 'static> Derived<T> {
     /// Returns a value computed by `f` from this one and `other`.
     ///
     /// `f` runs when the result is read, and only if either value changed since the last time.
-    /// Like for [`map`](Self::map), it must only use its arguments. To combine more values, combine the results again, or keep the values that change
-    /// together in a single [`Shared`].
+    /// Like for [`map`](Self::map), it must only use its arguments. To combine more values,
+    /// combine the results again, or keep the values that change together in a single
+    /// [`Shared`].
     ///
     /// Reading the version of a derived value reads the versions of all its sources, and of
     /// theirs: a value reached through several paths (such as `a.map2(&a.map(f), g)`, nested

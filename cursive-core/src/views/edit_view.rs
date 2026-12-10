@@ -392,7 +392,7 @@ impl EditView {
 
     /// Get the current text.
     ///
-    /// This is the text the view shows, which the [cursor](Self::get_cursor) is a position in.
+    /// This is the text that the view shows, which the [cursor](Self::get_cursor) is a position in.
     /// With a [shared content](Self::set_shared_content), a change made elsewhere shows at the
     /// next layout or event: until then, the shared value is ahead of this.
     #[allow(clippy::rc_buffer)]
@@ -408,7 +408,8 @@ impl EditView {
     /// text if it was there.
     ///
     /// Edits are made on the latest value, under its lock: typing never overwrites a change
-    /// made elsewhere. Only edits made from this view run the `on_edit` callback.
+    /// made elsewhere. Only edits made from this view run the `on_edit` callback, and only they
+    /// are limited by [`max_content_width`](Self::set_max_content_width).
     ///
     /// The current content of the view is dropped, and the cursor moves to the end.
     ///
@@ -439,13 +440,6 @@ impl EditView {
     #[must_use]
     pub fn shared_content(self, content: Shared<String>) -> Self {
         self.with(|s| s.set_shared_content(content))
-    }
-
-    /// Returns the content of this view, which can be changed from anywhere.
-    ///
-    /// See [`set_shared_content`](Self::set_shared_content).
-    pub fn get_shared_content(&self) -> Shared<String> {
-        self.shared.clone()
     }
 
     // Catches up with changes made to the shared content elsewhere.
@@ -518,10 +512,10 @@ impl EditView {
 
     /// Sets the cursor position.
     ///
-    /// It is a byte position in the [current content](Self::get_content).
+    /// It is a byte position in the [current content](Self::get_content), moved back to the
+    /// previous character boundary if needed.
     pub fn set_cursor(&mut self, cursor: usize) {
-        self.pull();
-        self.cursor = cursor;
+        self.cursor = char_boundary_before(&self.content, cursor);
 
         self.keep_cursor_in_view();
     }
@@ -568,8 +562,9 @@ impl EditView {
     /// You should run this callback with a `&mut Cursive`.
     pub fn remove(&mut self, len: usize) -> Callback {
         self.edit(|view| {
+            // The content may have changed elsewhere since `len` was computed.
             let start = view.cursor;
-            let end = view.cursor + len.min(view.content.len() - view.cursor);
+            let end = char_boundary_before(&view.content, start.saturating_add(len));
             if start == end {
                 return Edit::Unchanged;
             }
@@ -1056,6 +1051,53 @@ mod tests {
             siv.layout(Vec2::new(10, 5));
             assert!(!siv.take_shared_changes());
         }
+    }
+
+    #[test]
+    fn positions_in_the_content_shown_stay_valid_after_an_outside_change() {
+        let text = Shared::new(String::from("Ferris"));
+        let mut view = EditView::new().shared_content(text.clone());
+        render(&mut view, 10);
+
+        // Not shown yet: positions still refer to "Ferris".
+        text.set(String::new());
+        view.set_cursor(view.get_content().len());
+        render(&mut view, 10);
+        assert_eq!(view.get_cursor(), 0);
+
+        text.set(String::from("aé"));
+        render(&mut view, 10);
+        view.set_cursor(1);
+        // "é" is 2 bytes in the text shown, but the shared text changed meanwhile.
+        text.set(String::from("abé"));
+        view.remove("é".len());
+        assert_eq!(*text.get(), "aé");
+    }
+
+    #[test]
+    fn typing_while_another_thread_changes_the_content() {
+        let text = Shared::new(String::from("ééééé"));
+        let mut view = EditView::new().shared_content(text.clone());
+        render(&mut view, 10);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = std::thread::spawn({
+            let stop = Arc::clone(&stop);
+            let text = text.clone();
+            move || {
+                for i in 0.. {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    text.set(String::from(if i % 2 == 0 { "ééééé" } else { "ab" }));
+                }
+            }
+        });
+        let keys = [Key::End, Key::Left, Key::Backspace, Key::Right, Key::Del];
+        for key in keys.into_iter().cycle().take(50_000) {
+            view.on_event(Event::Key(key));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().unwrap();
     }
 
     #[test]
