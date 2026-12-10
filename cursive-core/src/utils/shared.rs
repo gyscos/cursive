@@ -1067,14 +1067,11 @@ impl<T: Send + Sync + 'static> Shared<T> {
     ///
     /// Returns the new version.
     pub(crate) fn replace_quietly(&self, value: Arc<T>) -> Version {
-        let mut state = self.root.lock();
-        let old = std::mem::replace(&mut state.value, value);
-        let subscribers = state.bump_quietly();
-        let version = state.version;
-        drop(state);
+        let mut change = Change::start(&self.root);
+        let old = std::mem::replace(change.value(), value);
+        let version = change.finish_quietly();
         // Dropped once the lock is released.
         drop(old);
-        notify(subscribers);
         version
     }
 
@@ -2173,6 +2170,41 @@ mod tests {
         // Known already: reading it again needs no `Shared` value.
         doubled.get();
         shared.update(|v| *v = *doubled.get());
+    }
+
+    #[test]
+    fn quiet_changes_show_at_the_next_read() {
+        let _writes = OwnWrites::install();
+        let shared = Shared::new(1);
+        let doubled = shared.map(|v| v * 2);
+        doubled.get();
+
+        shared.update_quietly(|v| *v = 2);
+        assert_eq!(*doubled.get(), 4);
+        shared.replace_quietly(Arc::new(3));
+        assert_eq!(*doubled.get(), 6);
+        shared.edit_quietly(|v| {
+            *v = Arc::new(4);
+            Edit::Changed
+        });
+        assert_eq!(*doubled.get(), 8);
+    }
+
+    #[test]
+    fn a_panicking_quiet_update_still_counts_as_a_change() {
+        let _writes = OwnWrites::install();
+        let shared = Shared::new(1);
+        let doubled = shared.map(|v| v * 2);
+        doubled.get();
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            shared.update_quietly(|v| {
+                *v = 10;
+                panic!("after changing the value");
+            })
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(*doubled.get(), 20);
     }
 
     #[test]
