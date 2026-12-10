@@ -16,6 +16,16 @@
   Changing a `TextContent` from another thread now refreshes the screen.
 - `ProgressBar::source` and `set_source` follow a `Derived` or `Shared` value, and refresh the
   screen when it changes, unlike a `Counter`.
+- `SelectView::items_from` and `set_items_from` make the items follow a list (such as a `Vec` or
+  an `Arc<[T]>`) held in a `Derived` or `Shared` value, with a key and a label function. Add
+  `utils::List`, for the lists that they accept. The list is only read
+  again when it changes, and the selected item stays selected by key across sorts, filters,
+  insertions and removals. If it is gone, the selection moves to its closest remaining neighbour.
+  Like other callbacks, `on_select` only runs for the user's moves, not for list changes. Changing
+  the items from the view stops following the list. Add a `contacts` example.
+- Fix a panic on Enter in an empty popup `SelectView`, and a popup menu opened before the items
+  changed selecting another item, or one past the end: it now selects the item that it showed, if
+  the view still holds it.
 - `SliderView` no longer has to be drawn one cell per step: `SliderView::length` takes a
   `SizeConstraint` (`Fixed(n)`, `Full`...), and spreads the steps evenly over the cells. With more
   steps than cells, the arrow keys still move one step at a time and a click picks the closest

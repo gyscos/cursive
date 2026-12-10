@@ -114,6 +114,12 @@ This shows a dashboard following a worker thread: the thread updates a `Shared` 
 and a progress bar computed from it follow, without naming views, sending callbacks or setting an
 fps.
 
+## [`contacts`](./contacts.rs)
+
+This shows a directory of 20000 contacts with a search box: a `SelectView` follows the contacts
+matching the search, sorted, and keeps the selected contact selected while the search, the order
+or the contacts change.
+
 ## [`radio`](./radio.rs)
 
 This shows how to use `RadioGroup` and `RadioButton`.
