@@ -99,6 +99,7 @@ mod scroll_view;
 mod select_view;
 mod series;
 mod shadow_view;
+mod shared_write;
 mod slider_view;
 mod sparkline;
 pub mod stack_view;

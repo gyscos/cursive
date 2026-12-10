@@ -143,6 +143,11 @@ use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
+mod writable;
+
+pub(crate) use writable::Compare;
+pub use writable::Writable;
+
 /// Identifies one state of one shared or derived value.
 ///
 /// It changes with every change of the value: an unchanged version means an unchanged value. A
