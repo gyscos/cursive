@@ -105,16 +105,7 @@ impl TextContent {
     where
         S: Into<StyledString>,
     {
-        let content = content.into();
-        // Compared under the lock: reading the content would subscribe the screen being laid
-        // out or drawn, which would then refresh after this change.
-        self.content.edit(|current| {
-            if **current == content {
-                return Edit::Unchanged;
-            }
-            *current = Arc::new(content);
-            Edit::Changed
-        });
+        self.publish(Arc::new(content.into()));
     }
 
     /// Append `content` to the end of a `TextView`.
@@ -146,15 +137,19 @@ impl TextContent {
         self.content.update(f)
     }
 
-    // Replaces the content, without refreshing the screen being laid out: for a view writing
-    // the content it is about to show. Returns the new version.
-    fn replace_quietly(&self, content: InnerContentType) -> Version {
-        self.content.replace_quietly(content)
-    }
-
-    // Appends to the content, without refreshing the screen being laid out.
-    fn append_quietly(&self, content: StyledString) {
-        self.content.update_quietly(|c| c.append(content));
+    // Replaces the content with `text`, unless it is equal. Returns the version of the content.
+    //
+    // Compared under the lock: reading the content would subscribe the screen being laid out or
+    // drawn, which would then refresh at every change, even if no view shows this content.
+    fn publish(&self, text: InnerContentType) -> Version {
+        self.content.edit(|current| {
+            // Equal text is not a change: don't invalidate every cached layout.
+            if **current == *text {
+                return Edit::Unchanged;
+            }
+            *current = text;
+            Edit::Changed
+        })
     }
 
     fn snapshot(&self) -> Snapshot<StyledString> {
@@ -581,7 +576,7 @@ impl TextView {
         match &source.kind {
             SourceKind::Closure(f) => {
                 drop(state);
-                self.publish(Arc::new(f()));
+                self.content.publish(Arc::new(f()));
             }
             SourceKind::Derived(derived) => {
                 let snapshot = derived.snapshot();
@@ -595,20 +590,10 @@ impl TextView {
                 }
                 state.published = Some(Published {
                     source: snapshot.version(),
-                    content: self.publish(snapshot.into_value()),
+                    content: self.content.publish(snapshot.into_value()),
                 });
             }
         }
-    }
-
-    // Replaces the content with `text`, if it's different, and returns the content's version.
-    fn publish(&self, text: InnerContentType) -> Version {
-        let current = self.content.snapshot();
-        // Equal text is not a change: don't invalidate every cached layout.
-        if **current.value() == *text {
-            return current.version();
-        }
-        self.content.replace_quietly(text)
     }
 
     /// Sets the effect for the entire content.
@@ -708,40 +693,24 @@ impl TextView {
     ///
     /// On a [live](Self::live) view, this stops using the closure: the given
     /// content stays.
-    ///
-    /// During a layout (from the `layout` of a parent view), this doesn't
-    /// refresh the screen again: the view shows the new text when it is laid
-    /// out. Other views sharing its content show it at the next refresh.
     pub fn set_content<S>(&mut self, content: S)
     where
         S: Into<StyledString>,
     {
         self.source = None;
-        let content = content.into();
-        if current_pass().is_some() {
-            self.publish(Arc::new(content));
-        } else {
-            self.content.set_content(content);
-        }
+        self.content.set_content(content);
     }
 
     /// Append `content` to the end of a `TextView`.
     ///
     /// On a [live](Self::live) view, this stops using the closure: the
     /// resulting content stays.
-    ///
-    /// During a layout, this doesn't refresh the screen again, like
-    /// [`set_content`](Self::set_content).
     pub fn append<S>(&mut self, content: S)
     where
         S: Into<StyledString>,
     {
         self.source = None;
-        if current_pass().is_some() {
-            self.content.append_quietly(content.into());
-        } else {
-            self.content.append(content);
-        }
+        self.content.append(content);
     }
 
     /// Returns the current text in this view.
@@ -1088,14 +1057,17 @@ mod tests {
             }
         }
 
+        let content = TextContent::new("");
         let mut siv = crate::Cursive::new();
         siv.add_layer(Writer {
-            content: TextContent::new(""),
+            content: content.clone(),
             layouts: 0,
         });
         siv.layout(Vec2::new(10, 5));
-        siv.take_shared_changes();
-        siv.layout(Vec2::new(10, 5));
+        assert!(!siv.take_shared_changes());
+
+        // Nothing shows it.
+        content.set_content("elsewhere");
         assert!(!siv.take_shared_changes());
     }
 

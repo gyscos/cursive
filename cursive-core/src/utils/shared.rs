@@ -79,6 +79,10 @@
 //! its next poll (within a few tens of milliseconds), then goes back to waiting: however often
 //! values change, it doesn't refresh more than once per poll.
 //!
+//! A change made while `Cursive` lays out or draws the screen, such as a view writing a value in
+//! its `layout`, doesn't refresh that screen: the views laid out after the change show it, and
+//! the ones laid out before it show it at the next refresh. Other screens refresh as usual.
+//!
 //! A subscription only lasts until the next change, and the refresh it triggers subscribes again
 //! whatever is still read. A value that no view reads anymore stops refreshing the screen. Values
 //! only keep a weak reference to the `Cursive` that read them.
@@ -426,14 +430,10 @@ impl<T> RootState<T> {
 
     // Moves to a new version, and returns the subscribers to notify: subscriptions end with the
     // change they wait for.
+    //
+    // The notifier of the current scope is not returned, and stays subscribed for the next
+    // change: a change made while a screen is laid out or drawn doesn't refresh that screen.
     fn bump(&mut self) -> Vec<Weak<Notifier>> {
-        self.version = Version::next();
-        std::mem::take(&mut self.subscribers)
-    }
-
-    // Moves to a new version, like `bump`, except for the notifier of the current scope: it is
-    // not returned, and stays subscribed for the next change.
-    fn bump_quietly(&mut self) -> Vec<Weak<Notifier>> {
         self.version = Version::next();
         // Fails only while the thread exits, outside of any scope.
         let current = CURRENT
@@ -597,8 +597,7 @@ impl<T: Send + Sync + 'static> Shared<T> {
     ///
     /// Views following it show the new value at the next refresh, which this triggers (see the
     /// [module documentation](self)). This counts as a change even if the value is equal to the
-    /// previous one: a view setting a value at each layout or draw, which a view reads, makes the
-    /// screen refresh at every poll of the event loop.
+    /// previous one.
     pub fn set(&self, value: T) {
         let mut state = self.root.lock();
         // Dropping the old value can wait until the lock is released.
@@ -616,7 +615,7 @@ impl<T: Send + Sync + 'static> Shared<T> {
     /// value derived from it at the same time.
     ///
     /// This always counts as a change, even if `f` leaves the value as it was, or panics after
-    /// changing it (see [`set`](Self::set) about changes made at each layout).
+    /// changing it.
     ///
     /// If a view or a [`Snapshot`] still holds the current value, `f` runs on a copy of it (see
     /// [large values](self#large-values)).
@@ -640,40 +639,6 @@ impl<T: Send + Sync + 'static> Shared<T> {
             Edit::Changed => change.finish(),
             Edit::Unchanged => change.cancel(),
         }
-    }
-
-    /// Replaces the value without refreshing the screen of the current scope.
-    ///
-    /// For a view writing, during layout, the content it is about to show: refreshing that screen
-    /// would only lay it out again, and again if the content changes at every refresh. Other
-    /// views of that screen showing the value, laid out earlier in the same refresh, show it at
-    /// the next one, whenever something else triggers it. Other screens refresh as usual.
-    ///
-    /// Returns the new version.
-    pub(crate) fn replace_quietly(&self, value: Arc<T>) -> Version {
-        let mut state = self.root.lock();
-        let old = std::mem::replace(&mut state.value, value);
-        let subscribers = state.bump_quietly();
-        let version = state.version;
-        drop(state);
-        // Dropped once the lock is released.
-        drop(old);
-        notify(subscribers);
-        version
-    }
-
-    /// Changes the value in place, without refreshing the screen of the current scope.
-    ///
-    /// See [`replace_quietly`](Self::replace_quietly).
-    pub(crate) fn update_quietly(&self, f: impl FnOnce(&mut T))
-    where
-        T: Clone,
-    {
-        let mut state = self.root.lock();
-        f(Arc::make_mut(&mut state.value));
-        let subscribers = state.bump_quietly();
-        drop(state);
-        notify(subscribers);
     }
 
     /// Returns a value computed from this one by `f`.
@@ -1159,15 +1124,21 @@ mod tests {
     }
 
     #[test]
-    fn a_change_in_the_scope_calls_its_notifier() {
-        // A view laid out earlier may have shown the old value: it needs another refresh.
-        let Counted { notifier, calls } = counted_notifier();
+    fn a_change_in_a_scope_calls_the_other_notifiers_only() {
+        let current = counted_notifier();
+        let other = counted_notifier();
         let shared = Shared::new(1);
-        notifier.scope(|| {
+        other.notifier.scope(|| shared.get());
+        current.notifier.scope(|| {
             shared.get();
             shared.set(2);
         });
-        assert_eq!(calls.get(), 1);
+        assert_eq!(current.calls.get(), 0);
+        assert_eq!(other.calls.get(), 1);
+
+        // It stays subscribed.
+        shared.set(3);
+        assert_eq!(current.calls.get(), 1);
     }
 
     #[test]

@@ -1259,8 +1259,8 @@ mod test_shared_values {
     }
 
     #[test]
-    fn a_change_during_layout_asks_for_another_refresh() {
-        // The reader is laid out before the value changes: it needs another refresh.
+    fn a_change_during_layout_asks_for_no_refresh() {
+        // The reader is laid out before the value changes: it shows it at the next refresh.
         let value = Shared::new(0);
         let mut siv = Cursive::new();
         siv.add_layer(
@@ -1269,7 +1269,7 @@ mod test_shared_values {
                 .child(Writer(value.clone())),
         );
         siv.layout(SIZE);
-        assert!(siv.take_shared_changes());
+        assert!(!siv.take_shared_changes());
 
         siv.layout(SIZE);
         let seen = siv.call_on_name("reader", |reader: &mut Reader| reader.seen);
