@@ -224,6 +224,24 @@ pub struct Version(u64);
 // can't have changed: see `Read`.
 static WRITES: AtomicU64 = AtomicU64::new(0);
 
+// The counter of changes: `WRITES`.
+#[cfg(not(test))]
+fn writes() -> &'static AtomicU64 {
+    &WRITES
+}
+
+#[cfg(test)]
+thread_local! {
+    // The counter of changes for the test running on this thread: see `tests::OwnWrites`.
+    static TEST_WRITES: Cell<&'static AtomicU64> = const { Cell::new(&WRITES) };
+}
+
+// The counter of changes: `WRITES`, unless the test running on this thread has its own.
+#[cfg(test)]
+fn writes() -> &'static AtomicU64 {
+    TEST_WRITES.with(Cell::get)
+}
+
 impl Version {
     /// Returns a version that no value had before, for a new value of a [`Source`].
     // `Default` would suggest that the version is the same at each call.
@@ -256,7 +274,7 @@ impl Read {
             // Loaded before reading any value. A change that it doesn't count is counted by the
             // next read, which checks again. A change that it counts was made under the lock of
             // its value: reading that value waits for the change to end, and sees it.
-            writes: WRITES.load(Ordering::SeqCst),
+            writes: writes().load(Ordering::SeqCst),
             // Fails only while the thread exits, outside of any scope.
             scope: CURRENT
                 .try_with(|current| current.borrow().as_ref().map(|notifier| notifier.id))
@@ -630,7 +648,7 @@ impl<T> RootState<T> {
     // Moves to a new version, and counts the change (see `Read`).
     fn next_version(&mut self) {
         self.version = Version::new();
-        WRITES.fetch_add(1, Ordering::SeqCst);
+        writes().fetch_add(1, Ordering::SeqCst);
     }
 
     // Moves to a new version, like `bump`, except for the notifier of the current scope: it is
@@ -1695,6 +1713,7 @@ impl<T> fmt::Debug for Derived<T> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+    use std::sync::mpsc;
 
     // Counts calls to a function.
     #[derive(Clone, Default)]
@@ -1953,6 +1972,7 @@ mod tests {
     #[cfg(debug_assertions)]
     #[should_panic(expected = "used while it was being changed")]
     fn update_using_a_known_value_derived_from_itself_panics() {
+        let _writes = OwnWrites::install();
         let shared = Shared::new(1);
         let doubled = shared.map(|v| v * 2);
         // Known already: reading it again needs no `Shared` value.
@@ -2084,6 +2104,31 @@ mod tests {
         slot.lock().take();
     }
 
+    // Gives the current thread a counter of changes of its own, until dropped. Changes made by
+    // tests running in parallel then don't make derived values check their inputs again, which
+    // would hide a bug in how they skip that check.
+    //
+    // Reads and changes must all count on the same counter: a test using it keeps its values on
+    // its own thread. Tests that use several threads count on `WRITES`.
+    struct OwnWrites {
+        previous: &'static AtomicU64,
+    }
+
+    impl OwnWrites {
+        fn install() -> Self {
+            let counter = Box::leak(Box::new(AtomicU64::new(0)));
+            OwnWrites {
+                previous: TEST_WRITES.replace(counter),
+            }
+        }
+    }
+
+    impl Drop for OwnWrites {
+        fn drop(&mut self) {
+            TEST_WRITES.set(self.previous);
+        }
+    }
+
     // A `Shared` value, counting the reads of its version or value.
     struct CountedReads {
         shared: Shared<u64>,
@@ -2129,14 +2174,28 @@ mod tests {
     #[test]
     fn a_value_read_before_a_scope_still_subscribes_it() {
         // For example, read once before the event loop starts.
+        let _writes = OwnWrites::install();
         let Counted { notifier, calls } = counted_notifier();
         let source = Shared::new(1);
         let derived = source.map(|v| v + 1);
         derived.get();
-
         notifier.scope(|| derived.get());
         source.set(2);
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn two_screens_reading_a_value_both_follow_it() {
+        let _writes = OwnWrites::install();
+        let first = counted_notifier();
+        let second = counted_notifier();
+        let source = Shared::new(1);
+        let derived = source.map(|v| v + 1);
+        first.notifier.scope(|| derived.get());
+        second.notifier.scope(|| derived.get());
+        source.set(2);
+        assert_eq!(first.calls.get(), 1);
+        assert_eq!(second.calls.get(), 1);
     }
 
     // Changes `target` to 2 when read, as another thread could while a derived value reads its
@@ -2160,6 +2219,7 @@ mod tests {
 
     #[test]
     fn a_change_made_during_a_read_shows_at_the_next_read() {
+        let _writes = OwnWrites::install();
         let first = Shared::new(1);
         let second = Derived::from_source(ChangesWhenRead {
             target: first.clone(),
@@ -2175,6 +2235,7 @@ mod tests {
     #[cfg(debug_assertions)]
     #[should_panic(expected = "used in the function of a derived value")]
     fn a_derived_function_reading_a_known_derived_value_panics() {
+        let _writes = OwnWrites::install();
         let celsius = Shared::new(20);
         let unit = Shared::new("°C").map(|unit| *unit);
         // Known already: reading it again reads no `Shared` value.
@@ -2208,6 +2269,18 @@ mod tests {
     }
 
     #[test]
+    fn a_deduped_shared_value_keeps_its_version_when_set_to_an_equal_value() {
+        let shared = Shared::new(String::from("idle"));
+        let deduped = Derived::from(&shared).dedupe();
+        let before = deduped.snapshot();
+
+        shared.set(String::from("idle"));
+        assert_eq!(deduped.version(), before.version());
+        shared.set(String::from("busy"));
+        assert_eq!(*deduped.get(), "busy");
+    }
+
+    #[test]
     fn zip_follows_values_of_each_kind() {
         let name = Shared::new("disk");
         let used = Shared::new(10);
@@ -2219,6 +2292,26 @@ mod tests {
         name.set("ssd");
         used.set(20);
         assert_eq!(*status.get(), "ssd: 20/100");
+    }
+
+    #[test]
+    fn zip_all_follows_each_value() {
+        let sizes: Vec<_> = (1..=3).map(Shared::new).collect();
+        let total = Derived::zip_all(sizes.iter().map(Derived::from).collect())
+            .map(|sizes| sizes.iter().map(|size| **size).sum::<i32>());
+        assert_eq!(*total.get(), 6);
+
+        sizes[2].set(10);
+        assert_eq!(*total.get(), 13);
+    }
+
+    #[test]
+    fn zip_all_of_no_values_is_an_empty_list() {
+        let none = Derived::<Vec<Arc<i32>>>::zip_all(Vec::new());
+        let before = none.snapshot();
+        assert!(before.value().is_empty());
+        Shared::new(1).set(2);
+        assert_eq!(none.version(), before.version());
     }
 
     #[test]
@@ -2259,7 +2352,234 @@ mod tests {
     }
 
     #[test]
-    fn changes_that_keep_the_value_dont_refresh() {
+    fn selecting_an_unchanged_value_again_gives_its_version_back() {
+        let items = [Shared::new("a"), Shared::new("b")];
+        let selection = Shared::new(0);
+        let shown = selection.switch({
+            let items = items.clone();
+            move |&i| items[i].clone()
+        });
+        let first = shown.version();
+
+        selection.set(1);
+        assert_ne!(shown.version(), first);
+        selection.set(0);
+        assert_eq!(shown.version(), first);
+    }
+
+    // A source following the contract of `Source`: its value changes, then `signal` does.
+    struct Signalled {
+        value: Arc<Mutex<Snapshot<u64>>>,
+        signal: Shared<()>,
+    }
+
+    impl Source<u64> for Signalled {
+        fn version(&self) -> Version {
+            self.signal.version();
+            self.value.lock().version()
+        }
+
+        fn snapshot(&self) -> Snapshot<u64> {
+            self.signal.version();
+            self.value.lock().clone()
+        }
+    }
+
+    // Deterministic pseudo-random numbers (xorshift).
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    // The inputs of the graph in `concurrent_changes_end_on_the_last_value`.
+    struct StressInputs {
+        values: Vec<Shared<u64>>,
+        selection: Shared<usize>,
+        external: Arc<Mutex<Snapshot<u64>>>,
+        signal: Shared<()>,
+    }
+
+    impl StressInputs {
+        // Makes one random change, as a worker thread would.
+        fn change(&self, rng: &mut Rng) {
+            let r = rng.next();
+            let i = (r >> 8) as usize % self.values.len();
+            match r % 7 {
+                0 => self.values[i].set(r >> 20),
+                1 => self.values[i].update(|v| *v = v.wrapping_add(1)),
+                2 => {
+                    self.values[i].set_if_changed((r >> 20) % 3);
+                }
+                3 => self.selection.set(i),
+                4 => {
+                    self.selection.set_if_changed(i);
+                }
+                5 => {
+                    *self.external.lock() = Snapshot::new(Arc::new(r >> 20), Version::new());
+                    self.signal.set(());
+                }
+                _ => {
+                    self.values[i].update_if_changed(|v| {
+                        if *v % 2 == 0 {
+                            return Edit::Unchanged;
+                        }
+                        *v += 1;
+                        Edit::Changed
+                    });
+                }
+            }
+        }
+    }
+
+    // What the graph computes from `values`, `selected` and `external`.
+    fn stress_result(values: &[u64], selected: usize, external: u64, levels: usize) -> u64 {
+        let all = values
+            .iter()
+            .fold(0_u64, |a, b| a.wrapping_mul(31).wrapping_add(*b));
+        let mut result = values[selected]
+            .wrapping_mul(1_000_003)
+            .wrapping_add(values[0] / 4)
+            .wrapping_mul(17)
+            .wrapping_add(external)
+            .wrapping_mul(13)
+            .wrapping_add(all);
+        for _ in 0..levels {
+            result = result.wrapping_add(result.wrapping_mul(2));
+        }
+        result
+    }
+
+    #[test]
+    fn concurrent_changes_end_on_the_last_value() {
+        // Each round: 3 threads change the inputs while 3 others read the result in the scopes
+        // of their own notifiers, like `Cursive` instances. Once the changes end, each reader's
+        // last read in its scope, and a read outside any scope, show the last value.
+        const ROUNDS: u64 = 1000;
+        const LEVELS: usize = 6;
+        const CHANGES_PER_WRITER: usize = 200;
+        for round in 0..ROUNDS {
+            let inputs = StressInputs {
+                values: (0..4).map(Shared::new).collect(),
+                selection: Shared::new(0),
+                external: Arc::new(Mutex::new(Snapshot::new(Arc::new(7), Version::new()))),
+                signal: Shared::new(()),
+            };
+            let external = Derived::from_source(Signalled {
+                value: Arc::clone(&inputs.external),
+                signal: inputs.signal.clone(),
+            });
+            let selected = inputs.selection.switch({
+                let values = inputs.values.clone();
+                move |&i| values[i].clone()
+            });
+            let quarter = inputs.values[0].map(|v| v / 4).dedupe();
+            let all =
+                Derived::zip_all(inputs.values.iter().map(Derived::from).collect()).map(|values| {
+                    values
+                        .iter()
+                        .fold(0_u64, |a, b| a.wrapping_mul(31).wrapping_add(**b))
+                });
+            let base = Derived::zip((&selected, &quarter, &external, &all)).map(
+                |(selected, quarter, external, all)| {
+                    selected
+                        .wrapping_mul(1_000_003)
+                        .wrapping_add(**quarter)
+                        .wrapping_mul(17)
+                        .wrapping_add(**external)
+                        .wrapping_mul(13)
+                        .wrapping_add(**all)
+                },
+            );
+            let mut result = base.clone();
+            for _ in 0..LEVELS {
+                let doubled = result.map(|v| v.wrapping_mul(2));
+                result = result.map2(&doubled, |a, b| a.wrapping_add(*b)).dedupe();
+            }
+
+            // Wakes a reader: its notifier was called, or the changes ended.
+            enum Wake {
+                Notified,
+                Done,
+            }
+
+            let (wakers, wakes): (Vec<_>, Vec<_>) = (0..3).map(|_| mpsc::channel()).unzip();
+            let lasts: Vec<u64> = std::thread::scope(|scope| {
+                let writers: Vec<_> = (0..3)
+                    .map(|w| {
+                        let inputs = &inputs;
+                        scope.spawn(move || {
+                            let mut rng = Rng(round * 977 + w * 31 + 1);
+                            for _ in 0..CHANGES_PER_WRITER {
+                                inputs.change(&mut rng);
+                            }
+                        })
+                    })
+                    .collect();
+                let readers: Vec<_> = wakes
+                    .into_iter()
+                    .zip(&wakers)
+                    .zip(0..)
+                    .map(|((wakes, waker), k)| {
+                        let (result, base, selected) = (&result, &base, &selected);
+                        let waker = waker.clone();
+                        scope.spawn(move || {
+                            let notifier = Notifier::new(move || {
+                                // Fails if the reader panicked: joining it fails the test.
+                                let _ = waker.send(Wake::Notified);
+                            });
+                            let mut rng = Rng(round * 131 + k * 7 + 3);
+                            let mut last = notifier.scope(|| *result.get());
+                            for wake in wakes {
+                                if let Wake::Done = wake {
+                                    return last;
+                                }
+                                // A read outside the scope, then one in it.
+                                match rng.next() % 4 {
+                                    0 => drop(result.version()),
+                                    1 => drop(base.get()),
+                                    2 => drop(selected.version()),
+                                    _ => (),
+                                }
+                                last = notifier.scope(|| {
+                                    result.version();
+                                    *result.get()
+                                });
+                            }
+                            unreachable!("the reader is told when the changes end")
+                        })
+                    })
+                    .collect();
+                // Joined before unwrapping anything: a reader waits for `Done` even if a writer
+                // panicked.
+                let writers: Vec<_> = writers.into_iter().map(|writer| writer.join()).collect();
+                for waker in &wakers {
+                    let _ = waker.send(Wake::Done);
+                }
+                let readers: Vec<_> = readers.into_iter().map(|reader| reader.join()).collect();
+                for writer in writers {
+                    writer.unwrap();
+                }
+                readers.into_iter().map(Result::unwrap).collect()
+            });
+
+            let values: Vec<u64> = inputs.values.iter().map(|v| *v.get()).collect();
+            let external = **inputs.external.lock().value();
+            let expected = stress_result(&values, *inputs.selection.get(), external, LEVELS);
+            assert_eq!(*result.get(), expected, "round {round}");
+            for (k, last) in lasts.iter().enumerate() {
+                assert_eq!(*last, expected, "reader {k}, round {round}");
+            }
+        }
+    }
+
+    #[test]
+    fn changes_only_refresh_when_they_change_the_value() {
         let Counted { notifier, calls } = counted_notifier();
         let shared = Shared::new(1);
         let before = notifier.scope(|| shared.version());
@@ -2275,5 +2595,14 @@ mod tests {
         assert_eq!(shared.set_if_changed(2), Edit::Changed);
         assert_ne!(shared.version(), before);
         assert_eq!(calls.get(), 1);
+
+        let before = notifier.scope(|| shared.version());
+        let edit = shared.update_if_changed(|value| {
+            *value = 3;
+            Edit::Changed
+        });
+        assert_eq!(edit, Edit::Changed);
+        assert_ne!(shared.version(), before);
+        assert_eq!(calls.get(), 2);
     }
 }
