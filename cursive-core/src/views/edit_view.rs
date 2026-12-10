@@ -132,8 +132,8 @@ impl EditView {
         let shared = Shared::new(String::new());
         let snapshot = shared.snapshot();
         EditView {
-            version: snapshot.version,
-            content: snapshot.value,
+            version: snapshot.version(),
+            content: snapshot.into_value(),
             shared,
             cursor: 0,
             offset: 0,
@@ -427,8 +427,8 @@ impl EditView {
     pub fn set_shared_content(&mut self, content: Shared<String>) {
         let snapshot = content.snapshot();
         self.shared = content;
-        self.version = snapshot.version;
-        self.content = snapshot.value;
+        self.version = snapshot.version();
+        self.content = snapshot.into_value();
         self.offset = 0;
         self.set_cursor(self.content.len());
     }
@@ -451,9 +451,9 @@ impl EditView {
     // Catches up with changes made to the shared content elsewhere.
     fn pull(&mut self) {
         let snapshot = self.shared.snapshot();
-        if snapshot.version != self.version {
-            self.version = snapshot.version;
-            self.adopt(snapshot.value);
+        if snapshot.version() != self.version {
+            self.version = snapshot.version();
+            self.adopt(snapshot.into_value());
         }
     }
 

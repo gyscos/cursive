@@ -120,6 +120,15 @@
 //! a derived value while its result is locked. Using the same value from inside them (directly,
 //! or through a value derived from it) panics, rather than deadlocking. If another thread reads
 //! a value derived from it at the same time, both threads can wait for each other instead.
+//!
+//! ## Large values
+//!
+//! A `Shared` is a value, not a queue. A view keeps the value it last read, so a change made with
+//! [`Shared::update`] while it is shown starts with a copy of the whole value. For a long list or
+//! log, that is a copy of every item at each change: prefer a type that is cheap to copy, such as
+//! [`Arc<[T]>`](std::sync::Arc) or a persistent vector (the `imbl` crate's `Vector`), and apply
+//! changes that come in bursts, such as the messages already waiting in a channel, in a single
+//! `update`.
 
 use parking_lot::{Mutex, MutexGuard};
 use std::cell::{Cell, RefCell};
@@ -130,7 +139,10 @@ use std::sync::{Arc, Weak};
 
 /// Identifies one state of one shared or derived value.
 ///
-/// It changes with every change of the value. Two different values never have the same version.
+/// It changes with every change of the value: an unchanged version means an unchanged value. A
+/// new version doesn't mean a different value: setting a value equal to the previous one, or
+/// computing a derived value again with an equal result, gives a new version. Two values never
+/// share a version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Version(u64);
 
@@ -144,11 +156,25 @@ impl Version {
 /// A value as it was at one version.
 #[derive(Debug)]
 pub struct Snapshot<T> {
+    value: Arc<T>,
+    version: Version,
+}
+
+impl<T> Snapshot<T> {
     /// The value. It stays the same even if the shared value changes later.
-    pub value: Arc<T>,
+    pub fn value(&self) -> &Arc<T> {
+        &self.value
+    }
 
     /// The version of the shared value this was taken from.
-    pub version: Version,
+    pub fn version(&self) -> Version {
+        self.version
+    }
+
+    /// The value, without its version.
+    pub fn into_value(self) -> Arc<T> {
+        self.value
+    }
 }
 
 impl<T> Clone for Snapshot<T> {
@@ -170,6 +196,35 @@ pub(crate) struct Notifier {
 thread_local! {
     // The notifier of the scope this thread is in, if any.
     static CURRENT: RefCell<Option<Arc<Notifier>>> = const { RefCell::new(None) };
+
+    // How many functions of derived values this thread is running.
+    static DERIVED_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+// Runs `f`, the function of a derived value.
+fn in_derived_function<R>(f: impl FnOnce() -> R) -> R {
+    // Leaves the function, even on panic.
+    struct Leave;
+
+    impl Drop for Leave {
+        fn drop(&mut self) {
+            let _ = DERIVED_DEPTH.try_with(|depth| depth.set(depth.get() - 1));
+        }
+    }
+
+    DERIVED_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    let _leave = Leave;
+    f()
+}
+
+// Panics in debug builds when called from the function of a derived value: what it reads there
+// isn't followed, and what it changes there changes again at each computation.
+fn check_outside_derived_function() {
+    debug_assert!(
+        DERIVED_DEPTH.try_with(Cell::get).unwrap_or(0) == 0,
+        "a `Shared` value was used in the function of a derived value: such a function must \
+         only use its arguments (use `map2` to follow two values)"
+    );
 }
 
 impl Notifier {
@@ -356,6 +411,7 @@ fn notify(subscribers: Vec<Weak<Notifier>>) {
 
 impl<T> Root<T> {
     fn lock(&self) -> LockGuard<'_, RootState<T>> {
+        check_outside_derived_function();
         self.state.lock()
     }
 }
@@ -523,6 +579,9 @@ impl<T: Send + Sync + 'static> Shared<T> {
     ///
     /// This always counts as a change, even if `f` leaves the value as it was, or panics after
     /// changing it (see [`set`](Self::set) about changes made at each layout).
+    ///
+    /// If a view or a [`Snapshot`] still holds the current value, `f` runs on a copy of it (see
+    /// [large values](self#large-values)).
     pub fn update<R>(&self, f: impl FnOnce(&mut T) -> R) -> R
     where
         T: Clone,
@@ -726,7 +785,7 @@ where
         let mut cache = self.cache.lock();
         let source = self.source.snapshot();
         _stale = cache.follow(source.version);
-        cache.snapshot(|| (self.f)(&source.value))
+        cache.snapshot(|| in_derived_function(|| (self.f)(&source.value)))
     }
 }
 
@@ -751,7 +810,7 @@ where
         let first = self.first.snapshot();
         let second = self.second.snapshot();
         _stale = cache.follow([first.version, second.version]);
-        cache.snapshot(|| (self.f)(&first.value, &second.value))
+        cache.snapshot(|| in_derived_function(|| (self.f)(&first.value, &second.value)))
     }
 }
 
@@ -790,7 +849,12 @@ impl<T: Send + Sync + 'static> Derived<T> {
     /// Returns a value computed from this one by `f`.
     ///
     /// `f` runs when the result is read, and only if this value changed since the last time.
-    /// It must not read the result: that panics.
+    /// Each run gives a new version, even if its result is equal to the previous one.
+    ///
+    /// `f` must only use its argument: the result doesn't follow other values that it would
+    /// read, and keeps showing what it computed from them. Using a `Shared` value in `f`,
+    /// directly or through a derived one, panics in debug builds: use
+    /// [`map2`](Self::map2) to follow two values.
     pub fn map<U, F>(&self, f: F) -> Derived<U>
     where
         U: Send + Sync + 'static,
@@ -808,7 +872,7 @@ impl<T: Send + Sync + 'static> Derived<T> {
     /// Returns a value computed by `f` from this one and `other`.
     ///
     /// `f` runs when the result is read, and only if either value changed since the last time.
-    /// To combine more values, combine the results again, or keep the values that change
+    /// Like for [`map`](Self::map), it must only use its arguments. To combine more values, combine the results again, or keep the values that change
     /// together in a single [`Shared`].
     ///
     /// Reading the version of a derived value reads the versions of all its sources, and of
@@ -1103,6 +1167,17 @@ mod tests {
         let shared = Shared::new(1);
         let doubled = shared.map(|v| v * 2);
         shared.update(|v| *v = *doubled.get());
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "used in the function of a derived value")]
+    fn a_derived_function_reading_another_value_panics() {
+        // The result would only follow `celsius`, and keep the unit it was computed with.
+        let celsius = Shared::new(20);
+        let unit = Shared::new("°C");
+        let label = celsius.map(move |c| format!("{c}{}", unit.get()));
+        label.get();
     }
 
     #[test]
