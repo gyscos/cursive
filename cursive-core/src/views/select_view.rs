@@ -393,13 +393,13 @@ impl<T: 'static + Send + Sync> SelectView<T> {
         if i >= self.items.len() {
             None
         } else {
+            // Only stop following the list if the item can be changed. A pending pick holds a
+            // value too.
+            self.apply_pick();
+            Arc::get_mut(&mut self.items[i].value)?;
             let item = &mut self.items_in_place()[i];
-            if let Some(t) = Arc::get_mut(&mut item.value) {
-                let label = &mut item.label;
-                Some((label, t))
-            } else {
-                None
-            }
+            let value = Arc::get_mut(&mut item.value)?;
+            Some((&mut item.label, value))
         }
     }
 
@@ -559,6 +559,10 @@ impl<T: 'static + Send + Sync> SelectView<T> {
     /// item into the view, and gives it its label. If `T` is costly to clone,
     /// list `Arc<T>`s and make a `SelectView<Arc<T>>`.
     ///
+    /// The first build replaces the items that the view had, such as a
+    /// "Loading..." placeholder, and selects the first item: `key` is only
+    /// called on items of the list.
+    ///
     /// The view shows the items of the last build, and its methods
     /// ([`selection`](Self::selection), [`len`](Self::len), events...) use
     /// them: they are what the user sees.
@@ -691,8 +695,12 @@ impl<T: 'static + Send + Sync> SelectView<T> {
         if source.shown == Some(source.list.version()) {
             return;
         }
-        // An empty list stands for the one before it, so its selection can come back.
-        let previous = if focus < self.items.len() {
+        // The rows shown before the first build didn't come from the list: its key function may
+        // not read them. An empty list stands for the one before it, so its selection can come
+        // back.
+        let previous = if source.shown.is_none() {
+            None
+        } else if focus < self.items.len() {
             Some(Previous {
                 items: &self.items,
                 index: focus,
@@ -1012,6 +1020,7 @@ impl<T: 'static + Send + Sync> SelectView<T> {
             let popup_state = Arc::clone(&self.popup_state);
             let on_submit = self.on_submit.as_ref().cloned();
             let value = Arc::clone(&item.value);
+            let id = item.id;
             let list = list.clone();
             tree.add_leaf(item.label.source(), move |s| {
                 if popup_state.generation() == generation {
@@ -1021,6 +1030,7 @@ impl<T: 'static + Send + Sync> SelectView<T> {
                 } else {
                     // The items changed since the menu was built: `i` may be another item.
                     popup_state.set_pick(Pick {
+                        id,
                         value: Arc::clone(&value),
                         list: list.clone(),
                     });
@@ -1377,8 +1387,8 @@ impl<T: 'static + Send + Sync> View for SelectView<T> {
 }
 
 impl<T> SelectView<T> {
-    // Where the items hold a value that a popup menu picked: the same value, or else one with
-    // the same key, if the view followed a list when the menu was built or follows one now.
+    // Where the items hold the item that a popup menu picked, or else one with the same key, if
+    // the view followed a list when the menu was built or follows one now.
     fn find_pick(&self, pick: &Pick<T>) -> Option<usize> {
         let list = pick
             .list
@@ -1386,7 +1396,7 @@ impl<T> SelectView<T> {
             .or(self.source.as_ref().map(|source| &source.list));
         self.items
             .iter()
-            .position(|item| Arc::ptr_eq(&item.value, &pick.value))
+            .position(|item| item.id == pick.id)
             .or_else(|| list?.position(&self.items, &pick.value))
     }
 
@@ -1401,6 +1411,13 @@ impl<T> SelectView<T> {
         None
     }
 
+    // Selects what a popup menu built for older items picked, if the items hold it.
+    fn apply_pick(&mut self) {
+        if let Some(pick) = self.popup_state.take_pick() {
+            self.select_pick(pick);
+        }
+    }
+
     // The items, to change them: the view stops following its list, if any.
     fn items_mut(&mut self) -> &mut Vec<Item<T>> {
         self.items_in_place();
@@ -1411,10 +1428,8 @@ impl<T> SelectView<T> {
     // The items, to change them without moving any: open popup menus stay valid. The view stops
     // following its list, if any.
     fn items_in_place(&mut self) -> &mut [Item<T>] {
-        // The values may get replaced, and the pick wouldn't find its own.
-        if let Some(pick) = self.popup_state.take_pick() {
-            self.select_pick(pick);
-        }
+        // A pick found by key needs the list.
+        self.apply_pick();
         self.source = None;
         self.invalidate();
         &mut self.items
@@ -1492,13 +1507,6 @@ impl<L, K, S, KeyFn, LabelFn> KeyedList<L, K, S, KeyFn, LabelFn> {
             return 0;
         }
         let key = (self.key)(&shown[selected].value);
-        // Most changes leave it where it was.
-        if items
-            .get(selected)
-            .is_some_and(|item| (self.key)(&item.value) == key)
-        {
-            return selected;
-        }
         if let Some(index) = items.iter().position(|item| (self.key)(&item.value) == key) {
             return index;
         }
@@ -1561,6 +1569,8 @@ struct PopupState<T> {
 
 // What a popup menu picked.
 struct Pick<T> {
+    // The id of the item, which in-place changes keep, unlike its value.
+    id: u64,
     value: Arc<T>,
     // The list that the view followed when the menu was built, to find the value by key.
     list: Option<Arc<dyn ItemList<T>>>,
@@ -1596,12 +1606,18 @@ impl<T> PopupState<T> {
 struct Item<T> {
     label: StyledString,
     value: Arc<T>,
+    // Unique to the item, and kept when it changes in place: a popup menu finds its pick with it.
+    id: u64,
 }
+
+// The id of the next item that any `SelectView` builds.
+static NEXT_ITEM_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl<T> Item<T> {
     fn new(label: StyledString, value: T) -> Self {
         let value = Arc::new(value);
-        Item { label, value }
+        let id = NEXT_ITEM_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Item { label, value, id }
     }
 }
 
@@ -2127,5 +2143,55 @@ mod list_tests {
         list.set(rows([9, 0, 1, 2]).into());
         view.layout(SIZE);
         assert_eq!(selected_id(&view), Some(2));
+    }
+
+    #[test]
+    fn a_popup_pick_survives_label_edits_after_an_append() {
+        let (mut siv, _) = open_popup(plain());
+        with_list(&mut siv, |view| {
+            view.add_item("row 5", rows([5]).remove(0));
+            for (label, _) in view.iter_mut() {
+                *label = StyledString::plain(label.source().to_uppercase());
+            }
+        });
+        siv.layout(SIZE);
+
+        // "row 2".
+        pick(&mut siv, 2);
+        siv.layout(SIZE);
+        assert_eq!(selected_in(&mut siv), Some(2));
+    }
+
+    #[test]
+    fn following_a_list_ignores_the_rows_that_were_there() {
+        // A placeholder, which the key function of the list can't read.
+        let mut view = SelectView::new().item("Loading...", None);
+        let list = Shared::new(vec![Some(1u32), Some(2)]);
+        view.set_items_from(&list, |id| id.unwrap(), |id| id.unwrap().to_string());
+        list.set(vec![Some(2), Some(1)]);
+        view.layout(SIZE);
+        assert_eq!(view.selection().as_deref(), Some(&Some(1)));
+    }
+
+    #[test]
+    fn a_failed_get_item_mut_keeps_following_the_list() {
+        let list = Shared::new(rows([1, 2]));
+        let mut view = following(&list);
+        let selected = view.selection();
+        assert!(view.get_item_mut(0).is_none());
+        drop(selected);
+
+        list.set(rows([3]));
+        view.layout(SIZE);
+        assert_eq!(selected_id(&view), Some(3));
+    }
+
+    #[test]
+    fn with_duplicate_keys_the_first_match_wins_over_the_same_index() {
+        let list = Shared::new(rows([0, 1]));
+        let mut view = following(&list).selected(1);
+        list.set(rows([1, 1]));
+        view.layout(SIZE);
+        assert_eq!(view.selected_id(), Some(0));
     }
 }
