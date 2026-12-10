@@ -146,26 +146,21 @@ impl Version {
     }
 }
 
-/// A value as it was at one version.
+// A value as it was at one version.
 #[derive(Debug)]
-pub struct Snapshot<T> {
+pub(crate) struct Snapshot<T> {
     value: Arc<T>,
     version: Version,
 }
 
 impl<T> Snapshot<T> {
-    /// The value. It stays the same even if the shared value changes later.
-    pub fn value(&self) -> &Arc<T> {
-        &self.value
-    }
-
-    /// The version of the shared value this was taken from.
-    pub fn version(&self) -> Version {
+    // The version of the shared value this was taken from.
+    pub(crate) fn version(&self) -> Version {
         self.version
     }
 
-    /// The value, without its version.
-    pub fn into_value(self) -> Arc<T> {
+    // The value, without its version.
+    pub(crate) fn into_value(self) -> Arc<T> {
         self.value
     }
 }
@@ -625,7 +620,7 @@ impl<T: Send + Sync + 'static> Shared<T> {
     }
 
     /// Returns the current value with its version.
-    pub fn snapshot(&self) -> Snapshot<T> {
+    pub(crate) fn snapshot(&self) -> Snapshot<T> {
         let mut state = self.root.lock();
         state.track();
         Snapshot {
@@ -665,7 +660,7 @@ impl<T: Send + Sync + 'static> Shared<T> {
     /// This always counts as a change, even if `f` leaves the value as it was, or panics after
     /// changing it.
     ///
-    /// If a view or a [`Snapshot`] still holds the current value, `f` runs on a copy of it (see
+    /// If a view still holds the current value, `f` runs on a copy of it (see
     /// [large values](self#large-values)).
     pub fn update<R>(&self, f: impl FnOnce(&mut T) -> R) -> R
     where
@@ -877,7 +872,7 @@ impl<T: Send + Sync + 'static> Derived<T> {
     }
 
     /// Returns the current value with its version, computing it if needed.
-    pub fn snapshot(&self) -> Snapshot<T> {
+    pub(crate) fn snapshot(&self) -> Snapshot<T> {
         self.source.snapshot()
     }
 
