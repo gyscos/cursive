@@ -266,7 +266,7 @@ struct Published {
 mod sealed {
     use super::{Derived, StyledString};
 
-    pub trait Sealed {
+    pub trait Sealed<S> {
         fn into_kind(self) -> SourceKind;
     }
 
@@ -281,13 +281,14 @@ use sealed::SourceKind;
 /// What a live [`TextView`] can show: a closure returning its text, or a
 /// [`Derived`] or [`Shared`] value (or a reference to one).
 ///
-/// The text can be anything that converts into a [`StyledString`], such as a
-/// `String` or a `&'static str`. See [`TextView::live`].
-pub trait IntoTextSource: sealed::Sealed {}
+/// `S` is the type of the text: anything that converts into a
+/// [`StyledString`], such as a `String` or a `&'static str`. See
+/// [`TextView::live`].
+pub trait IntoTextSource<S>: sealed::Sealed<S> {}
 
-impl<T: sealed::Sealed> IntoTextSource for T {}
+impl<T: sealed::Sealed<S>, S> IntoTextSource<S> for T {}
 
-impl<F, S> sealed::Sealed for F
+impl<F, S> sealed::Sealed<S> for F
 where
     F: Fn() -> S + Send + Sync + 'static,
     S: Into<StyledString>,
@@ -297,7 +298,7 @@ where
     }
 }
 
-impl<S> sealed::Sealed for Derived<S>
+impl<S> sealed::Sealed<S> for Derived<S>
 where
     S: Into<StyledString> + Clone + Send + Sync + 'static,
 {
@@ -306,30 +307,30 @@ where
     }
 }
 
-impl<S> sealed::Sealed for &Derived<S>
+impl<S> sealed::Sealed<S> for &Derived<S>
 where
     S: Into<StyledString> + Clone + Send + Sync + 'static,
 {
     fn into_kind(self) -> SourceKind {
-        self.clone().into_kind()
+        sealed::Sealed::<S>::into_kind(self.clone())
     }
 }
 
-impl<S> sealed::Sealed for Shared<S>
+impl<S> sealed::Sealed<S> for Shared<S>
 where
     S: Into<StyledString> + Clone + Send + Sync + 'static,
 {
     fn into_kind(self) -> SourceKind {
-        Derived::from(self).into_kind()
+        sealed::Sealed::<S>::into_kind(Derived::from(self))
     }
 }
 
-impl<S> sealed::Sealed for &Shared<S>
+impl<S> sealed::Sealed<S> for &Shared<S>
 where
     S: Into<StyledString> + Clone + Send + Sync + 'static,
 {
     fn into_kind(self) -> SourceKind {
-        Derived::from(self).into_kind()
+        sealed::Sealed::<S>::into_kind(Derived::from(self))
     }
 }
 
@@ -502,7 +503,10 @@ impl TextView {
     /// let markup = Shared::new(String::from("/red{alert}"));
     /// let view = TextView::live(markup.map(|m| cursup::parse(m.as_str())));
     /// ```
-    pub fn live(source: impl IntoTextSource) -> Self {
+    pub fn live<T, S>(source: T) -> Self
+    where
+        T: IntoTextSource<S>,
+    {
         Self::empty().source(source)
     }
 
@@ -521,7 +525,10 @@ impl TextView {
     /// laid out before this view show it at the next refresh, which only
     /// happens when something else triggers it (an event, a change to a
     /// shared value, or [`Cursive::set_fps`](crate::Cursive::set_fps)).
-    pub fn set_source(&mut self, source: impl IntoTextSource) {
+    pub fn set_source<T, S>(&mut self, source: T)
+    where
+        T: IntoTextSource<S>,
+    {
         self.source = Some(Source::new(source.into_kind()));
     }
 
@@ -530,7 +537,10 @@ impl TextView {
     ///
     /// Chainable variant of [`set_source`](Self::set_source).
     #[must_use]
-    pub fn source(self, source: impl IntoTextSource) -> Self {
+    pub fn source<T, S>(self, source: T) -> Self
+    where
+        T: IntoTextSource<S>,
+    {
         self.with(|s| s.set_source(source))
     }
 
@@ -1789,11 +1799,16 @@ mod tests {
             TextView::live(name.clone()),
             TextView::live(&name),
             TextView::live(&upper),
+            // The text type can be given, when the closure leaves it open.
+            TextView::live::<_, String>({
+                let name = name.clone();
+                move || name.get().as_str().into()
+            }),
         ];
         let size = Vec2::new(3, 1);
         name.set(String::from("two"));
         let frames: Vec<_> = views.iter_mut().map(|v| frame(v, size)).collect();
-        assert_eq!(frames, [["two"], ["two"], ["TWO"]]);
+        assert_eq!(frames, [["two"], ["two"], ["TWO"], ["two"]]);
     }
 
     #[test]
