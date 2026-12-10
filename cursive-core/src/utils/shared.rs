@@ -1293,13 +1293,16 @@ impl<K: PartialEq, T> Cache<K, T> {
             .is_some_and(|checked| read.is_covered_by(checked))
     }
 
-    // Moves to the input versions checked during `read`, forgetting the value computed for the
-    // previous ones.
+    // Records `read` as the last read that checked the inputs.
+    fn set_checked(&mut self, read: Read) {
+        self.checked = Some(read);
+    }
+
+    // Moves to new input versions, forgetting the value computed for the previous ones.
     //
     // Returns that value, for the caller to drop once the cache is unlocked: its destructor may
     // read this derived value.
-    fn follow(&mut self, inputs: K, read: Read) -> Option<Arc<T>> {
-        self.checked = Some(read);
+    fn follow(&mut self, inputs: K) -> Option<Arc<T>> {
         if self.inputs.as_ref() == Some(&inputs) {
             return None;
         }
@@ -1319,20 +1322,22 @@ impl<K: PartialEq, T> Cache<K, T> {
 }
 
 impl<T: PartialEq> Cache<Version, T> {
-    // Moves to the version of `input` checked during `read`, taking its value, unless it is
-    // equal to the current one: the version then stays the same.
+    // Moves to the version of `input`, taking its value unless it is equal to the current one:
+    // the version then stays the same.
     //
-    // Returns the value replaced, for the caller to drop once the cache is unlocked.
-    fn follow_value(&mut self, input: Snapshot<T>, read: Read) -> Option<Arc<T>> {
-        self.checked = Some(read);
+    // Returns the value that the cache doesn't keep (the one replaced, or the one of `input`),
+    // for the caller to drop once the cache is unlocked: its destructor may read this value.
+    fn follow_value(&mut self, input: Snapshot<T>) -> Option<Arc<T>> {
         if self.inputs == Some(input.version) {
-            return None;
+            return Some(input.value);
         }
+        // Before changing anything: the comparison may panic.
+        let is_equal = self.value.as_ref().is_some_and(|value| {
+            Arc::ptr_eq(value, &input.value) || in_derived_function(|| **value == *input.value)
+        });
         self.inputs = Some(input.version);
-        if let Some(value) = &self.value
-            && (Arc::ptr_eq(value, &input.value) || in_derived_function(|| **value == *input.value))
-        {
-            return None;
+        if is_equal {
+            return Some(input.value);
         }
         self.version = Version::new();
         self.value.replace(input.value)
@@ -1374,7 +1379,8 @@ impl<T: PartialEq + Send + Sync> Node<T> for Dedupe<T> {
         let _stale;
         let mut cache = self.cache.lock();
         if !cache.is_checked_for(read) {
-            _stale = cache.follow_value(self.source.node.snapshot(read), read);
+            _stale = cache.follow_value(self.source.node.snapshot(read));
+            cache.set_checked(read);
         }
         cache.snapshot(|| unreachable!("a checked value is known"))
     }
@@ -1392,7 +1398,8 @@ where
         // Locks are always taken from derived values to their inputs: no deadlock.
         let mut cache = self.cache.lock();
         if !cache.is_checked_for(read) {
-            _stale = cache.follow(self.inputs.versions(read), read);
+            _stale = cache.follow(self.inputs.versions(read));
+            cache.set_checked(read);
         }
         cache.version
     }
@@ -1409,7 +1416,8 @@ where
             };
         }
         let inputs = self.inputs.snapshots(read);
-        _stale = cache.follow(I::versions_of(&inputs), read);
+        _stale = cache.follow(I::versions_of(&inputs));
+        cache.set_checked(read);
         cache.snapshot(|| in_derived_function(|| (self.f)(&inputs)))
     }
 }
@@ -1712,7 +1720,7 @@ impl<T> fmt::Debug for Derived<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::mpsc;
 
     // Counts calls to a function.
@@ -2054,11 +2062,11 @@ mod tests {
         .unwrap();
     }
 
-    // Holds the derived value that computes a `ReadOnDrop`, once it exists.
-    type Slot = Arc<Mutex<Option<Derived<ReadOnDrop>>>>;
+    // Holds the derived value that computes a `T`, once it exists.
+    type Slot<T> = Arc<Mutex<Option<Derived<T>>>>;
 
     // Reads the derived value that computed it, when dropped.
-    struct ReadOnDrop(Slot);
+    struct ReadOnDrop(Slot<ReadOnDrop>);
 
     impl Drop for ReadOnDrop {
         fn drop(&mut self) {
@@ -2070,7 +2078,7 @@ mod tests {
 
     #[test]
     fn an_outdated_result_can_read_its_derived_value_when_dropped() {
-        let slot: Slot = Arc::default();
+        let slot: Slot<ReadOnDrop> = Arc::default();
         let source = Shared::new(0);
         let derived = source.map({
             let slot = Arc::clone(&slot);
@@ -2086,7 +2094,7 @@ mod tests {
 
     #[test]
     fn a_panicking_function_drops_the_outdated_result_once_unlocked() {
-        let slot: Slot = Arc::default();
+        let slot: Slot<ReadOnDrop> = Arc::default();
         let source = Shared::new(0);
         let derived = source.map({
             let slot = Arc::clone(&slot);
@@ -2278,6 +2286,94 @@ mod tests {
         assert_eq!(deduped.version(), before.version());
         shared.set(String::from("busy"));
         assert_eq!(*deduped.get(), "busy");
+    }
+
+    // Equal to every other, and panics when compared while `panics` is set.
+    #[derive(Debug)]
+    struct PanicsOnEq {
+        value: u32,
+        panics: Arc<AtomicBool>,
+    }
+
+    impl PartialEq for PanicsOnEq {
+        fn eq(&self, other: &Self) -> bool {
+            assert!(!self.panics.swap(false, Ordering::SeqCst), "comparing");
+            self.value == other.value
+        }
+    }
+
+    #[test]
+    fn a_deduped_value_follows_its_source_after_a_comparison_panics() {
+        let _writes = OwnWrites::install();
+        let panics = Arc::new(AtomicBool::new(false));
+        let source = Shared::new(1);
+        let deduped = source
+            .map({
+                let panics = Arc::clone(&panics);
+                move |&value| PanicsOnEq {
+                    value,
+                    panics: Arc::clone(&panics),
+                }
+            })
+            .dedupe();
+        deduped.get();
+        source.set(2);
+        panics.store(true, Ordering::SeqCst);
+        let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| deduped.get()));
+        assert!(read.is_err());
+        assert_eq!(deduped.get().value, 2);
+    }
+
+    // Reads, once, the deduped value in `slot` when dropped.
+    struct ReadsOnceOnDrop(Slot<ReadsOnceOnDrop>);
+
+    impl PartialEq for ReadsOnceOnDrop {
+        fn eq(&self, _other: &Self) -> bool {
+            true
+        }
+    }
+
+    impl Drop for ReadsOnceOnDrop {
+        fn drop(&mut self) {
+            let derived = self.0.lock().take();
+            if let Some(derived) = derived {
+                derived.version();
+            }
+        }
+    }
+
+    // A new `ReadsOnceOnDrop` at each read, with the version of `shared`.
+    struct NewAtEachRead {
+        shared: Shared<()>,
+        slot: Slot<ReadsOnceOnDrop>,
+    }
+
+    impl Source<ReadsOnceOnDrop> for NewAtEachRead {
+        fn version(&self) -> Version {
+            self.shared.version()
+        }
+
+        fn snapshot(&self) -> Snapshot<ReadsOnceOnDrop> {
+            let version = self.shared.version();
+            Snapshot::new(Arc::new(ReadsOnceOnDrop(Arc::clone(&self.slot))), version)
+        }
+    }
+
+    #[test]
+    fn an_equal_value_can_read_its_deduped_value_when_dropped() {
+        let slot: Slot<ReadsOnceOnDrop> = Arc::default();
+        let shared = Shared::new(());
+        let deduped = Derived::from_source(NewAtEachRead {
+            shared: shared.clone(),
+            slot: Arc::clone(&slot),
+        })
+        .dedupe();
+        deduped.get();
+        *slot.lock() = Some(deduped.clone());
+
+        shared.set(());
+        deduped.get();
+        assert!(slot.lock().is_none(), "the equal value was dropped");
     }
 
     #[test]
