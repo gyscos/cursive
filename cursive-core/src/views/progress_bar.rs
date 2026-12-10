@@ -326,7 +326,10 @@ impl ProgressBar {
     /// Unlike a [`Counter`], changing a `Shared` value (or a value it is
     /// derived from) refreshes the screen, even without
     /// [`Cursive::set_fps`](crate::Cursive::set_fps).
-    pub fn set_source(&mut self, value: impl Into<Derived<usize>>) {
+    pub fn set_source<D>(&mut self, value: D)
+    where
+        D: Into<Derived<usize>>,
+    {
         self.value = Progress::Derived(value.into());
     }
 
@@ -335,7 +338,10 @@ impl ProgressBar {
     ///
     /// Chainable variant of [`set_source`](Self::set_source).
     #[must_use]
-    pub fn source(self, value: impl Into<Derived<usize>>) -> Self {
+    pub fn source<D>(self, value: D) -> Self
+    where
+        D: Into<Derived<usize>>,
+    {
         self.with(|s| s.set_source(value))
     }
 
