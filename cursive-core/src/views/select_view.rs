@@ -538,8 +538,11 @@ impl<T: 'static + Send + Sync> SelectView<T> {
     /// `label` gives the label of each item, and `key` tells items apart
     /// across changes of the list. When the list changes, the selected item
     /// stays selected, even if a sort, a filter or an insertion above it moved
-    /// it. Keys should be unique: with duplicates, the selection goes to the
-    /// first match.
+    /// it. In a [`ScrollView`](crate::views::ScrollView) that anchors its
+    /// important area (see [`ScrollAnchor`](crate::view::ScrollAnchor)), it
+    /// also stays on the same row of the screen, if it was in view. Keys
+    /// should be unique: with duplicates, the selection goes to the first
+    /// match.
     ///
     /// If the selected item is gone (removed or filtered out), the selection
     /// moves to the closest item that followed it and is still in the list,

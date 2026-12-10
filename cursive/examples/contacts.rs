@@ -1,5 +1,6 @@
 use cursive::traits::*;
 use cursive::utils::shared::Shared;
+use cursive::view::ScrollAnchor;
 use cursive::views::{Dialog, EditView, LinearLayout, SelectView, TextView};
 use std::time::Duration;
 
@@ -85,6 +86,8 @@ fn main() {
             )))
         })
         .scrollable()
+        // The selected contact stays on its row when the list changes.
+        .scroll_anchor(ScrollAnchor::ImportantArea)
         .fixed_size((30, 15));
 
     siv.add_layer(
