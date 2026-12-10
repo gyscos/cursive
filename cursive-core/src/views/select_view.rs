@@ -803,6 +803,10 @@ impl<T: 'static + Send + Sync> SelectView<T> {
     }
 
     fn open_popup(&mut self) -> EventResult {
+        if self.items.is_empty() {
+            // Nothing to choose from.
+            return EventResult::Ignored;
+        }
         // Build a shallow menu tree to mimic the items array.
         // TODO: cache it?
         let mut tree = menu::Tree::new();
@@ -1273,6 +1277,16 @@ mod tests {
         assert_eq!(view.selection(), Some(Arc::new(MyStruct { key: 3 })));
         view.on_event(Event::Key(Key::Down));
         assert_eq!(view.selection(), Some(Arc::new(MyStruct { key: 3 })));
+    }
+
+    #[test]
+    fn enter_on_an_empty_popup_does_nothing() {
+        let mut view = SelectView::new().item_str("a").popup();
+        view.clear();
+        assert!(matches!(
+            view.on_event(Event::Key(Key::Enter)),
+            EventResult::Ignored
+        ));
     }
 
     #[test]
