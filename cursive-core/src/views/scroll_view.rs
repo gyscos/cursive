@@ -395,7 +395,10 @@ where
     }
 
     fn layout(&mut self, size: Vec2) {
-        let inner_changed = self.inner_changed();
+        // Read once: the inner view may change while it's measured, and the next layout must
+        // then measure it again.
+        let inner_key = self.inner.layout_key();
+        let inner_changed = self.inner_key != Some(inner_key);
         scroll::layout(
             self,
             size,
@@ -403,7 +406,7 @@ where
             |s, si| s.inner.layout(si),
             |s, c| s.inner.required_size(c),
         );
-        self.inner_key = Some(self.inner.layout_key());
+        self.inner_key = Some(inner_key);
     }
 
     fn needs_relayout(&self) -> bool {
@@ -522,3 +525,54 @@ crate::manual_blueprint!(with scroll, |config, context| {
 
     Ok(move |view| ScrollView::new(view).scroll_x(x).scroll_y(y))
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::views::{TextContent, TextView};
+
+    // Shows `content`, which another thread changes once while this view is measured.
+    struct ChangedWhileMeasured {
+        view: TextView,
+        content: TextContent,
+        next: Option<String>,
+    }
+
+    impl View for ChangedWhileMeasured {
+        fn draw(&self, printer: &Printer) {
+            self.view.draw(printer);
+        }
+
+        fn layout_key(&self) -> u64 {
+            self.view.layout_key()
+        }
+
+        fn layout(&mut self, size: Vec2) {
+            self.view.layout(size);
+        }
+
+        fn required_size(&mut self, constraint: Vec2) -> Vec2 {
+            let size = self.view.required_size(constraint);
+            if let Some(next) = self.next.take() {
+                self.content.set_content(next);
+            }
+            size
+        }
+    }
+
+    #[test]
+    fn a_change_while_the_content_is_measured_is_measured_next() {
+        let size = Vec2::new(10, 3);
+        let content = TextContent::new("one");
+        let mut view = ScrollView::new(ChangedWhileMeasured {
+            view: TextView::new_with_content(content.clone()),
+            content,
+            next: Some(String::from("1\n2\n3\n4\n5")),
+        });
+        view.layout(size);
+
+        // The next refresh, which the change triggers.
+        view.layout(size);
+        assert_eq!(view.core.inner_size().y, 5);
+    }
+}

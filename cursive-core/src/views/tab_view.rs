@@ -895,9 +895,10 @@ impl TabView {
     /// title is empty until the first layout. A `TabView` without a live title never calls any
     /// closure.
     ///
-    /// Refreshes happen after events and callbacks, and every frame when
-    /// [`Cursive::set_fps`](crate::Cursive::set_fps) is set: set it if the state can change
-    /// without any event.
+    /// Refreshes happen after events and callbacks, when a
+    /// [`Shared`](crate::utils::shared::Shared) value read by the closure changes, and every
+    /// frame when [`Cursive::set_fps`](crate::Cursive::set_fps) is set: set it if the closure
+    /// reads other state that can change without any event, such as an atomic.
     ///
     /// Calling the methods of the view directly, outside of a refresh (for example in a test), is
     /// not part of a layout pass: every such call may run the closure again.

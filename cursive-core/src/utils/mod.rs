@@ -8,6 +8,7 @@ mod immutify;
 pub mod lines;
 pub mod markup;
 mod reader;
+pub mod shared;
 pub mod span;
 
 pub use self::compact::format_compact;

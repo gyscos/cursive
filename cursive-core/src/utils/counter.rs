@@ -3,7 +3,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Atomic counter used by [`ProgressBar`].
 ///
+/// Changing it doesn't refresh the screen: the bar only shows the new value
+/// at the next refresh, after an event or with
+/// [`Cursive::set_fps`](crate::Cursive::set_fps). To refresh the screen when
+/// the value changes, give the bar a [`Shared`] value instead (see
+/// [`ProgressBar::set_source`]).
+///
 /// [`ProgressBar`]: crate::views::ProgressBar
+/// [`ProgressBar::set_source`]: crate::views::ProgressBar::set_source
+/// [`Shared`]: crate::utils::shared::Shared
 #[derive(Clone, Debug)]
 pub struct Counter(pub Arc<AtomicUsize>);
 
