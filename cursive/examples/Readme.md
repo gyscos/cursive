@@ -114,6 +114,19 @@ This shows a dashboard following a worker thread: the thread updates a `Shared` 
 and a progress bar computed from it follow, without naming views, sending callbacks or setting an
 fps.
 
+## [`markup_preview`](./markup_preview.rs)
+
+This shows an editor with a live preview: an `EditView` shares its text with a `Shared` value,
+and `TextView`s show values computed from it, without naming views or reading them from
+callbacks.
+
+## [`signup_form`](./signup_form.rs)
+
+This shows a form kept in a single `Shared` value: an `EditView`, a `SliderView`, a popup
+`SelectView`, a `RadioGroup` and `Checkbox`es each share one field of it through a lens, so a
+"Reset" button that sets the value resets every input. A `BoundView` enables the "Submit" button
+only when the form is complete, and `Cursive::observe` opens a dialog when the plan changes.
+
 ## [`radio`](./radio.rs)
 
 This shows how to use `RadioGroup` and `RadioButton`.

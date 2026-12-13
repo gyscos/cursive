@@ -8,7 +8,7 @@ use crate::align::*;
 use crate::style::{Effect, StyleType};
 use crate::utils::lines::spans::{LinesIterator, Row};
 use crate::utils::markup::StyledString;
-use crate::utils::shared::{Derived, Edit, Shared, Snapshot, Version};
+use crate::utils::shared::{Derived, Edit, Shared, Snapshot, Version, Writable};
 use crate::view::layout_pass::current_pass;
 use crate::view::{View, combine_layout_key, layout_key_seed};
 use crate::{Printer, Vec2, With};
@@ -283,7 +283,7 @@ mod sealed {
 use sealed::SourceKind;
 
 /// What a live [`TextView`] can show: a closure returning its text, or a
-/// [`Derived`] or [`Shared`] value (or a reference to one).
+/// [`Derived`], [`Shared`] or [`Writable`] value (or a reference to one).
 ///
 /// `S` is the type of the text: anything that converts into a
 /// [`StyledString`], such as a `String` or a `&'static str`. See
@@ -330,6 +330,24 @@ where
 }
 
 impl<S> sealed::Sealed<S> for &Shared<S>
+where
+    S: Into<StyledString> + Clone + Send + Sync + 'static,
+{
+    fn into_kind(self) -> SourceKind {
+        sealed::Sealed::<S>::into_kind(Derived::from(self))
+    }
+}
+
+impl<S> sealed::Sealed<S> for Writable<S>
+where
+    S: Into<StyledString> + Clone + Send + Sync + 'static,
+{
+    fn into_kind(self) -> SourceKind {
+        sealed::Sealed::<S>::into_kind(Derived::from(self))
+    }
+}
+
+impl<S> sealed::Sealed<S> for &Writable<S>
 where
     S: Into<StyledString> + Clone + Send + Sync + 'static,
 {
