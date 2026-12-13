@@ -320,29 +320,56 @@ impl ProgressBar {
         self.value = Progress::Counter(value);
     }
 
-    /// Sets the value to follow: a [`Derived`] value, or a
-    /// [`Shared`](crate::utils::shared::Shared) one.
+    /// Sets the value to follow: a closure returning it, a
+    /// [`Shared`](crate::utils::shared::Shared) or [`Derived`] value, or a
+    /// reference to one (see the [conversions](Derived#conversions)).
     ///
-    /// Unlike a [`Counter`], changing a `Shared` value (or a value it is
-    /// derived from) refreshes the screen, even without
+    /// The value is read when the bar is drawn. Unlike a [`Counter`],
+    /// changing a `Shared` value (one that the closure reads, or that the
+    /// `Derived` value comes from) refreshes the screen, even without
     /// [`Cursive::set_fps`](crate::Cursive::set_fps).
-    pub fn set_source<D>(&mut self, value: D)
+    ///
+    /// To drive the bar with a [`Counter`], give it to
+    /// [`with_value`](Self::with_value) instead: [`start`](Self::start)
+    /// then counts on it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cursive_core::utils::shared::Shared;
+    /// use cursive_core::views::ProgressBar;
+    /// use std::sync::Arc;
+    /// use std::sync::atomic::{AtomicUsize, Ordering};
+    ///
+    /// // A `Shared` value, or a value derived from one.
+    /// let done = Shared::new(3);
+    /// let bar = ProgressBar::new().max(10).source(&done);
+    /// let bar = ProgressBar::new().source(done.map(|done| done * 10));
+    ///
+    /// // A closure, read at each draw.
+    /// let bytes = Arc::new(AtomicUsize::new(0));
+    /// let bar = ProgressBar::new().max(1000).source({
+    ///     let bytes = Arc::clone(&bytes);
+    ///     move || bytes.load(Ordering::Relaxed)
+    /// });
+    /// ```
+    pub fn set_source<S>(&mut self, source: S)
     where
-        D: Into<Derived<usize>>,
+        S: Into<Derived<usize>>,
     {
-        self.value = Progress::Derived(value.into());
+        self.value = Progress::Derived(source.into());
     }
 
-    /// Sets the value to follow: a [`Derived`] value, or a
-    /// [`Shared`](crate::utils::shared::Shared) one.
+    /// Sets the value to follow: a closure, or a
+    /// [`Shared`](crate::utils::shared::Shared) or [`Derived`] value.
     ///
     /// Chainable variant of [`set_source`](Self::set_source).
     #[must_use]
-    pub fn source<D>(self, value: D) -> Self
+    pub fn source<S>(self, source: S) -> Self
     where
-        D: Into<Derived<usize>>,
+        S: Into<Derived<usize>>,
     {
-        self.with(|s| s.set_source(value))
+        self.with(|s| s.set_source(source))
     }
 
     // Returns the counter this bar follows. If it follows a `Derived` value
@@ -574,6 +601,8 @@ mod tests {
     use crate::style::{Color, ColorStyle};
     use crate::theme::Theme;
     use std::cell::RefCell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use unicode_segmentation::UnicodeSegmentation;
 
     const BLACK: Color = Color::Rgb(0, 0, 0);
@@ -1216,6 +1245,20 @@ mod tests {
         following.set_value(5);
         done.set(0);
         assert_eq!(render(&following, 20), render(&with_counter(5), 20));
+    }
+
+    #[test]
+    fn follows_a_closure() {
+        let count = Arc::new(AtomicUsize::new(10));
+        let closure = bar(0, BarStyle::Solid).source({
+            let count = Arc::clone(&count);
+            move || count.load(Ordering::Relaxed)
+        });
+        let with_counter = |value| render(&bar(value, BarStyle::Solid), 20);
+        assert_eq!(render(&closure, 20), with_counter(10));
+
+        count.store(20, Ordering::Relaxed);
+        assert_eq!(render(&closure, 20), with_counter(20));
     }
 
     #[test]

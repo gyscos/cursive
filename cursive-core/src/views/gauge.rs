@@ -2,6 +2,7 @@ use crate::Printer;
 use crate::Vec2;
 use crate::style::ColorType;
 use crate::style::chart::{AXIS, Fill, series_color};
+use crate::utils::shared::Derived;
 use crate::view::View;
 use crate::views::bar::{Bar, BarStyle};
 use crate::views::{Series, ValueRange};
@@ -10,7 +11,7 @@ use crate::views::{Series, ValueRange};
 enum Source {
     Series(Series),
     Value(f64),
-    Live(Box<dyn Fn() -> f64 + Send + Sync>),
+    Live(Derived<f64>),
 }
 
 /// A one-line bar showing a value within a range.
@@ -27,7 +28,8 @@ enum Source {
 /// * The latest value of a [`Series`], with [`Gauge::new`]. An empty series
 ///   shows only the track.
 /// * A fixed number, with [`Gauge::value`].
-/// * A closure, with [`Gauge::live`]. It is called when the gauge is drawn.
+/// * A closure, or a [`Shared`](crate::utils::shared::Shared) or [`Derived`]
+///   value, with [`Gauge::live`]. It is read when the gauge is drawn.
 ///
 /// Setting a new source replaces the previous one.
 ///
@@ -68,7 +70,7 @@ enum Source {
 /// // Values from 0 to 200 instead of 0 to 1.
 /// let gauge = Gauge::new([150.0]).range(0.0..=200.0);
 ///
-/// // A fixed value, or a closure.
+/// // A fixed value, or a value read at each draw.
 /// let gauge = Gauge::value(0.5);
 /// let gauge = Gauge::live(|| 0.5);
 /// ```
@@ -113,18 +115,20 @@ impl Gauge {
         Self::with_source(Source::Value(value))
     }
 
-    /// Creates a new gauge showing the value given by a closure.
+    /// Creates a new gauge following `source`: a closure returning the value,
+    /// or a [`Shared`](crate::utils::shared::Shared) or [`Derived`] value, or
+    /// a reference to one (see the [conversions](Derived#conversions)).
     ///
-    /// The closure is called once each time the gauge is drawn. This happens
-    /// on the UI thread, so it must be fast: read an atomic or a lock, but
-    /// don't wait for anything.
+    /// The value is read once each time the gauge is drawn. A closure then
+    /// runs on the UI thread, so it must be fast: read an atomic or a lock,
+    /// but don't wait for anything.
     ///
     /// A gauge has a fixed size, so the layout does not depend on the value:
-    /// the closure is not called when computing the layout.
+    /// it is not read when computing the layout.
     ///
     /// The screen is drawn after events and callbacks, when a
-    /// [`Shared`](crate::utils::shared::Shared) value read by the closure
-    /// changes, and every frame when
+    /// [`Shared`](crate::utils::shared::Shared) value that the closure reads
+    /// (or that the `Derived` value comes from) changes, and every frame when
     /// [`Cursive::set_fps`](crate::Cursive::set_fps) is set: set it if the
     /// closure reads other state that can change without any event, such as
     /// an atomic.
@@ -134,6 +138,7 @@ impl Gauge {
     /// # Examples
     ///
     /// ```rust
+    /// use cursive_core::utils::shared::Shared;
     /// use cursive_core::views::Gauge;
     /// use std::sync::Arc;
     /// use std::sync::atomic::{AtomicUsize, Ordering};
@@ -145,12 +150,18 @@ impl Gauge {
     /// let gauge = Gauge::live(move || shared.load(Ordering::Relaxed) as f64 / 100.0);
     ///
     /// progress.store(40, Ordering::Relaxed);
+    ///
+    /// // A `Shared` value, or a value derived from one.
+    /// let load = Shared::new(0.25);
+    /// let gauge = Gauge::live(&load);
+    /// let percent = Shared::new(25_u8);
+    /// let gauge = Gauge::live(percent.map(|percent| f64::from(*percent) / 100.0));
     /// ```
-    pub fn live<F>(source: F) -> Self
+    pub fn live<S>(source: S) -> Self
     where
-        F: Fn() -> f64 + Send + Sync + 'static,
+        S: Into<Derived<f64>>,
     {
-        Self::with_source(Source::Live(Box::new(source)))
+        Self::with_source(Source::Live(source.into()))
     }
 
     fn with_source(source: Source) -> Self {
@@ -165,7 +176,8 @@ impl Gauge {
 
     /// Returns the series shown by this gauge.
     ///
-    /// Returns `None` if the gauge shows a fixed value or a closure.
+    /// Returns `None` if the gauge shows a fixed value or follows a value
+    /// (see [`live`](Self::live)).
     pub fn series(&self) -> Option<&Series> {
         match &self.source {
             Source::Series(series) => Some(series),
@@ -175,27 +187,28 @@ impl Gauge {
 
     /// Sets the series shown by this gauge.
     ///
-    /// This replaces a fixed value or a closure.
+    /// This replaces a fixed value or a followed value.
     pub fn set_series(&mut self, series: impl Into<Series>) {
         self.source = Source::Series(series.into());
     }
 
     /// Shows a fixed value.
     ///
-    /// This replaces a series or a closure.
+    /// This replaces a series or a followed value.
     pub fn set_value(&mut self, value: f64) {
         self.source = Source::Value(value);
     }
 
-    /// Shows the value given by a closure.
+    /// Follows a closure, or a [`Shared`](crate::utils::shared::Shared) or
+    /// [`Derived`] value.
     ///
-    /// This replaces a series or a fixed value. See [`Gauge::live`] for when the
-    /// closure is called, and when a change refreshes the screen.
-    pub fn set_source<F>(&mut self, source: F)
+    /// This replaces a series or a fixed value. See [`Gauge::live`] for when
+    /// the value is read, and when a change refreshes the screen.
+    pub fn set_source<S>(&mut self, source: S)
     where
-        F: Fn() -> f64 + Send + Sync + 'static,
+        S: Into<Derived<f64>>,
     {
-        self.source = Source::Live(Box::new(source));
+        self.source = Source::Live(source.into());
     }
 
     /// Sets the range of values the bar goes across.
@@ -281,7 +294,7 @@ impl View for Gauge {
         let value = match &self.source {
             Source::Series(series) => series.last(),
             Source::Value(value) => Some(*value),
-            Source::Live(source) => Some(source()),
+            Source::Live(source) => Some(*source.get()),
         };
         // No value, or not a number: only the track.
         let ratio = value
@@ -597,6 +610,28 @@ mod tests {
         // The closure is evaluated at each draw.
         *shared.lock() = 0.75;
         assert_eq!(render(&gauge, 4), "███_");
+    }
+
+    #[test]
+    fn live_takes_closures_shared_and_derived_values() {
+        use crate::utils::shared::Shared;
+
+        let shared = Shared::new(0.25);
+        let percent = Shared::new(75_u8);
+        let half = 0.5_f32;
+        let gauges = [
+            Gauge::live(&shared),
+            Gauge::live(shared.clone()),
+            Gauge::live(percent.map(|percent| f64::from(*percent) / 100.0)),
+            Gauge::live(|| 0.5),
+            // The closure's result converts into the `f64` that the gauge expects.
+            Gauge::live(move || half.into()),
+        ];
+        let rendered: Vec<_> = gauges
+            .into_iter()
+            .map(|gauge| render(&gauge.style(BarStyle::Block), 4))
+            .collect();
+        assert_eq!(rendered, ["█___", "█___", "███_", "██__", "██__"]);
     }
 
     #[test]

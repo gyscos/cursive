@@ -12,10 +12,11 @@
   the next refresh. Add a `dashboard` example.
 - The `Refresh` events of `set_fps` are paced by elapsed time rather than by counting polls, so
   that slow redraws between them don't delay them.
-- `TextView::live`, `source` and `set_source` also take a `Derived` or `Shared` value.
+- `TextView::live`, `source` and `set_source` also take a `Derived` or `Shared` value, or a
+  reference to one.
   Changing a `TextContent` from another thread now refreshes the screen.
-- `ProgressBar::source` and `set_source` follow a `Derived` or `Shared` value, and refresh the
-  screen when it changes, unlike a `Counter`.
+- `ProgressBar::source` and `set_source` follow a closure, or a `Derived` or `Shared` value, and
+  refresh the screen when a `Shared` value changes, unlike a `Counter`.
 - `Shared::set_if_changed` and `update_if_changed` skip changes that keep the value, and return an
   `Edit`.
 - Other crates can write sources that derived values follow, such as an adapter to a channel: the
@@ -28,6 +29,9 @@
   selected in a list.
 - `Shared::downgrade` gives a `WeakShared` handle, so that threads producing a value can stop
   once nothing uses it.
+- `Derived::from_fn` makes a value that a closure gives at each read, which can read `Shared` and
+  `Derived` values. Closures convert into `Derived` values this way: views that follow a value
+  take anything that converts into a `Derived<T>`.
 - `SliderView` no longer has to be drawn one cell per step: `SliderView::length` takes a
   `SizeConstraint` (`Fixed(n)`, `Full`...), and spreads the steps evenly over the cells. With more
   steps than cells, the arrow keys still move one step at a time and a click picks the closest
@@ -119,14 +123,16 @@
 
 ### New views
 
-- Add `TabView`: tabs with a bar on any side, keyboard and mouse switching, live titles
-  (`tab_live`) and a title formatter (`title_format`). `TabView::detached_bar` returns a `TabBar`
-  to place the titles elsewhere in the layout.
+- Add `TabView`: tabs with a bar on any side, keyboard and mouse switching, live titles that
+  follow a closure, or a `Shared` or `Derived` value (`tab_live`), and a title formatter
+  (`title_format`). `TabView::detached_bar` returns a `TabBar` to place the titles elsewhere in
+  the layout.
 - Add `Row`: a label (text or any view) and a value on one line.
 - Add data views reading shared `Series`: `Chart` (line and area plots), `Sparkline`, `Heatmap`
   and `Gauge`, with `ValueRange` to pick the range of values shown, and `style::chart::Fill` to
-  color them with a color, a gradient or thresholds. Their default colors are the `chart.axis`
-  and `chart.series.N` palette entries.
+  color them with a color, a gradient or thresholds. `Gauge::live` follows a closure, or a
+  `Shared` or `Derived` value. Their default colors are the `chart.axis` and `chart.series.N`
+  palette entries.
 - Add `TextView::live` and `TextView::set_source`: the content comes from a closure, evaluated
   once per refresh. Layouts are only invalidated when the text changes. Setting the content by
   hand removes the closure.
