@@ -441,6 +441,13 @@ impl Core {
         self.offset = self.offset.or_min(max).or_max(min);
     }
 
+    /// Scrolls so that the content's `row` shows at the `screen_row`-th row of the view, or as
+    /// close as the content allows. The scroll strategy still applies.
+    pub(crate) fn show_row_at(&mut self, row: usize, screen_row: usize) {
+        self.offset.y = row.saturating_sub(screen_row);
+        self.update_offset();
+    }
+
     /// Scroll until the given column is visible.
     pub fn scroll_to_x(&mut self, x: usize) {
         if x >= self.offset.x + self.last_available_size().x {

@@ -552,8 +552,11 @@ impl<T: 'static + Send + Sync> SelectView<T> {
     /// `label` gives the label of each item, and `key` tells items apart
     /// across changes of the list. When the list changes, the selected item
     /// stays selected, even if a sort, a filter or an insertion above it moved
-    /// it. Keys should be unique: with duplicates, the selection goes to the
-    /// first match.
+    /// it. In a [`ScrollView`](crate::views::ScrollView) that anchors its
+    /// important area (see [`ScrollAnchor`](crate::view::ScrollAnchor)), it
+    /// also stays on the same row of the screen, if it was in view. Keys
+    /// should be unique: with duplicates, the selection goes to the first
+    /// match.
     ///
     /// If the selected item is gone (removed or filtered out), the selection
     /// moves to the closest item before it that is still in the list, as
@@ -1386,6 +1389,10 @@ impl<T: 'static + Send + Sync> View for SelectView<T> {
     }
 
     fn important_area(&self, size: Vec2) -> Rect {
+        if self.popup {
+            // A single row, showing the selected item.
+            return Rect::from_size(Vec2::zero(), (size.x, 1));
+        }
         self.selected_id()
             .map(|i| Rect::from_size((0, i), (size.x, 1)))
             .unwrap_or_else(|| Rect::from_size(Vec2::zero(), size))

@@ -23,6 +23,14 @@
   remaining item before it, as with `remove_item`. Like other callbacks, `on_select` only runs
   for the user's moves, not for list changes. Changing the items from the view stops following
   the list. Add a `contacts` example.
+- `ScrollView::scroll_anchor` and `set_scroll_anchor`, with `ScrollAnchor::ImportantArea`, keep
+  the important area of the content (the selected item of a `SelectView`, the focused child of a
+  layout...) on the same row of the screen when the content changes, if it was in view. This
+  follows changes from a `Shared` value and from the application, except those that move the area
+  itself (replaced content, a new focus, `SelectView::insert_item` above the selection). The
+  default, `ScrollAnchor::Offset`, keeps the scroll offset as before.
+- A popup `SelectView` reports its single row as its important area, instead of the row that the
+  selected item would have in a list: a `ScrollView` around it no longer scrolls below it.
 - Fix a panic on Enter in an empty popup `SelectView`, and a popup menu opened before the items
   changed selecting another item, or one past the end: it now selects the item that it showed, if
   the view still holds it.
