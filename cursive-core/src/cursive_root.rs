@@ -679,6 +679,28 @@ impl Cursive {
     /// assert!(siv.find_name::<SelectView<u32>>("select").is_some());
     /// ```
     ///
+    /// The returned `ViewRef` locks the view until it is dropped. While it is alive, views nested
+    /// inside it cannot be found. Drop it before looking for a child view, or use
+    /// [`Cursive::call_on_name`], which releases the view when the callback returns:
+    ///
+    /// ```rust
+    /// # use cursive_core::Cursive;
+    /// # use cursive_core::views::{Dialog, TextView};
+    /// # let mut siv = Cursive::new();
+    /// use cursive_core::traits::Nameable;
+    ///
+    /// siv.add_layer(Dialog::around(TextView::new("foo").with_name("text")).with_name("dialog"));
+    ///
+    /// let dialog = siv.find_name::<Dialog>("dialog").unwrap();
+    ///
+    /// // The dialog is locked, so the text view inside it cannot be found.
+    /// assert!(siv.find_name::<TextView>("text").is_none());
+    ///
+    /// // Once the dialog is released, it works fine.
+    /// drop(dialog);
+    /// assert!(siv.find_name::<TextView>("text").is_some());
+    /// ```
+    ///
     /// [`NamedView`]: views::NamedView
     /// [`ViewRef`]: views::ViewRef
     pub fn find_name<V>(&mut self, id: &str) -> Option<views::ViewRef<V>>
