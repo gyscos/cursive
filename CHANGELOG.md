@@ -44,6 +44,9 @@
   parameters (like `ESC[48;5;22;38;5;231m`) and colon sub-parameters (like `ESC[4:3m`) are
   applied, and other, invalid or cancelled escape sequences (like `ESC[0K`) are no longer shown as
   text.
+- `Cursive::find_name` and `Finder::find_name` return `None` instead of hanging when a `ViewRef` to
+  the same view is still alive, and `NamedView::get_mut` panics in that case, as documented.
+- Add `NamedView::try_get_mut`, which returns `None` when a `ViewRef` to the view is still alive.
 
 ### Breaking changes
 

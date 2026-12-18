@@ -640,6 +640,8 @@ impl Cursive {
     /// a [`ViewRef`] to the wrapped view. The `ViewRef` implements
     /// `DerefMut<Target=T>`, so you can treat it just like a `&mut T`.
     ///
+    /// Returns `None` if no `NamedView<V>` has this name, or if a [`ViewRef`] to it is still alive.
+    ///
     /// # Examples
     ///
     /// ```rust
@@ -683,7 +685,8 @@ impl Cursive {
     where
         V: View,
     {
-        self.call_on_name(id, views::NamedView::<V>::get_mut)
+        self.call_on_name(id, views::NamedView::<V>::try_get_mut)
+            .flatten()
     }
 
     /// Moves the focus to the view identified by `name`.

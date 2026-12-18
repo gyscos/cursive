@@ -46,11 +46,14 @@ pub trait Finder {
     }
 
     /// Convenient method to find a view wrapped in an [`NamedView`].
+    ///
+    /// Returns `None` if no `NamedView<V>` has this name, or if a [`ViewRef`] to it is still alive.
     fn find_name<V>(&mut self, name: &str) -> Option<ViewRef<V>>
     where
         V: View,
     {
-        self.call_on_name(name, NamedView::<V>::get_mut)
+        self.call_on_name(name, NamedView::<V>::try_get_mut)
+            .flatten()
     }
 }
 

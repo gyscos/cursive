@@ -48,15 +48,23 @@ impl<V> NamedView<V> {
 
     /// Gets mutable access to the inner view.
     ///
-    /// This returns a `ViewRef<V>`, which implement `DerefMut<Target = V>`.
+    /// This returns a `ViewRef<V>`, which implements `DerefMut<Target = V>`.
     ///
     /// # Panics
     ///
-    /// Panics if another reference for this view already exists.
+    /// Panics if a [`ViewRef`] to this view is still alive.
     pub fn get_mut(&mut self) -> ViewRef<V> {
-        let guard = self.view.lock_arc();
+        self.try_get_mut()
+            .expect("no other ViewRef to this view should be alive")
+    }
 
-        ViewRef { guard }
+    /// Gets mutable access to the inner view.
+    ///
+    /// Returns `None` if a [`ViewRef`] to this view is still alive.
+    pub fn try_get_mut(&mut self) -> Option<ViewRef<V>> {
+        let guard = self.view.try_lock_arc()?;
+
+        Some(ViewRef { guard })
     }
 
     /// Returns the name attached to this view.
@@ -141,3 +149,20 @@ crate::manual_blueprint!(NamedView, |config, context| {
     Ok(NamedView::new(name, view))
 });
 */
+
+#[cfg(test)]
+mod tests {
+    use crate::traits::{Finder, Nameable};
+    use crate::views::TextView;
+
+    #[test]
+    fn find_name_is_none_while_view_ref_alive() {
+        let mut view = TextView::new("foo").with_name("text");
+
+        let text = view.find_name::<TextView>("text").unwrap();
+        assert!(view.find_name::<TextView>("text").is_none());
+
+        drop(text);
+        assert!(view.find_name::<TextView>("text").is_some());
+    }
+}
