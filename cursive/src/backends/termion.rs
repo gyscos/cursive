@@ -97,6 +97,44 @@ fn set_blocking(fd: std::os::unix::io::RawFd, blocking: bool) -> std::io::Result
     Ok(())
 }
 
+fn translate_key(key: TKey) -> Event {
+    match key {
+        TKey::Esc => Event::Key(Key::Esc),
+        TKey::Backspace => Event::Key(Key::Backspace),
+        TKey::Left => Event::Key(Key::Left),
+        TKey::Right => Event::Key(Key::Right),
+        TKey::Up => Event::Key(Key::Up),
+        TKey::Down => Event::Key(Key::Down),
+        TKey::ShiftLeft => Event::Shift(Key::Left),
+        TKey::ShiftRight => Event::Shift(Key::Right),
+        TKey::ShiftUp => Event::Shift(Key::Up),
+        TKey::ShiftDown => Event::Shift(Key::Down),
+        TKey::AltLeft => Event::Alt(Key::Left),
+        TKey::AltRight => Event::Alt(Key::Right),
+        TKey::AltUp => Event::Alt(Key::Up),
+        TKey::AltDown => Event::Alt(Key::Down),
+        TKey::CtrlLeft => Event::Ctrl(Key::Left),
+        TKey::CtrlRight => Event::Ctrl(Key::Right),
+        TKey::CtrlUp => Event::Ctrl(Key::Up),
+        TKey::CtrlDown => Event::Ctrl(Key::Down),
+        TKey::Home => Event::Key(Key::Home),
+        TKey::End => Event::Key(Key::End),
+        TKey::PageUp => Event::Key(Key::PageUp),
+        TKey::PageDown => Event::Key(Key::PageDown),
+        TKey::Delete => Event::Key(Key::Del),
+        TKey::Insert => Event::Key(Key::Ins),
+        TKey::F(i) if i < 12 => Event::Key(Key::from_f(i)),
+        TKey::F(j) => Event::Unknown(vec![j]),
+        TKey::Char('\n') => Event::Key(Key::Enter),
+        TKey::Char('\t') => Event::Key(Key::Tab),
+        TKey::BackTab => Event::Shift(Key::Tab),
+        TKey::Char(c) => Event::Char(c),
+        TKey::Ctrl(c) => Event::CtrlChar(c),
+        TKey::Alt(c) => Event::AltChar(c),
+        _ => Event::Unknown(vec![]),
+    }
+}
+
 impl Backend {
     /// Creates a new termion-based backend.
     ///
@@ -162,26 +200,7 @@ impl Backend {
     fn map_key(&mut self, event: TEvent) -> Event {
         match event {
             TEvent::Unsupported(bytes) => Event::Unknown(bytes),
-            TEvent::Key(TKey::Esc) => Event::Key(Key::Esc),
-            TEvent::Key(TKey::Backspace) => Event::Key(Key::Backspace),
-            TEvent::Key(TKey::Left) => Event::Key(Key::Left),
-            TEvent::Key(TKey::Right) => Event::Key(Key::Right),
-            TEvent::Key(TKey::Up) => Event::Key(Key::Up),
-            TEvent::Key(TKey::Down) => Event::Key(Key::Down),
-            TEvent::Key(TKey::Home) => Event::Key(Key::Home),
-            TEvent::Key(TKey::End) => Event::Key(Key::End),
-            TEvent::Key(TKey::PageUp) => Event::Key(Key::PageUp),
-            TEvent::Key(TKey::PageDown) => Event::Key(Key::PageDown),
-            TEvent::Key(TKey::Delete) => Event::Key(Key::Del),
-            TEvent::Key(TKey::Insert) => Event::Key(Key::Ins),
-            TEvent::Key(TKey::F(i)) if i < 12 => Event::Key(Key::from_f(i)),
-            TEvent::Key(TKey::F(j)) => Event::Unknown(vec![j]),
-            TEvent::Key(TKey::Char('\n')) => Event::Key(Key::Enter),
-            TEvent::Key(TKey::Char('\t')) => Event::Key(Key::Tab),
-            TEvent::Key(TKey::BackTab) => Event::Shift(Key::Tab),
-            TEvent::Key(TKey::Char(c)) => Event::Char(c),
-            TEvent::Key(TKey::Ctrl(c)) => Event::CtrlChar(c),
-            TEvent::Key(TKey::Alt(c)) => Event::AltChar(c),
+            TEvent::Key(key) => translate_key(key),
             TEvent::Mouse(TMouseEvent::Press(btn, x, y)) => {
                 let position = (x - 1, y - 1).into();
 
@@ -386,5 +405,21 @@ where
 
         theme::Color::Rgb(r, g, b) => f(&tcolor::Rgb(r, g, b)),
         theme::Color::RgbLowRes(r, g, b) => f(&tcolor::AnsiValue::rgb(r, g, b)),
+    }
+}
+
+#[test]
+fn translates_modified_arrows() {
+    use TKey::*;
+
+    for (key, shift, alt, ctrl) in [
+        (Key::Up, ShiftUp, AltUp, CtrlUp),
+        (Key::Down, ShiftDown, AltDown, CtrlDown),
+        (Key::Left, ShiftLeft, AltLeft, CtrlLeft),
+        (Key::Right, ShiftRight, AltRight, CtrlRight),
+    ] {
+        assert_eq!(translate_key(shift), Event::Shift(key));
+        assert_eq!(translate_key(alt), Event::Alt(key));
+        assert_eq!(translate_key(ctrl), Event::Ctrl(key));
     }
 }
