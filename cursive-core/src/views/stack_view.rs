@@ -844,8 +844,8 @@ impl View for StackView {
 
     fn focus_view(&mut self, selector: &Selector) -> Result<EventResult, ViewNotFound> {
         for layer in &mut self.layers {
-            if layer.view.focus_view(selector).is_ok() {
-                return Ok(EventResult::Consumed(None));
+            if let Ok(result) = layer.view.focus_view(selector) {
+                return Ok(EventResult::consumed().and(result));
             }
         }
 
@@ -857,6 +857,32 @@ impl View for StackView {
 mod tests {
     use super::*;
     use crate::views::TextView;
+
+    #[test]
+    fn focus_name_preserves_focus_lost_callback() {
+        use crate::{
+            Cursive,
+            traits::Nameable,
+            views::{EditView, ListView, OnEventView},
+        };
+
+        let mut siv = Cursive::new();
+        siv.set_user_data(0usize);
+        let first = OnEventView::new(EditView::new()).on_event(Event::FocusLost, |s| {
+            *s.user_data::<usize>().unwrap() += 1;
+        });
+        siv.add_layer(
+            ListView::new()
+                .child("First", first.with_name("first"))
+                .child("Second", EditView::new().with_name("second")),
+        );
+
+        siv.focus_name("first").unwrap().process(&mut siv);
+        let result = siv.focus_name("second").unwrap();
+        assert_eq!(siv.user_data::<usize>().copied(), Some(0));
+        result.process(&mut siv);
+        assert_eq!(siv.user_data::<usize>().copied(), Some(1));
+    }
 
     #[test]
     fn pop_add() {
