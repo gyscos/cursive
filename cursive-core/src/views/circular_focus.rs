@@ -174,7 +174,8 @@ impl<T: View> ViewWrapper for CircularFocus<T> {
             return EventResult::Ignored;
         };
         match self.view.take_focus(source) {
-            // Moving the focus uses the key, even if the view has no callback to run.
+            // Taking the focus uses the key, whatever the result: we cannot tell if the focus
+            // moved inside the view.
             Ok(result) => EventResult::consumed().and(result),
             Err(CannotFocus) => EventResult::Ignored,
         }
