@@ -137,7 +137,7 @@ impl<T: View> CircularFocus<T> {
 
     inner_getters!(self.view: T);
 
-    // Where the focus comes back from when `event` wraps around, if it can.
+    // The direction that the focus comes back from, if `event` is a key that this view wraps.
     fn wrap_source(&self, event: &Event) -> Option<Direction> {
         match *event {
             Event::Key(Key::Tab) if self.wrap_tab => Some(Direction::front()),
@@ -280,7 +280,7 @@ crate::manual_blueprint!(with circular_focus, |config, context| {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::views::{Canvas, LinearLayout};
+    use crate::views::{Canvas, DummyView, LinearLayout};
 
     #[test]
     fn wrapping_focus_consumes_the_key() {
@@ -309,6 +309,30 @@ mod tests {
                 assert!(circular.on_event(event).is_consumed());
                 assert_eq!(circular.get_inner().get_focus_index(), focus);
             }
+        }
+    }
+
+    #[test]
+    fn keys_are_ignored_when_wrapping_is_disabled() {
+        let view = || Canvas::new(()).with_take_focus(|_, _| Ok(EventResult::Ignored));
+        let layout = LinearLayout::vertical().child(view()).child(view());
+        let mut circular = CircularFocus::new(layout);
+        for event in [
+            Event::Shift(Key::Tab),
+            Event::Key(Key::Up),
+            Event::Key(Key::Left),
+            Event::Key(Key::Right),
+        ] {
+            assert!(!circular.on_event(event).is_consumed());
+            assert_eq!(circular.get_inner().get_focus_index(), 0);
+        }
+    }
+
+    #[test]
+    fn keys_are_ignored_when_no_view_takes_focus() {
+        let mut circular = CircularFocus::new(DummyView).wrap_tab().wrap_arrows();
+        for key in [Key::Tab, Key::Up, Key::Down, Key::Left, Key::Right] {
+            assert!(!circular.on_event(Event::Key(key)).is_consumed());
         }
     }
 }
