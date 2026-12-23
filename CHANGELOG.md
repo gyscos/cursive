@@ -35,6 +35,8 @@
 - Replace the generic `From<S>` impl for `BorderStyle` with `FromStr`.
 - Bump MSRV requirements: bump resolver and rust edition to 2024.
 - Fix keys moving the focus twice when `View::take_focus` returns `Ok(EventResult::Ignored)`.
+- `Cursive::focus` and `Cursive::focus_name` return the callbacks of the focus change, such as the
+  `FocusLost` callback of the previous view. `StackView` used to drop them.
 - Fix `Dialog::important_area` to point at the focused button, so scroll views can reach it.
 - Add `FromStr` and `Display` for `Key` and `Event` (`"ctrl+c"`, `"alt+shift+up"`, `"F5"`...), with a
   new `ParseEventError`. Mouse and unknown events do not round-trip.

@@ -713,12 +713,27 @@ impl Cursive {
 
     /// Moves the focus to the view identified by `name`.
     ///
-    /// Convenient method to call `focus` with a [`view::Selector::Name`].
+    /// Convenient method to call [`focus`](Self::focus) with a [`view::Selector::Name`].
+    ///
+    /// Call [`EventResult::process`] on the result to run the callbacks of the focus change.
     pub fn focus_name(&mut self, name: &str) -> Result<EventResult, ViewNotFound> {
         self.focus(&view::Selector::Name(name))
     }
 
     /// Moves the focus to the view identified by `sel`.
+    ///
+    /// The result can include callbacks, for example from the view that loses the focus
+    /// ([`Event::FocusLost`]). They only run when [`EventResult::process`] is called:
+    ///
+    /// ```rust
+    /// # use cursive_core::{Cursive, traits::*, view::Selector, views::EditView};
+    /// # let mut siv = Cursive::new();
+    /// siv.add_layer(EditView::new().with_name("email"));
+    ///
+    /// if let Ok(result) = siv.focus(&Selector::Name("email")) {
+    ///     result.process(&mut siv);
+    /// }
+    /// ```
     pub fn focus(&mut self, sel: &view::Selector) -> Result<EventResult, ViewNotFound> {
         self.root.focus_view(sel)
     }
