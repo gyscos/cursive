@@ -33,8 +33,9 @@ pub struct LinearLayout {
     focus: usize,
 
     // Whether the focused child has the focus, as far as this view knows: this view was given the
-    // focus or received a key, and did not lose the focus or the focused child since.
-    has_focus: bool,
+    // focus or received an event that needs it, such as a key, and did not lose the focus or the
+    // focused child since.
+    child_has_focus: bool,
 
     // Recently computed sizes, valid while `layout_key()` is `memo_key`.
     //
@@ -181,7 +182,7 @@ impl LinearLayout {
             children: Vec::new(),
             orientation,
             focus: 0,
-            has_focus: false,
+            child_has_focus: false,
             memo: Vec::new(),
             memo_key: 0,
             memo_pass: None,
@@ -337,7 +338,7 @@ impl LinearLayout {
         self.invalidate();
         self.children.clear();
         self.focus = 0;
-        self.has_focus = false;
+        self.child_has_focus = false;
     }
 
     /// Removes a child.
@@ -349,7 +350,7 @@ impl LinearLayout {
             self.invalidate();
 
             if i == self.focus {
-                self.has_focus = false;
+                self.child_has_focus = false;
             }
 
             // Keep the same view focused.
@@ -770,13 +771,13 @@ impl View for LinearLayout {
         if let Some((next_focus, res)) = focus_res {
             // The focus can come back while we have it, for example from `CircularFocus`.
             // Otherwise the focused child already lost the focus, or never had it.
-            let res = if self.has_focus {
+            let res = if self.child_has_focus {
                 res.and(self.set_focus_unchecked(next_focus))
             } else {
                 self.focus = next_focus;
                 res
             };
-            self.has_focus = true;
+            self.child_has_focus = true;
             Ok(res)
         } else {
             Err(CannotFocus)
@@ -785,10 +786,10 @@ impl View for LinearLayout {
 
     fn on_event(&mut self, event: Event) -> EventResult {
         match event {
-            Event::FocusLost => self.has_focus = false,
+            Event::FocusLost => self.child_has_focus = false,
             // Views can receive these without the focus.
             Event::Mouse { .. } | Event::WindowResize | Event::Refresh => (),
-            _ => self.has_focus = true,
+            _ => self.child_has_focus = true,
         }
 
         if self.is_empty() {
@@ -856,7 +857,7 @@ impl View for LinearLayout {
     fn focus_view(&mut self, selector: &Selector) -> Result<EventResult, ViewNotFound> {
         for (i, child) in self.children.iter_mut().enumerate() {
             if let Ok(res) = child.view.focus_view(selector) {
-                self.has_focus = true;
+                self.child_has_focus = true;
                 return Ok(res.and(self.set_focus_unchecked(i)));
             }
         }
@@ -938,7 +939,7 @@ mod tests {
     use crate::{
         Printer, Vec2,
         direction::Direction,
-        event::{Event, EventResult, Key},
+        event::{Event, EventResult, Key, MouseButton, MouseEvent},
         view::{Nameable, Resizable, Selector, View},
         views::{Canvas, CircularFocus, DummyView, LinearLayout, Panel, TextContent, TextView},
     };
@@ -1031,6 +1032,11 @@ mod tests {
         // These do not mean that the layout has the focus.
         layout.on_event(Event::WindowResize);
         layout.on_event(Event::Refresh);
+        layout.on_event(Event::Mouse {
+            offset: Vec2::zero(),
+            position: Vec2::zero(),
+            event: MouseEvent::Release(MouseButton::Left),
+        });
         layout.take_focus(Direction::back()).unwrap();
         assert!(lost.lock().is_empty());
 
@@ -1041,7 +1047,7 @@ mod tests {
     }
 
     #[test]
-    fn new_children_are_not_notified_for_removed_ones() {
+    fn taking_focus_after_a_removal_does_not_notify_new_children() {
         let lost = LostLog::default();
         let removals: [fn(&mut LinearLayout); 2] = [LinearLayout::clear, |layout| {
             layout.remove_child(0);
