@@ -418,7 +418,9 @@ impl LinearLayout {
                     .find_map(|p| try_focus(p, source))
             })
             .map_or(EventResult::Ignored, |(i, res)| {
-                res.and(self.set_focus_unchecked(i))
+                EventResult::consumed()
+                    .and(res)
+                    .and(self.set_focus_unchecked(i))
             })
     }
 
@@ -910,8 +912,9 @@ crate::manual_blueprint!(LinearLayout, |config, context| {
 mod tests {
     use crate::{
         Printer, Vec2,
+        event::{Event, EventResult, Key},
         view::{Nameable, Resizable, View},
-        views::{DummyView, LinearLayout, Panel, TextContent, TextView},
+        views::{Canvas, DummyView, LinearLayout, Panel, TextContent, TextView},
     };
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1205,5 +1208,19 @@ mod tests {
                 "seed {seed0}, frame {frame}, size {size:?}"
             );
         }
+    }
+
+    #[test]
+    fn moving_focus_consumes_the_key() {
+        let view = || Canvas::new(()).with_take_focus(|_, _| Ok(EventResult::Ignored));
+        let inner = LinearLayout::vertical().child(view()).child(view());
+        let mut outer = LinearLayout::vertical().child(view()).child(inner);
+        outer.set_focus_index(1).unwrap();
+        // The inner layout moves first. Only when it can't does the outer one move.
+        for (key, focus) in [(Key::Down, 1), (Key::Up, 1), (Key::Up, 0)] {
+            assert!(outer.on_event(Event::Key(key)).is_consumed());
+            assert_eq!(outer.get_focus_index(), focus);
+        }
+        assert!(!outer.on_event(Event::Key(Key::Up)).is_consumed());
     }
 }

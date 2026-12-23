@@ -1587,7 +1587,7 @@ impl TabView {
 
         let lost = self.lost_content();
         self.give_focus(target);
-        lost.and(result)
+        EventResult::consumed().and(lost).and(result)
     }
 
     // Moves the focus between parts, from an arrow key that the focused part did not use.
@@ -2853,6 +2853,19 @@ mod tests {
         assert!(!send(&mut view, Key::Down));
         assert_eq!(view.focus_part(), Some(Part::Content));
         assert_eq!(view.active(), Some(0));
+    }
+
+    #[test]
+    fn moving_focus_to_content_consumes_the_key() {
+        let content =
+            crate::views::Canvas::new(()).with_take_focus(|_, _| Ok(EventResult::Ignored));
+        let mut view = TabView::new()
+            .tab("A", content)
+            .tab("B", TextView::new("b"));
+        view.take_focus(Direction::none()).unwrap();
+        assert_eq!(view.focus_part(), Some(Part::Bar));
+        assert!(send(&mut view, Key::Down));
+        assert_eq!(view.focus_part(), Some(Part::Content));
     }
 
     #[test]
