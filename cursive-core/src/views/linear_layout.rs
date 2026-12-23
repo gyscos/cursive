@@ -32,6 +32,10 @@ pub struct LinearLayout {
     orientation: direction::Orientation,
     focus: usize,
 
+    // Whether this view has the focus, as far as it knows: it took the focus or received a key,
+    // and did not receive `Event::FocusLost` since.
+    has_focus: bool,
+
     // Recently computed sizes, valid while `layout_key()` is `memo_key`.
     //
     // A parent measures each child up to 3 times with different constraints,
@@ -177,6 +181,7 @@ impl LinearLayout {
             children: Vec::new(),
             orientation,
             focus: 0,
+            has_focus: false,
             memo: Vec::new(),
             memo_key: 0,
             memo_pass: None,
@@ -758,8 +763,15 @@ impl View for LinearLayout {
             .find_map(|p| try_focus(p, source));
 
         if let Some((next_focus, res)) = focus_res {
-            // No "FocusLost" here, since we didn't have focus before.
-            self.focus = next_focus;
+            // The focus can come back while we have it, for example from `CircularFocus`.
+            // Otherwise the focused child already lost the focus, or never had it.
+            let res = if self.has_focus {
+                res.and(self.set_focus_unchecked(next_focus))
+            } else {
+                self.focus = next_focus;
+                res
+            };
+            self.has_focus = true;
             Ok(res)
         } else {
             Err(CannotFocus)
@@ -767,6 +779,13 @@ impl View for LinearLayout {
     }
 
     fn on_event(&mut self, event: Event) -> EventResult {
+        match event {
+            Event::FocusLost => self.has_focus = false,
+            // Views can receive these without the focus.
+            Event::Mouse { .. } | Event::WindowResize | Event::Refresh => (),
+            _ => self.has_focus = true,
+        }
+
         if self.is_empty() {
             return EventResult::Ignored;
         }
@@ -912,10 +931,12 @@ crate::manual_blueprint!(LinearLayout, |config, context| {
 mod tests {
     use crate::{
         Printer, Vec2,
+        direction::Direction,
         event::{Event, EventResult, Key},
         view::{Nameable, Resizable, View},
-        views::{Canvas, DummyView, LinearLayout, Panel, TextContent, TextView},
+        views::{Canvas, CircularFocus, DummyView, LinearLayout, Panel, TextContent, TextView},
     };
+    use parking_lot::Mutex;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -954,6 +975,63 @@ mod tests {
                 .child(DummyView.fixed_size((6usize, 1usize)))
                 .child(wrapped_chain(depth - 1, calls, wrap)),
         )
+    }
+
+    type LostLog = Arc<Mutex<Vec<&'static str>>>;
+
+    /// A view that takes the focus, and logs its name when it loses it.
+    fn focusable(name: &'static str, lost: &LostLog) -> impl View + use<> {
+        let lost = lost.clone();
+        Canvas::new(())
+            .with_take_focus(|_, _| Ok(EventResult::consumed()))
+            .with_on_event(move |_, event| {
+                if event == Event::FocusLost {
+                    lost.lock().push(name);
+                }
+                EventResult::Ignored
+            })
+    }
+
+    #[test]
+    fn wrapping_focus_notifies_the_previous_child() {
+        let lost = LostLog::default();
+        let nested = LinearLayout::horizontal()
+            .child(focusable("b", &lost))
+            .child(focusable("c", &lost));
+        let layout = LinearLayout::vertical()
+            .child(focusable("a", &lost))
+            .child(nested);
+        let mut circular = CircularFocus::new(layout).wrap_tab();
+
+        for (event, expected) in [
+            (Event::Shift(Key::Tab), "a"),
+            (Event::Key(Key::Tab), "c"),
+            (Event::Key(Key::Tab), "a"),
+            (Event::Key(Key::Tab), "b"),
+            (Event::Key(Key::Tab), "c"),
+        ] {
+            circular.on_event(event);
+            assert_eq!(std::mem::take(&mut *lost.lock()), [expected]);
+        }
+    }
+
+    #[test]
+    fn taking_focus_from_outside_does_not_notify_children() {
+        let lost = LostLog::default();
+        let mut layout = LinearLayout::vertical()
+            .child(focusable("a", &lost))
+            .child(focusable("b", &lost));
+
+        // These do not mean that the layout has the focus.
+        layout.on_event(Event::WindowResize);
+        layout.on_event(Event::Refresh);
+        layout.take_focus(Direction::back()).unwrap();
+        assert!(lost.lock().is_empty());
+
+        layout.on_event(Event::FocusLost);
+        assert_eq!(std::mem::take(&mut *lost.lock()), ["b"]);
+        layout.take_focus(Direction::front()).unwrap();
+        assert!(lost.lock().is_empty());
     }
 
     #[test]
