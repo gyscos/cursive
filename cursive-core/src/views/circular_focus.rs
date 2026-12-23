@@ -2,7 +2,7 @@ use crate::{
     With,
     direction::Direction,
     event::{Event, EventResult, Key},
-    view::{View, ViewWrapper},
+    view::{CannotFocus, View, ViewWrapper},
 };
 
 /// Adds circular focus to a wrapped view.
@@ -136,6 +136,19 @@ impl<T: View> CircularFocus<T> {
     }
 
     inner_getters!(self.view: T);
+
+    // Where the focus comes back from when `event` wraps around, if it can.
+    fn wrap_source(&self, event: &Event) -> Option<Direction> {
+        match *event {
+            Event::Key(Key::Tab) if self.wrap_tab => Some(Direction::front()),
+            Event::Shift(Key::Tab) if self.wrap_tab => Some(Direction::back()),
+            Event::Key(Key::Right) if self.wrap_left_right => Some(Direction::left()),
+            Event::Key(Key::Left) if self.wrap_left_right => Some(Direction::right()),
+            Event::Key(Key::Up) if self.wrap_up_down => Some(Direction::down()),
+            Event::Key(Key::Down) if self.wrap_up_down => Some(Direction::up()),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Hash)]
@@ -151,44 +164,19 @@ impl<T: View> ViewWrapper for CircularFocus<T> {
     wrap_impl!(self.view: T; same_size);
 
     fn wrap_on_event(&mut self, event: Event) -> EventResult {
-        match (self.view.on_event(event.clone()), event) {
-            (EventResult::Ignored, Event::Key(Key::Tab)) if self.wrap_tab => {
-                // Focus comes back!
-                self.view
-                    .take_focus(Direction::front())
-                    .unwrap_or(EventResult::Ignored)
-            }
-            (EventResult::Ignored, Event::Shift(Key::Tab)) if self.wrap_tab => {
-                // Focus comes back!
-                self.view
-                    .take_focus(Direction::back())
-                    .unwrap_or(EventResult::Ignored)
-            }
-            (EventResult::Ignored, Event::Key(Key::Right)) if self.wrap_left_right => {
-                // Focus comes back!
-                self.view
-                    .take_focus(Direction::left())
-                    .unwrap_or(EventResult::Ignored)
-            }
-            (EventResult::Ignored, Event::Key(Key::Left)) if self.wrap_left_right => {
-                // Focus comes back!
-                self.view
-                    .take_focus(Direction::right())
-                    .unwrap_or(EventResult::Ignored)
-            }
-            (EventResult::Ignored, Event::Key(Key::Up)) if self.wrap_up_down => {
-                // Focus comes back!
-                self.view
-                    .take_focus(Direction::down())
-                    .unwrap_or(EventResult::Ignored)
-            }
-            (EventResult::Ignored, Event::Key(Key::Down)) if self.wrap_up_down => {
-                // Focus comes back!
-                self.view
-                    .take_focus(Direction::up())
-                    .unwrap_or(EventResult::Ignored)
-            }
-            (other, _) => other,
+        let source = self.wrap_source(&event);
+        let result = self.view.on_event(event);
+        if result.is_consumed() {
+            return result;
+        }
+
+        let Some(source) = source else {
+            return EventResult::Ignored;
+        };
+        match self.view.take_focus(source) {
+            // Moving the focus uses the key, even if the view has no callback to run.
+            Ok(result) => EventResult::consumed().and(result),
+            Err(CannotFocus) => EventResult::Ignored,
         }
     }
 }
@@ -287,3 +275,39 @@ crate::manual_blueprint!(with circular_focus, |config, context| {
             .with_wrap_up_down(up_down)
     })
 });
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::views::{Canvas, LinearLayout};
+
+    #[test]
+    fn wrapping_focus_consumes_the_key() {
+        let view = || Canvas::new(()).with_take_focus(|_, _| Ok(EventResult::Ignored));
+        for (mut layout, back, forward) in [
+            (
+                LinearLayout::vertical(),
+                Event::Shift(Key::Tab),
+                Event::Key(Key::Tab),
+            ),
+            (
+                LinearLayout::vertical(),
+                Event::Key(Key::Up),
+                Event::Key(Key::Down),
+            ),
+            (
+                LinearLayout::horizontal(),
+                Event::Key(Key::Left),
+                Event::Key(Key::Right),
+            ),
+        ] {
+            layout.add_child(view());
+            layout.add_child(view());
+            let mut circular = CircularFocus::new(layout).wrap_tab().wrap_arrows();
+            for (event, focus) in [(back, 1), (forward, 0)] {
+                assert!(circular.on_event(event).is_consumed());
+                assert_eq!(circular.get_inner().get_focus_index(), focus);
+            }
+        }
+    }
+}
