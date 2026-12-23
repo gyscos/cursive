@@ -32,8 +32,8 @@ pub struct LinearLayout {
     orientation: direction::Orientation,
     focus: usize,
 
-    // Whether this view has the focus, as far as it knows: it took the focus or received a key,
-    // and did not receive `Event::FocusLost` since.
+    // Whether the focused child has the focus, as far as this view knows: this view was given the
+    // focus or received a key, and did not lose the focus or the focused child since.
     has_focus: bool,
 
     // Recently computed sizes, valid while `layout_key()` is `memo_key`.
@@ -337,6 +337,7 @@ impl LinearLayout {
         self.invalidate();
         self.children.clear();
         self.focus = 0;
+        self.has_focus = false;
     }
 
     /// Removes a child.
@@ -346,6 +347,10 @@ impl LinearLayout {
         if i < self.children.len() {
             // Any alteration means we should invalidate the cache.
             self.invalidate();
+
+            if i == self.focus {
+                self.has_focus = false;
+            }
 
             // Keep the same view focused.
             if self.focus > i || (self.focus != 0 && self.focus == self.children.len() - 1) {
@@ -851,6 +856,7 @@ impl View for LinearLayout {
     fn focus_view(&mut self, selector: &Selector) -> Result<EventResult, ViewNotFound> {
         for (i, child) in self.children.iter_mut().enumerate() {
             if let Ok(res) = child.view.focus_view(selector) {
+                self.has_focus = true;
                 return Ok(res.and(self.set_focus_unchecked(i)));
             }
         }
@@ -933,7 +939,7 @@ mod tests {
         Printer, Vec2,
         direction::Direction,
         event::{Event, EventResult, Key},
-        view::{Nameable, Resizable, View},
+        view::{Nameable, Resizable, Selector, View},
         views::{Canvas, CircularFocus, DummyView, LinearLayout, Panel, TextContent, TextView},
     };
     use parking_lot::Mutex;
@@ -1032,6 +1038,35 @@ mod tests {
         assert_eq!(std::mem::take(&mut *lost.lock()), ["b"]);
         layout.take_focus(Direction::front()).unwrap();
         assert!(lost.lock().is_empty());
+    }
+
+    #[test]
+    fn new_children_are_not_notified_for_removed_ones() {
+        let lost = LostLog::default();
+        let removals: [fn(&mut LinearLayout); 2] = [LinearLayout::clear, |layout| {
+            layout.remove_child(0);
+        }];
+        for remove in removals {
+            let mut layout = LinearLayout::vertical().child(focusable("old", &lost));
+            layout.take_focus(Direction::none()).unwrap();
+            remove(&mut layout);
+            layout.add_child(focusable("a", &lost));
+            layout.add_child(focusable("b", &lost));
+            layout.take_focus(Direction::back()).unwrap();
+            assert!(lost.lock().is_empty());
+        }
+    }
+
+    #[test]
+    fn taking_focus_after_focus_view_notifies_the_previous_child() {
+        let lost = LostLog::default();
+        let mut layout = LinearLayout::vertical()
+            .child(focusable("a", &lost))
+            .child(focusable("b", &lost).with_name("b"));
+        layout.focus_view(&Selector::Name("b")).unwrap();
+        lost.lock().clear();
+        layout.take_focus(Direction::front()).unwrap();
+        assert_eq!(*lost.lock(), ["b"]);
     }
 
     #[test]
