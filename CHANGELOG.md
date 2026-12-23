@@ -34,7 +34,11 @@
 - Fix `ProgressBar` to inherit the background color instead of hard-coding it.
 - Replace the generic `From<S>` impl for `BorderStyle` with `FromStr`.
 - Bump MSRV requirements: bump resolver and rust edition to 2024.
-- Fix keys moving the focus twice when `View::take_focus` returns `Ok(EventResult::Ignored)`.
+- Fix keys moving the focus twice when `View::take_focus` returns `Ok(EventResult::Ignored)`. When
+  such a view takes the focus from a key that `CircularFocus` wraps, such as Tab in a layer, that
+  key no longer reaches the parent view or the global callbacks.
+- `Cursive::focus` and `Cursive::focus_name` return the callbacks of the focus change, such as the
+  `FocusLost` callback of the previous view. `StackView` used to drop them.
 - Fix `Dialog::important_area` to point at the focused button, so scroll views can reach it.
 - Add `FromStr` and `Display` for `Key` and `Event` (`"ctrl+c"`, `"alt+shift+up"`, `"F5"`...), with a
   new `ParseEventError`. Mouse and unknown events do not round-trip.

@@ -28,7 +28,7 @@ fn main() {
                                     view.set_enabled(checked)
                                 });
                                 if checked {
-                                    s.focus_name("email1").unwrap();
+                                    s.focus_name("email1").unwrap().process(s);
                                 }
                             }
                         }),
