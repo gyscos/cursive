@@ -20,6 +20,8 @@
   example.
 - Add `IndexedCow::try_from_str`.
 - Fix Esc not closing an empty `MenuPopup`, such as the popup of an empty menubar subtree.
+- Termion backend: support the arrow keys with Shift, Alt or Ctrl, Ctrl+Home, Ctrl+End and F12. They
+  were reported as unknown events.
 - Mouse wheel events no longer move focus. The view under the cursor receives the
   wheel, and a parent `ScrollView` scrolls when that view does not use it. This
   stops form controls such as `Checkbox` and `EditView` from taking focus and

@@ -119,11 +119,13 @@ fn translate_key(key: TKey) -> Event {
         TKey::CtrlDown => Event::Ctrl(Key::Down),
         TKey::Home => Event::Key(Key::Home),
         TKey::End => Event::Key(Key::End),
+        TKey::CtrlHome => Event::Ctrl(Key::Home),
+        TKey::CtrlEnd => Event::Ctrl(Key::End),
         TKey::PageUp => Event::Key(Key::PageUp),
         TKey::PageDown => Event::Key(Key::PageDown),
         TKey::Delete => Event::Key(Key::Del),
         TKey::Insert => Event::Key(Key::Ins),
-        TKey::F(i) if i < 12 => Event::Key(Key::from_f(i)),
+        TKey::F(i @ 1..=12) => Event::Key(Key::from_f(i)),
         TKey::F(j) => Event::Unknown(vec![j]),
         TKey::Char('\n') => Event::Key(Key::Enter),
         TKey::Char('\t') => Event::Key(Key::Tab),
@@ -421,5 +423,18 @@ fn translates_modified_arrows() {
         assert_eq!(translate_key(shift), Event::Shift(key));
         assert_eq!(translate_key(alt), Event::Alt(key));
         assert_eq!(translate_key(ctrl), Event::Ctrl(key));
+    }
+}
+
+#[test]
+fn translates_ctrl_home_and_end() {
+    assert_eq!(translate_key(TKey::CtrlHome), Event::Ctrl(Key::Home));
+    assert_eq!(translate_key(TKey::CtrlEnd), Event::Ctrl(Key::End));
+}
+
+#[test]
+fn translates_function_keys() {
+    for i in 1..=12 {
+        assert_eq!(translate_key(TKey::F(i)), Event::Key(Key::from_f(i)));
     }
 }
