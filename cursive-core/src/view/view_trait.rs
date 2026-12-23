@@ -149,9 +149,14 @@ pub trait View: Any + AnyView + Send + Sync {
     /// When the source is unclear (for example mouse events),
     /// `Direction::none()` can be used.
     ///
-    /// Returns `Ok(_)` if the focus was taken, even if it is `Ok(EventResult::Ignored)`: the
-    /// `EventResult` is only there to return an optional callback.
-    /// Returns `Err(_)` if this view does not take focus (default implementation).
+    /// Returns `Ok(_)` if the focus was taken. The `EventResult` can include a callback, which
+    /// must be run on `&mut Cursive`. If there is no callback, return
+    /// `Ok(EventResult::consumed())`.
+    ///
+    /// Avoid `Ok(EventResult::Ignored)`: it also means that the focus was taken, but a container
+    /// that forwards it can report the event as ignored.
+    ///
+    /// Returns `Err(CannotFocus)` if this view does not take focus (default implementation).
     fn take_focus(&mut self, source: Direction) -> Result<EventResult, CannotFocus> {
         let _ = source;
 
