@@ -689,7 +689,7 @@ impl Dialog {
                             .take_focus(Direction::Abs(navigation.buttons_side))
                         {
                             self.focus = DialogFocus::Content;
-                            res
+                            EventResult::consumed().and(res)
                         } else {
                             EventResult::Ignored
                         }
@@ -698,7 +698,7 @@ impl Dialog {
                         // If we're at the first button, jump back to the content.
                         if let Ok(res) = self.content.take_focus(Direction::back()) {
                             self.focus = DialogFocus::Content;
-                            res
+                            EventResult::consumed().and(res)
                         } else {
                             EventResult::Ignored
                         }
@@ -1615,5 +1615,17 @@ mod tests {
 
         dialog.set_button_orientation(Orientation::Horizontal);
         assert!(dialog.needs_relayout());
+    }
+
+    #[test]
+    fn moving_focus_to_content_consumes_the_key() {
+        for event in [Event::Key(Key::Up), Event::Shift(Key::Tab)] {
+            let content =
+                crate::views::Canvas::new(()).with_take_focus(|_, _| Ok(EventResult::Ignored));
+            let mut dialog = Dialog::around(content).button("Ok", |_| {});
+            dialog.set_focus(DialogFocus::Button(0));
+            assert!(dialog.on_event(event).is_consumed());
+            assert_eq!(dialog.focus(), DialogFocus::Content);
+        }
     }
 }

@@ -197,7 +197,8 @@ impl FixedLayout {
             .find_map(Child::focuser(source));
 
         if let Some((i, res)) = focus_res {
-            return self.set_focus_unchecked(i).and(res);
+            let lost = self.set_focus_unchecked(i);
+            return EventResult::consumed().and(lost).and(res);
         }
 
         EventResult::Ignored
@@ -224,7 +225,8 @@ impl FixedLayout {
             .find_map(Child::focuser(source));
 
         if let Some((i, res)) = focus_res {
-            return self.set_focus_unchecked(i).and(res);
+            let lost = self.set_focus_unchecked(i);
+            return EventResult::consumed().and(lost).and(res);
         }
         EventResult::Ignored
     }
@@ -400,3 +402,23 @@ impl View for FixedLayout {
 }
 
 // TODO: blueprints?
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::views::Canvas;
+
+    #[test]
+    fn moving_focus_consumes_the_key() {
+        let view = || Canvas::new(()).with_take_focus(|_, _| Ok(EventResult::Ignored));
+        let mut layout = FixedLayout::new()
+            .child(Rect::from_size((0, 0), (1, 1)), view())
+            .child(Rect::from_size((0, 1), (1, 1)), view())
+            .child(Rect::from_size((0, 2), (1, 1)), view());
+        for key in [Key::Up, Key::Down, Key::Tab] {
+            layout.set_focus_index(1).unwrap();
+            assert!(layout.on_event(Event::Key(key)).is_consumed());
+            assert_ne!(layout.get_focus_index(), 1);
+        }
+    }
+}
