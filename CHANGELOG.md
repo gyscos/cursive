@@ -37,6 +37,8 @@
 - Fix keys moving the focus twice when `View::take_focus` returns `Ok(EventResult::Ignored)`. When
   such a view takes the focus from a key that `CircularFocus` wraps, such as Tab in a layer, that
   key no longer reaches the parent view or the global callbacks.
+- Fix `LinearLayout` not sending `Event::FocusLost` to the previous child when the focus wraps
+  around, such as with Tab on the last view of a layer.
 - `Cursive::focus` and `Cursive::focus_name` return the callbacks of the focus change, such as the
   `FocusLost` callback of the previous view. `StackView` used to drop them.
 - Fix `Dialog::important_area` to point at the focused button, so scroll views can reach it.
