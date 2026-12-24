@@ -236,8 +236,8 @@ impl LinearLayout {
 
     /// Inserts a child at the given position.
     ///
-    /// The focused child stays focused. If no child took the focus or used a key yet, the focus stays
-    /// at the same position instead.
+    /// The focused child stays focused. If no child took the focus or used a key yet, or since the
+    /// focused child was removed, the focus stays at the same position instead.
     ///
     /// # Panics
     ///
@@ -260,8 +260,8 @@ impl LinearLayout {
 
     /// Swaps two children.
     ///
-    /// The focused child stays focused. If no child took the focus or used a key yet, the focus stays
-    /// at the same position instead.
+    /// The focused child stays focused. If no child took the focus or used a key yet, or since the
+    /// focused child was removed, the focus stays at the same position instead.
     ///
     /// # Panics
     ///
@@ -297,6 +297,8 @@ impl LinearLayout {
     ///
     /// Returns `Err(ViewNotFound)` if `index >= self.len()`, or if the view at the
     /// given index does not accept focus.
+    ///
+    /// The previous child receives [`Event::FocusLost`] if this layout has the focus.
     pub fn set_focus_index(&mut self, index: usize) -> Result<EventResult, ViewNotFound> {
         self.children
             .get_mut(index)
@@ -1183,15 +1185,20 @@ mod tests {
             .child(focusable("a", &lost).fixed_size((1, 1)))
             .child(focusable("b", &lost).fixed_size((1, 1)));
         layout.layout(Vec2::new(1, 2));
-        for (y, expected) in [(0, None), (1, Some("a")), (0, Some("b"))] {
+        let click = |layout: &mut LinearLayout, y| {
             layout.on_event(Event::Mouse {
                 offset: Vec2::zero(),
                 position: Vec2::new(0, y),
                 event: MouseEvent::Press(MouseButton::Left),
             });
             assert_eq!(layout.get_focus_index(), y);
-            assert_eq!(std::mem::take(&mut *lost.lock()).first().copied(), expected);
-        }
+            std::mem::take(&mut *lost.lock())
+        };
+
+        // The first click gives the focus to the layout: no child had it.
+        assert!(click(&mut layout, 1).is_empty());
+        assert_eq!(click(&mut layout, 0), ["b"]);
+        assert_eq!(click(&mut layout, 1), ["a"]);
     }
 
     #[test]
