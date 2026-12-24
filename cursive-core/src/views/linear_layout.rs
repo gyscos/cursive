@@ -36,9 +36,9 @@ pub struct LinearLayout {
     // event that needs it, such as a key, and did not lose the focus since.
     has_focus: bool,
 
-    // Whether the child at `focus` took the focus when it was selected. If so, `focus` follows it
-    // when children move. Otherwise `focus` is only a position: the first child of a new layout,
-    // or the place of a removed child.
+    // Whether the child at `focus` took the focus or used a key. If so, `focus` follows it when
+    // children move. Otherwise `focus` is only a position: the first child of a new layout, or
+    // where the focus went when the focused child was removed.
     focus_taken: bool,
 
     // Recently computed sizes, valid while `layout_key()` is `memo_key`.
@@ -236,7 +236,8 @@ impl LinearLayout {
 
     /// Inserts a child at the given position.
     ///
-    /// If a child took the focus, it stays focused.
+    /// The focused child stays focused. If no child took the focus or used a key yet, the focus stays
+    /// at the same position instead.
     ///
     /// # Panics
     ///
@@ -259,7 +260,8 @@ impl LinearLayout {
 
     /// Swaps two children.
     ///
-    /// If a child took the focus, it stays focused.
+    /// The focused child stays focused. If no child took the focus or used a key yet, the focus stays
+    /// at the same position instead.
     ///
     /// # Panics
     ///
@@ -304,6 +306,9 @@ impl LinearLayout {
     }
 
     // Focuses a child that took the focus, and tells the previous one if this view has the focus.
+    //
+    // The previous child may not have taken the focus, if it replaced a removed one. It is still
+    // told: it was drawn as focused, and received the keys.
     fn set_focus_unchecked(&mut self, index: usize) -> EventResult {
         let result = if index != self.focus && self.has_focus {
             self.children[self.focus].view.on_event(Event::FocusLost)
@@ -806,12 +811,18 @@ impl View for LinearLayout {
     }
 
     fn on_event(&mut self, event: Event) -> EventResult {
-        match event {
-            Event::FocusLost => self.has_focus = false,
+        let needs_focus = match event {
+            Event::FocusLost => {
+                self.has_focus = false;
+                false
+            }
             // Views can receive these without the focus.
-            Event::Mouse { .. } | Event::WindowResize | Event::Refresh => (),
-            _ => self.has_focus = true,
-        }
+            Event::Mouse { .. } | Event::WindowResize | Event::Refresh => false,
+            _ => {
+                self.has_focus = true;
+                true
+            }
+        };
 
         if self.is_empty() {
             return EventResult::Ignored;
@@ -833,6 +844,9 @@ impl View for LinearLayout {
             let offset = self.orientation.make_vec(item.offset, 0);
             item.child.view.on_event(event.relativized(offset))
         };
+        if needs_focus && result.is_consumed() {
+            self.focus_taken = true;
+        }
         res.and(match result {
             EventResult::Ignored => match event {
                 Event::Shift(Key::Tab) if self.focus > 0 => {
@@ -963,7 +977,9 @@ mod tests {
         direction::Direction,
         event::{Event, EventResult, Key, MouseButton, MouseEvent},
         view::{Nameable, Resizable, Selector, View},
-        views::{Canvas, CircularFocus, DummyView, LinearLayout, Panel, TextContent, TextView},
+        views::{
+            Canvas, CircularFocus, DummyView, EditView, LinearLayout, Panel, TextContent, TextView,
+        },
     };
     use parking_lot::Mutex;
     use std::sync::Arc;
@@ -1085,6 +1101,7 @@ mod tests {
     #[test]
     fn a_child_inserted_in_place_of_the_focused_one_is_focused() {
         let lost = LostLog::default();
+        // (Without the last child: when it is removed, the focus goes to the previous one.)
         for i in 0..3 {
             let mut layout = LinearLayout::vertical()
                 .child(focusable("a", &lost))
@@ -1097,6 +1114,19 @@ mod tests {
             layout.insert_child(i, focusable("new", &lost));
             assert_eq!(layout.get_focus_index(), i);
         }
+    }
+
+    #[test]
+    fn a_child_that_uses_keys_stays_focused() {
+        // The layout never gives the focus to this child: it is added after `take_focus`.
+        let mut layout = LinearLayout::vertical();
+        layout.take_focus(Direction::none()).unwrap_err();
+        layout.add_child(EditView::new());
+        layout.on_event(Event::Char('x'));
+        layout.insert_child(0, EditView::new());
+        assert_eq!(layout.get_focus_index(), 1);
+        layout.swap_children(0, 1);
+        assert_eq!(layout.get_focus_index(), 0);
     }
 
     #[test]
