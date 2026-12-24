@@ -39,8 +39,9 @@
   key no longer reaches the parent view or the global callbacks.
 - Fix `LinearLayout` not sending `Event::FocusLost` to the previous child when the focus wraps
   around, such as with Tab on the last view of a layer.
-- `LinearLayout` no longer sends `Event::FocusLost` to a child when the layout does not have the
-  focus, for example when `set_focus_index` is called while the focus is in another view.
+- `LinearLayout` only sends `Event::FocusLost` to a child that took the focus. A child that replaces
+  the focused one now takes the focus during the next layout, so callbacks such as
+  `FocusTracker::on_focus` run for it.
 - Fix `LinearLayout::insert_child` and `swap_children` moving the focus to another view, when a child
   is inserted before the focused one or when the focused one is swapped.
 - `Cursive::focus` and `Cursive::focus_name` return the callbacks of the focus change, such as the
