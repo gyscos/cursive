@@ -237,8 +237,7 @@ impl LinearLayout {
     ///
     /// Panics if `i > self.len()`.
     pub fn insert_child<V: IntoBoxedView + 'static>(&mut self, i: usize, view: V) {
-        // Until the focus is given or moved, it is meant for the first child, whichever it is.
-        let focus_is_set = self.child_has_focus || self.focus > 0;
+        let follow_focus = self.focus_is_set();
 
         self.children.insert(
             i,
@@ -249,15 +248,28 @@ impl LinearLayout {
                 _weight: 0,
             },
         );
-        if focus_is_set && i <= self.focus {
+        if follow_focus && i <= self.focus {
             self.focus += 1;
         }
         self.invalidate();
     }
 
     /// Swaps two children.
+    ///
+    /// If a view is focused, it stays focused.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `i >= self.len()` or `j >= self.len()`.
     pub fn swap_children(&mut self, i: usize, j: usize) {
         self.children.swap(i, j);
+        if self.focus_is_set() {
+            if self.focus == i {
+                self.focus = j;
+            } else if self.focus == j {
+                self.focus = i;
+            }
+        }
         // No need to invalidate, total size should be the same.
     }
 
@@ -286,6 +298,13 @@ impl LinearLayout {
             .and_then(|child| child.view.take_focus(direction::Direction::none()).ok())
             .map(|res| res.and(self.set_focus_unchecked(index)))
             .ok_or(ViewNotFound)
+    }
+
+    // Whether `focus` designates a specific view, that it must follow when children move.
+    //
+    // Until the focus is given or moved, it is meant for the first child, whichever it is.
+    fn focus_is_set(&self) -> bool {
+        self.child_has_focus || self.focus > 0
     }
 
     // Changes the focused child, and tells the previous one if it had the focus.
@@ -1140,6 +1159,27 @@ mod tests {
         assert_eq!(*lost.lock(), ["a"]);
         layout.insert_child(1, focusable("before", &lost));
         assert_eq!(layout.get_focus_index(), 2);
+    }
+
+    #[test]
+    fn swapping_children_keeps_the_same_view_focused() {
+        let lost = LostLog::default();
+        let mut layout = LinearLayout::vertical()
+            .child(focusable("a", &lost))
+            .child(focusable("b", &lost))
+            .child(focusable("c", &lost));
+
+        // The focus is not set yet: it is for the first child.
+        layout.swap_children(0, 1);
+        assert_eq!(layout.get_focus_index(), 0);
+
+        layout.take_focus(Direction::none()).unwrap();
+        for (i, j, focus) in [(0, 2, 2), (0, 1, 2), (1, 2, 1), (1, 1, 1)] {
+            layout.swap_children(i, j);
+            assert_eq!(layout.get_focus_index(), focus);
+        }
+        layout.on_event(Event::FocusLost);
+        assert_eq!(*lost.lock(), ["b"]);
     }
 
     #[test]
