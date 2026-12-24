@@ -39,6 +39,10 @@
   key no longer reaches the parent view or the global callbacks.
 - Fix `LinearLayout` not sending `Event::FocusLost` to the previous child when the focus wraps
   around, such as with Tab on the last view of a layer.
+- `LinearLayout` no longer sends `Event::FocusLost` to a child that does not have the focus, for
+  example when `set_focus_index` is called while the focus is in another view.
+- Fix `LinearLayout::insert_child` moving the focus to another view when the new child is inserted
+  before the focused one.
 - `Cursive::focus` and `Cursive::focus_name` return the callbacks of the focus change, such as the
   `FocusLost` callback of the previous view. `StackView` used to drop them.
 - Fix `Dialog::important_area` to point at the focused button, so scroll views can reach it.

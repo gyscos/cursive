@@ -231,10 +231,15 @@ impl LinearLayout {
 
     /// Inserts a child at the given position.
     ///
+    /// If a view is focused, it stays focused.
+    ///
     /// # Panics
     ///
     /// Panics if `i > self.len()`.
     pub fn insert_child<V: IntoBoxedView + 'static>(&mut self, i: usize, view: V) {
+        // Until the focus is given or moved, it is meant for the first child, whichever it is.
+        let focus_is_set = self.child_has_focus || self.focus > 0;
+
         self.children.insert(
             i,
             Child {
@@ -244,6 +249,9 @@ impl LinearLayout {
                 _weight: 0,
             },
         );
+        if focus_is_set && i <= self.focus {
+            self.focus += 1;
+        }
         self.invalidate();
     }
 
@@ -280,14 +288,15 @@ impl LinearLayout {
             .ok_or(ViewNotFound)
     }
 
+    // Changes the focused child, and tells the previous one if it had the focus.
     fn set_focus_unchecked(&mut self, index: usize) -> EventResult {
-        if index != self.focus {
-            let result = self.children[self.focus].view.on_event(Event::FocusLost);
-            self.focus = index;
-            result
+        let result = if index != self.focus && self.child_has_focus {
+            self.children[self.focus].view.on_event(Event::FocusLost)
         } else {
-            EventResult::Consumed(None)
-        }
+            EventResult::consumed()
+        };
+        self.focus = index;
+        result
     }
 
     // Invalidate the view, to request a layout next time
@@ -497,11 +506,13 @@ impl LinearLayout {
 
             let position = position.checked_sub(offset)?;
             let hit = self.child_at(position)?;
-            return self.children[hit.index]
+            let res = self.children[hit.index]
                 .view
                 .take_focus(direction::Direction::none())
-                .ok()
-                .map(|res| res.and(self.set_focus_unchecked(hit.index)));
+                .ok()?;
+            let res = res.and(self.set_focus_unchecked(hit.index));
+            self.child_has_focus = true;
+            return Some(res);
         }
         None
     }
@@ -769,14 +780,8 @@ impl View for LinearLayout {
             .find_map(|p| try_focus(p, source));
 
         if let Some((next_focus, res)) = focus_res {
-            // The focus can come back while we have it, for example from `CircularFocus`.
-            // Otherwise the focused child already lost the focus, or never had it.
-            let res = if self.child_has_focus {
-                res.and(self.set_focus_unchecked(next_focus))
-            } else {
-                self.focus = next_focus;
-                res
-            };
+            // We can already have the focus here, for example with `CircularFocus`.
+            let res = res.and(self.set_focus_unchecked(next_focus));
             self.child_has_focus = true;
             Ok(res)
         } else {
@@ -785,15 +790,15 @@ impl View for LinearLayout {
     }
 
     fn on_event(&mut self, event: Event) -> EventResult {
+        if self.is_empty() {
+            return EventResult::Ignored;
+        }
+
         match event {
             Event::FocusLost => self.child_has_focus = false,
             // Views can receive these without the focus.
             Event::Mouse { .. } | Event::WindowResize | Event::Refresh => (),
             _ => self.child_has_focus = true,
-        }
-
-        if self.is_empty() {
-            return EventResult::Ignored;
         }
 
         // Wheel events follow the pointer and do not change which child is focused.
@@ -857,8 +862,9 @@ impl View for LinearLayout {
     fn focus_view(&mut self, selector: &Selector) -> Result<EventResult, ViewNotFound> {
         for (i, child) in self.children.iter_mut().enumerate() {
             if let Ok(res) = child.view.focus_view(selector) {
+                let res = res.and(self.set_focus_unchecked(i));
                 self.child_has_focus = true;
-                return Ok(res.and(self.set_focus_unchecked(i)));
+                return Ok(res);
             }
         }
 
@@ -1073,6 +1079,80 @@ mod tests {
         lost.lock().clear();
         layout.take_focus(Direction::front()).unwrap();
         assert_eq!(*lost.lock(), ["b"]);
+    }
+
+    #[test]
+    fn moving_the_focus_without_having_it_does_not_notify_children() {
+        let lost = LostLog::default();
+        let moves: [fn(&mut LinearLayout); 2] = [
+            |layout| {
+                layout.set_focus_index(1).unwrap();
+            },
+            |layout| {
+                layout.focus_view(&Selector::Name("b")).unwrap();
+            },
+        ];
+        for move_focus in moves {
+            let mut layout = LinearLayout::vertical()
+                .child(focusable("a", &lost))
+                .child(focusable("b", &lost).with_name("b"));
+            layout.take_focus(Direction::none()).unwrap();
+            layout.on_event(Event::FocusLost);
+            assert_eq!(std::mem::take(&mut *lost.lock()), ["a"]);
+
+            move_focus(&mut layout);
+            assert_eq!(layout.get_focus_index(), 1);
+            assert!(lost.lock().is_empty());
+        }
+    }
+
+    #[test]
+    fn clicking_another_child_notifies_the_previous_one() {
+        let lost = LostLog::default();
+        let mut layout = LinearLayout::vertical()
+            .child(focusable("a", &lost).fixed_size((1, 1)))
+            .child(focusable("b", &lost).fixed_size((1, 1)));
+        layout.layout(Vec2::new(1, 2));
+        for (y, expected) in [(0, None), (1, Some("a")), (0, Some("b"))] {
+            layout.on_event(Event::Mouse {
+                offset: Vec2::zero(),
+                position: Vec2::new(0, y),
+                event: MouseEvent::Press(MouseButton::Left),
+            });
+            assert_eq!(layout.get_focus_index(), y);
+            assert_eq!(std::mem::take(&mut *lost.lock()).first().copied(), expected);
+        }
+    }
+
+    #[test]
+    fn inserting_a_child_keeps_the_same_view_focused() {
+        let lost = LostLog::default();
+        let mut layout = LinearLayout::vertical().child(focusable("a", &lost));
+        layout.take_focus(Direction::none()).unwrap();
+
+        layout.insert_child(0, focusable("before", &lost));
+        assert_eq!(layout.get_focus_index(), 1);
+        layout.insert_child(2, focusable("after", &lost));
+        assert_eq!(layout.get_focus_index(), 1);
+
+        // The layout remembers the focused view when it loses the focus.
+        layout.on_event(Event::FocusLost);
+        assert_eq!(*lost.lock(), ["a"]);
+        layout.insert_child(1, focusable("before", &lost));
+        assert_eq!(layout.get_focus_index(), 2);
+    }
+
+    #[test]
+    fn inserting_a_first_child_before_having_the_focus_focuses_it() {
+        let lost = LostLog::default();
+        let mut layout = LinearLayout::vertical();
+        // An empty layout ignores keys, and does not have the focus.
+        layout.on_event(Event::Key(Key::Tab));
+        layout.insert_child(0, focusable("second", &lost));
+        layout.insert_child(0, focusable("first", &lost));
+        layout.take_focus(Direction::none()).unwrap();
+        assert_eq!(layout.get_focus_index(), 0);
+        assert!(lost.lock().is_empty());
     }
 
     #[test]
