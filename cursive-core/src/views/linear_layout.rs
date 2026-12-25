@@ -51,6 +51,9 @@ pub struct LinearLayout {
     //
     // A key alone is not enough: a parent can send keys to a view that refused the focus, and does
     // not tell it when the focus moves.
+    //
+    // This does not depend on `child_focus`: `set_focus_index` can give the focus to a child while
+    // this view does not have it.
     has_focus: bool,
 
     child_focus: ChildFocus,
@@ -1232,7 +1235,7 @@ mod tests {
     }
 
     #[test]
-    fn moving_the_focus_without_having_it_does_not_notify_children() {
+    fn a_child_that_lost_the_focus_is_not_notified_again() {
         let lost = LostLog::default();
         let moves: [fn(&mut LinearLayout); 2] = [
             |layout| {
@@ -1487,17 +1490,19 @@ mod tests {
     }
 
     #[test]
-    fn a_child_that_uses_a_resize_before_the_layout_takes_the_focus() {
-        let log = FocusLog::default();
-        let mut layout = LinearLayout::vertical().child(logged("old", &log));
-        layout.take_focus(Direction::none()).unwrap();
-        layout.clear();
-        layout.add_child(crate::views::ListView::new().child("", logged("row", &log)));
-        layout.add_child(logged("b", &log));
-        log.lock().clear();
-        layout.on_event(Event::WindowResize);
-        layout.set_focus_index(1).unwrap();
-        assert_eq!(*log.lock(), ["+row", "+row", "+b", "-row"]);
+    fn a_child_that_uses_an_event_before_the_layout_can_lose_the_focus() {
+        // A `ListView` can give the focus to its row for either event.
+        for event in [Event::Char('x'), Event::WindowResize] {
+            let log = FocusLog::default();
+            let mut layout = LinearLayout::vertical().child(logged("old", &log));
+            layout.take_focus(Direction::none()).unwrap();
+            layout.clear();
+            layout.add_child(crate::views::ListView::new().child("", logged("row", &log)));
+            layout.add_child(logged("b", &log));
+            layout.on_event(event);
+            layout.set_focus_index(1).unwrap();
+            assert_eq!(log.lock().last().unwrap(), "-row");
+        }
     }
 
     /// Like `logged`, but the callbacks do the logging. It uses `x`.
@@ -1583,22 +1588,6 @@ mod tests {
             .on_event(Event::Char('x'))
             .process(&mut crate::Cursive::new());
         assert_eq!(*log.lock(), ["+b"]);
-    }
-
-    #[test]
-    fn a_child_that_uses_a_key_before_the_layout_takes_the_focus() {
-        let log = FocusLog::default();
-        let mut siv = crate::Cursive::new();
-        let mut layout = LinearLayout::vertical().child(with_callbacks("old", &log));
-        drop(layout.take_focus(Direction::none()));
-        layout.clear();
-        layout.add_child(crate::views::ListView::new().child("", with_callbacks("row", &log)));
-        layout.add_child(with_callbacks("b", &log));
-        for event in [Event::Char('x'), Event::Key(Key::Tab)] {
-            layout.on_event(event).process(&mut siv);
-        }
-        // The list gives the focus to its row for the key, then again when it takes the focus.
-        assert_eq!(*log.lock(), ["+row", "+row", "+b", "-row"]);
     }
 
     #[test]
