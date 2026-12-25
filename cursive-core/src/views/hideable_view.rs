@@ -1,6 +1,6 @@
 use crate::Vec2;
 use crate::With;
-use crate::event::AnyCb;
+use crate::event::{AnyCb, Event, EventResult};
 use crate::view::{Selector, View, ViewWrapper};
 
 /// Wrapper around another view that can be hidden at will.
@@ -8,7 +8,8 @@ use crate::view::{Selector, View, ViewWrapper};
 /// By default, it simply forwards all calls to the inner view.
 ///
 /// When hidden (with `HideableView::hide()`), it will appear as a zero-sized
-/// invisible view, will not take focus and will not accept input.
+/// invisible view, will not take focus and will not accept input. If it had the focus, it still
+/// receives [`Event::FocusLost`].
 ///
 /// It can be made visible again with `HideableView::unhide()`.
 pub struct HideableView<V> {
@@ -97,6 +98,15 @@ impl<V: View> ViewWrapper for HideableView<V> {
             Some(f(&mut self.view))
         } else {
             None
+        }
+    }
+
+    fn wrap_on_event(&mut self, event: Event) -> EventResult {
+        // The view may have taken the focus before it was hidden.
+        if self.visible || event == Event::FocusLost {
+            self.view.on_event(event)
+        } else {
+            EventResult::Ignored
         }
     }
 

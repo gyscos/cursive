@@ -8,25 +8,12 @@ use crate::{
         fresh_layout_key,
         layout_pass::{current_pass, in_layout_pass},
     },
+    views::child_focus::{ChildFocus, needs_focus},
 };
 use log::debug;
 use parking_lot::Mutex;
 use std::cmp::min;
 use std::ops::Deref;
-
-// What the child at the focus position knows about the focus.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ChildFocus {
-    // Nothing: `focus` is only a position. This is the first child of a new layout, or where the
-    // focus went when the focused child was removed.
-    Unset,
-    // It lost the focus, or it used a key without taking the focus. `focus` follows it when
-    // children move.
-    Remembered,
-    // It took the focus, and did not receive `FocusLost` since. `focus` follows it when children
-    // move.
-    Held,
-}
 
 /// Arranges its children linearly according to its orientation.
 ///
@@ -46,21 +33,9 @@ pub struct LinearLayout {
     orientation: direction::Orientation,
     focus: usize,
 
-    // Whether this view has the focus: it took the focus, or a child took it for a key or a
-    // click, and it did not receive `FocusLost` since.
-    //
-    // A key alone is not enough: a parent can send keys to a view that refused the focus, and does
-    // not tell it when the focus moves.
-    //
-    // This does not depend on `child_focus`: `set_focus_index` can give the focus to a child while
-    // this view does not have it.
-    has_focus: bool,
-
+    // While `focus` does not follow the child, it is only a position: the first child of a new
+    // layout, or where the focus went when the focused child was removed.
     child_focus: ChildFocus,
-
-    // The result of giving the focus to the current child outside of an event, such as during
-    // `layout`. It waits for a result that can carry it.
-    pending: EventResult,
 
     // Recently computed sizes, valid while `layout_key()` is `memo_key`.
     //
@@ -207,9 +182,7 @@ impl LinearLayout {
             children: Vec::new(),
             orientation,
             focus: 0,
-            has_focus: false,
-            child_focus: ChildFocus::Unset,
-            pending: EventResult::Ignored,
+            child_focus: ChildFocus::new(),
             memo: Vec::new(),
             memo_key: 0,
             memo_pass: None,
@@ -274,7 +247,7 @@ impl LinearLayout {
                 _weight: 0,
             },
         );
-        if i < self.focus || (i == self.focus && self.child_focus != ChildFocus::Unset) {
+        if i < self.focus || (i == self.focus && self.child_focus.follows_child()) {
             self.focus += 1;
         }
         self.invalidate();
@@ -290,7 +263,7 @@ impl LinearLayout {
     /// Panics if `i >= self.len()` or `j >= self.len()`.
     pub fn swap_children(&mut self, i: usize, j: usize) {
         self.children.swap(i, j);
-        if self.child_focus != ChildFocus::Unset {
+        if self.child_focus.follows_child() {
             if self.focus == i {
                 self.focus = j;
             } else if self.focus == j {
@@ -331,52 +304,14 @@ impl LinearLayout {
 
     // Focuses a child that took the focus, and tells the previous one if it had taken it.
     //
-    // `taken` is the result of taking the focus. The callbacks that are waiting are older, so they
-    // run first.
+    // `taken` is the result of taking the focus.
     fn set_focus_unchecked(&mut self, index: usize, taken: EventResult) -> EventResult {
-        let pending = self.take_pending();
-        let lost = if index != self.focus {
-            self.unfocus_child()
-        } else {
-            EventResult::Ignored
-        };
-        self.focus = index;
-        self.child_focus = ChildFocus::Held;
-        EventResult::consumed().and(pending).and(taken).and(lost)
-    }
-
-    // Tells the focused child that it loses the focus, if it had taken it.
-    fn unfocus_child(&mut self) -> EventResult {
-        if self.child_focus != ChildFocus::Held {
-            return EventResult::Ignored;
+        if index == self.focus {
+            return self.child_focus.child_took(taken);
         }
-        self.child_focus = ChildFocus::Remembered;
-        self.children[self.focus].view.on_event(Event::FocusLost)
-    }
-
-    // Forgets the focused child, which was removed. Its waiting callbacks are not relevant anymore.
-    fn forget_child(&mut self) {
-        self.child_focus = ChildFocus::Unset;
-        self.pending = EventResult::Ignored;
-    }
-
-    fn take_pending(&mut self) -> EventResult {
-        std::mem::replace(&mut self.pending, EventResult::Ignored)
-    }
-
-    // Gives the focus to the child at the focus position, if it did not take it yet. This happens
-    // when it replaced the focused child.
-    fn settle_focus(&mut self) -> EventResult {
-        if self.child_focus == ChildFocus::Held {
-            return EventResult::Ignored;
-        }
-        self.children
-            .get_mut(self.focus)
-            .and_then(|child| child.view.take_focus(direction::Direction::none()).ok())
-            .map_or(EventResult::Ignored, |taken| {
-                self.child_focus = ChildFocus::Held;
-                taken
-            })
+        let previous = std::mem::replace(&mut self.focus, index);
+        self.child_focus
+            .move_child(&mut *self.children[previous].view, taken)
     }
 
     // Invalidate the view, to request a layout next time
@@ -427,7 +362,7 @@ impl LinearLayout {
         self.invalidate();
         self.children.clear();
         self.focus = 0;
-        self.forget_child();
+        self.child_focus.forget_child();
     }
 
     /// Removes a child.
@@ -439,7 +374,7 @@ impl LinearLayout {
             self.invalidate();
 
             if i == self.focus {
-                self.forget_child();
+                self.child_focus.forget_child();
             }
 
             // Keep the same view focused.
@@ -589,7 +524,7 @@ impl LinearLayout {
                 .take_focus(direction::Direction::none())
                 .ok()?;
             let res = self.set_focus_unchecked(hit.index, res);
-            self.has_focus = true;
+            self.child_focus.container_took();
             return Some(res);
         }
         None
@@ -617,17 +552,9 @@ impl LinearLayout {
                 ChildIterator::new(self.children.iter_mut(), self.orientation, usize::MAX);
             let item = iterator.nth(self.focus).unwrap();
             let offset = self.orientation.make_vec(item.offset, 0);
-            item.child.view.on_event(event.relativized(offset))
-        };
-        // The child may have focused one of its own children to use the event. It must take the
-        // focus to receive `FocusLost` later, even if the focus moves before the next layout.
-        let result = if result.is_consumed() && (needs_focus || self.has_focus) {
-            if self.child_focus == ChildFocus::Unset {
-                self.child_focus = ChildFocus::Remembered;
-            }
-            result.and(self.settle_focus())
-        } else {
-            result
+            let result = item.child.view.on_event(event.relativized(offset));
+            self.child_focus
+                .after_child_event(&mut *item.child.view, result, needs_focus)
         };
         res.and(match result {
             EventResult::Ignored => match event {
@@ -874,9 +801,8 @@ impl View for LinearLayout {
         in_layout_pass(|| self.layout_in_pass(size));
 
         // Some views only know if they can take the focus after their own layout.
-        if self.has_focus {
-            let taken = self.settle_focus();
-            self.pending = self.take_pending().and(taken);
+        if let Some(child) = self.children.get_mut(self.focus) {
+            self.child_focus.after_layout(&mut *child.view);
         }
     }
 
@@ -936,7 +862,7 @@ impl View for LinearLayout {
         if let Some((next_focus, res)) = focus_res {
             // We can already have the focus here, for example with `CircularFocus`.
             let res = self.set_focus_unchecked(next_focus, res);
-            self.has_focus = true;
+            self.child_focus.container_took();
             Ok(res)
         } else {
             Err(CannotFocus)
@@ -945,24 +871,14 @@ impl View for LinearLayout {
 
     fn on_event(&mut self, event: Event) -> EventResult {
         if event == Event::FocusLost {
-            self.has_focus = false;
-            return self.take_pending().and(self.unfocus_child());
+            let child = self.children.get_mut(self.focus);
+            return self
+                .child_focus
+                .container_lost(child.map(|child| &mut *child.view));
         }
-        let needs_focus = match &event {
-            Event::Mouse { event, .. } => event.grabs_focus(),
-            Event::WindowResize | Event::Refresh => false,
-            _ => true,
-        };
+        let needs_focus = needs_focus(&event);
         let result = self.handle_event(event, needs_focus);
-        if !result.is_consumed() {
-            // The callbacks keep waiting: with them, the event would be reported as consumed, and
-            // the parent could not use it.
-            return result;
-        }
-        if needs_focus && self.child_focus == ChildFocus::Held {
-            self.has_focus = true;
-        }
-        self.take_pending().and(result)
+        self.child_focus.after_event(result, needs_focus)
     }
 
     fn call_on_any(&mut self, selector: &Selector, callback: AnyCb) {
@@ -975,7 +891,7 @@ impl View for LinearLayout {
         for (i, child) in self.children.iter_mut().enumerate() {
             if let Ok(res) = child.view.focus_view(selector) {
                 let res = self.set_focus_unchecked(i, res);
-                self.has_focus = true;
+                self.child_focus.container_took();
                 return Ok(res);
             }
         }
@@ -1059,6 +975,7 @@ mod tests {
         direction::Direction,
         event::{Event, EventResult, Key, MouseButton, MouseEvent},
         view::{Nameable, Resizable, Selector, View},
+        views::focus_tests::{FocusLog, logged},
         views::{
             Canvas, CircularFocus, DummyView, EditView, LinearLayout, Panel, TextContent, TextView,
         },
@@ -1257,29 +1174,6 @@ mod tests {
             assert_eq!(layout.get_focus_index(), 1);
             assert!(lost.lock().is_empty());
         }
-    }
-
-    type FocusLog = Arc<Mutex<Vec<String>>>;
-
-    /// A view that logs `+name` when it takes the focus, and `-name` when it loses it. It uses `x`.
-    fn logged(name: impl Into<String>, log: &FocusLog) -> Canvas<()> {
-        let name = name.into();
-        let taken = (format!("+{name}"), log.clone());
-        let lost = (format!("-{name}"), log.clone());
-        Canvas::new(())
-            .with_required_size(|_, _| Vec2::new(1, 1))
-            .with_take_focus(move |_, _| {
-                taken.1.lock().push(taken.0.clone());
-                Ok(EventResult::consumed())
-            })
-            .with_on_event(move |_, event| match event {
-                Event::FocusLost => {
-                    lost.1.lock().push(lost.0.clone());
-                    EventResult::Ignored
-                }
-                Event::Char('x') => EventResult::consumed(),
-                _ => EventResult::Ignored,
-            })
     }
 
     #[test]

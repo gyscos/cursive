@@ -4,7 +4,8 @@ use crate::view::{View, ViewWrapper};
 
 /// Wrapper around another view that can be enabled/disabled at will.
 ///
-/// When disabled, all child views will be disabled and will stop receiving events.
+/// When disabled, all child views will be disabled and will stop receiving events, except
+/// [`Event::FocusLost`].
 ///
 /// # Examples
 ///
@@ -53,7 +54,8 @@ impl<V: View> ViewWrapper for EnableableView<V> {
     wrap_impl!(self.view: V; same_size);
 
     fn wrap_on_event(&mut self, event: Event) -> EventResult {
-        if self.enabled {
+        // The view may have taken the focus before it was disabled.
+        if self.enabled || event == Event::FocusLost {
             self.view.on_event(event)
         } else {
             EventResult::Ignored

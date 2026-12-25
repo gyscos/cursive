@@ -67,6 +67,7 @@ mod button;
 mod canvas;
 mod chart;
 mod checkbox;
+mod child_focus;
 mod circular_focus;
 mod debug_view;
 mod dialog;
@@ -161,6 +162,8 @@ pub use self::{
     value_range::{Bounds, ValueRange},
 };
 
+#[cfg(test)]
+mod focus_tests;
 #[cfg(test)]
 mod glyph_tests;
 #[cfg(test)]

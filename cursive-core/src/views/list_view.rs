@@ -81,6 +81,9 @@ pub struct ListView {
     // Whether the child at `focus` actually has focus.
     focus_state: FocusState,
 
+    // Whether the child at `focus` took the focus, and did not receive `FocusLost` since.
+    child_has_focus: bool,
+
     // Set when a scan found no focusable child, so events don't repeat it.
     //
     // Cleared whenever the children may have changed.
@@ -101,6 +104,7 @@ impl ListView {
             children_heights: Vec::new(),
             focus: 0,
             focus_state: FocusState::Unset,
+            child_has_focus: false,
             scan_failed: false,
             on_select: None,
         }
@@ -238,6 +242,7 @@ impl ListView {
         self.children_heights.clear();
         self.focus = 0;
         self.focus_state = FocusState::Unset;
+        self.child_has_focus = false;
         self.scan_failed = false;
     }
 
@@ -347,7 +352,11 @@ impl ListView {
         }
     }
 
+    // Tells the focused child that it loses the focus, if it had taken it.
     fn unfocus_child(&mut self) -> EventResult {
+        if !std::mem::replace(&mut self.child_has_focus, false) {
+            return EventResult::Ignored;
+        }
         self.children
             .get_mut(self.focus)
             .and_then(ListChild::view)
@@ -358,18 +367,20 @@ impl ListView {
     // Move focus to the given index, regardless of whether that child accepts focus.
     fn set_focus_unchecked(&mut self, index: usize) -> EventResult {
         let res = if index != self.focus && self.focus_state == FocusState::Settled {
-            self.unfocus_child()
+            EventResult::consumed().and(self.unfocus_child())
         } else {
-            EventResult::Consumed(None)
+            EventResult::consumed()
         };
         self.focus = index;
         self.focus_state = FocusState::Settled;
+        self.child_has_focus = true;
         self.scan_failed = false;
         res
     }
 
     // The focused child is gone: the next focus acquisition is a selection change.
     fn lose_focus(&mut self) {
+        self.child_has_focus = false;
         if matches!(
             self.focus_state,
             FocusState::Settled | FocusState::Unchecked
@@ -680,6 +691,7 @@ impl View for ListView {
                 FocusState::Unchecked => self.focus_state = FocusState::Settled,
                 FocusState::Unset | FocusState::Lost => return EventResult::Ignored,
             }
+            return self.unfocus_child();
         }
         let res = self
             .check_focus_grab(&event)
