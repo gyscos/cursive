@@ -46,8 +46,11 @@ pub struct LinearLayout {
     orientation: direction::Orientation,
     focus: usize,
 
-    // Whether this view has the focus, as far as it knows: it was given the focus or received an
-    // event that needs it, such as a key, and did not lose the focus since.
+    // Whether this view has the focus: it took the focus, or a child took it for a key, and it did
+    // not receive `FocusLost` since.
+    //
+    // A key alone is not enough: a parent can send keys to a view that refused the focus, and does
+    // not tell it when the focus moves.
     has_focus: bool,
 
     child_focus: ChildFocus,
@@ -358,18 +361,19 @@ impl LinearLayout {
         std::mem::replace(&mut self.pending, EventResult::Ignored)
     }
 
-    // Gives the focus to the child at the focus position, if this view has the focus but the child
-    // does not. This happens when it replaced the focused child.
-    fn settle_focus(&mut self) {
-        if !self.has_focus || self.child_focus == ChildFocus::Held {
-            return;
+    // Gives the focus to the child at the focus position, if it did not take it yet. This happens
+    // when it replaced the focused child.
+    fn settle_focus(&mut self) -> EventResult {
+        if self.child_focus == ChildFocus::Held {
+            return EventResult::Ignored;
         }
-        if let Some(child) = self.children.get_mut(self.focus)
-            && let Ok(result) = child.view.take_focus(direction::Direction::none())
-        {
-            self.child_focus = ChildFocus::Held;
-            self.pending = result;
-        }
+        self.children
+            .get_mut(self.focus)
+            .and_then(|child| child.view.take_focus(direction::Direction::none()).ok())
+            .map_or(EventResult::Ignored, |taken| {
+                self.child_focus = ChildFocus::Held;
+                taken
+            })
     }
 
     // Invalidate the view, to request a layout next time
@@ -589,16 +593,9 @@ impl LinearLayout {
     }
 
     // Handles any event except `FocusLost`.
-    fn handle_event(&mut self, event: Event) -> EventResult {
-        let needs_focus = match event {
-            // Views can receive these without the focus.
-            Event::Mouse { .. } | Event::WindowResize | Event::Refresh => false,
-            _ => {
-                self.has_focus = true;
-                true
-            }
-        };
-
+    //
+    // `needs_focus` is whether views only receive this event with the focus, such as a key.
+    fn handle_event(&mut self, event: Event, needs_focus: bool) -> EventResult {
         if self.is_empty() {
             return EventResult::Ignored;
         }
@@ -619,12 +616,16 @@ impl LinearLayout {
             let offset = self.orientation.make_vec(item.offset, 0);
             item.child.view.on_event(event.relativized(offset))
         };
-        if needs_focus && result.is_consumed() && self.child_focus != ChildFocus::Held {
-            self.child_focus = ChildFocus::Remembered;
-            // The child may have focused one of its own children to use the key. It must take the
-            // focus to receive `FocusLost` later, even if the focus moves before the next layout.
-            self.settle_focus();
-        }
+        // The child may have focused one of its own children to use the event. It must take the
+        // focus to receive `FocusLost` later, even if the focus moves before the next layout.
+        let result = if result.is_consumed() && (needs_focus || self.has_focus) {
+            if self.child_focus == ChildFocus::Unset {
+                self.child_focus = ChildFocus::Remembered;
+            }
+            result.and(self.settle_focus())
+        } else {
+            result
+        };
         res.and(match result {
             EventResult::Ignored => match event {
                 Event::Shift(Key::Tab) if self.focus > 0 => {
@@ -870,7 +871,10 @@ impl View for LinearLayout {
         in_layout_pass(|| self.layout_in_pass(size));
 
         // Some views only know if they can take the focus after their own layout.
-        self.settle_focus();
+        if self.has_focus {
+            let taken = self.settle_focus();
+            self.pending = self.take_pending().and(taken);
+        }
     }
 
     fn layout_key(&self) -> u64 {
@@ -941,11 +945,18 @@ impl View for LinearLayout {
             self.has_focus = false;
             return self.take_pending().and(self.unfocus_child());
         }
-        let result = self.handle_event(event);
+        let needs_focus = !matches!(
+            event,
+            Event::Mouse { .. } | Event::WindowResize | Event::Refresh
+        );
+        let result = self.handle_event(event, needs_focus);
         if !result.is_consumed() {
             // The callbacks keep waiting: with them, the event would be reported as consumed, and
             // the parent could not use it.
             return result;
+        }
+        if needs_focus && self.child_focus == ChildFocus::Held {
+            self.has_focus = true;
         }
         self.take_pending().and(result)
     }
@@ -1246,7 +1257,7 @@ mod tests {
 
     type FocusLog = Arc<Mutex<Vec<String>>>;
 
-    /// A view that logs `+name` when it takes the focus, and `-name` when it loses it.
+    /// A view that logs `+name` when it takes the focus, and `-name` when it loses it. It uses `x`.
     fn logged(name: impl Into<String>, log: &FocusLog) -> Canvas<()> {
         let name = name.into();
         let taken = (format!("+{name}"), log.clone());
@@ -1257,11 +1268,13 @@ mod tests {
                 taken.1.lock().push(taken.0.clone());
                 Ok(EventResult::consumed())
             })
-            .with_on_event(move |_, event| {
-                if event == Event::FocusLost {
+            .with_on_event(move |_, event| match event {
+                Event::FocusLost => {
                     lost.1.lock().push(lost.0.clone());
+                    EventResult::Ignored
                 }
-                EventResult::Ignored
+                Event::Char('x') => EventResult::consumed(),
+                _ => EventResult::Ignored,
             })
     }
 
@@ -1308,6 +1321,7 @@ mod tests {
             },
             |layout, _| layout.layout(Vec2::new(1, 5)),
         ];
+        const REMOVE: usize = 6;
         const LEN: u32 = 4;
 
         for sequence in 0..OPS.len().pow(LEN) {
@@ -1337,10 +1351,112 @@ mod tests {
             }
             // Only a removed view can miss its `FocusLost`.
             let removed = (0..LEN)
-                .filter(|&i| sequence / OPS.len().pow(i) % OPS.len() == 6)
+                .filter(|&i| sequence / OPS.len().pow(i) % OPS.len() == REMOVE)
                 .count();
             assert!(open.len() <= removed, "{open:?} did not lose the focus");
         }
+    }
+
+    #[test]
+    fn nested_focus_events_match_for_any_sequence() {
+        fn key(outer: &mut LinearLayout, event: Event) {
+            drop(outer.on_event(event));
+        }
+        fn replace(outer: &mut LinearLayout, view: Canvas<()>) {
+            let inner = outer.get_child_mut(0).unwrap();
+            let inner = inner.downcast_mut::<LinearLayout>().unwrap();
+            inner.clear();
+            inner.add_child(view);
+        }
+        const FOCUS_LOST: usize = 0;
+        const LAYOUT: usize = 1;
+        const REPLACE: usize = 2;
+        const REFUSE: usize = 3;
+        const OPS: [fn(&mut LinearLayout, Canvas<()>); 9] = [
+            |outer, _| key(outer, Event::FocusLost),
+            |outer, _| outer.layout(Vec2::new(1, 5)),
+            replace,
+            |outer, view| {
+                replace(
+                    outer,
+                    view.with_take_focus(|_, _| Err(crate::view::CannotFocus)),
+                )
+            },
+            |outer, _| key(outer, Event::Key(Key::Tab)),
+            |outer, _| key(outer, Event::Shift(Key::Tab)),
+            |outer, _| key(outer, Event::Char('q')),
+            |outer, _| key(outer, Event::Char('x')),
+            |outer, _| drop(outer.take_focus(Direction::front())),
+        ];
+        const LEN: u32 = 5;
+
+        for sequence in 0..OPS.len().pow(LEN) {
+            let ops: Vec<_> = (0..LEN)
+                .map(|i| sequence / OPS.len().pow(i) % OPS.len())
+                .collect();
+            let log = FocusLog::default();
+            let text = logged("text", &log).with_take_focus(|_, _| Err(crate::view::CannotFocus));
+            let mut outer = LinearLayout::vertical()
+                .child(LinearLayout::vertical().child(text))
+                .child(logged("b", &log));
+            // The views that have the focus, without the removed ones.
+            let mut open: Vec<String> = Vec::new();
+            let mut unfocused = true;
+            for (step, &op) in ops.iter().enumerate() {
+                let view = logged(format!("new{step}"), &log);
+                OPS[op](&mut outer, view);
+                match op {
+                    FOCUS_LOST => unfocused = true,
+                    LAYOUT => (),
+                    REPLACE | REFUSE => open.retain(|name| name == "b"),
+                    _ => unfocused = false,
+                }
+                for entry in std::mem::take(&mut *log.lock()) {
+                    let (sign, name) = entry.split_at(1);
+                    let was_open = open.iter().any(|n| n == name);
+                    open.retain(|n| n != name);
+                    if sign == "+" {
+                        open.push(name.to_string());
+                    } else {
+                        assert!(was_open, "{ops:?}: {name} was not focused");
+                    }
+                }
+                let max = if unfocused { 0 } else { 1 };
+                assert!(open.len() <= max, "{ops:?}, step {step}: {open:?} focused");
+            }
+        }
+    }
+
+    #[test]
+    fn a_nested_layout_that_refused_the_focus_does_not_take_it_later() {
+        let log = FocusLog::default();
+        let inner = LinearLayout::vertical().child(TextView::new("loading"));
+        let mut outer = LinearLayout::vertical().child(inner);
+        outer.take_focus(Direction::none()).unwrap_err();
+        outer.on_event(Event::Char('q'));
+        outer.add_child(logged("b", &log));
+        outer.on_event(Event::Key(Key::Tab));
+
+        let inner = outer.get_child_mut(0).unwrap();
+        let inner = inner.downcast_mut::<LinearLayout>().unwrap();
+        inner.clear();
+        inner.add_child(logged("loaded", &log));
+        outer.layout(Vec2::new(1, 2));
+        assert_eq!(*log.lock(), ["+b"]);
+    }
+
+    #[test]
+    fn a_child_that_uses_a_resize_before_the_layout_takes_the_focus() {
+        let log = FocusLog::default();
+        let mut layout = LinearLayout::vertical().child(logged("old", &log));
+        layout.take_focus(Direction::none()).unwrap();
+        layout.clear();
+        layout.add_child(crate::views::ListView::new().child("", logged("row", &log)));
+        layout.add_child(logged("b", &log));
+        log.lock().clear();
+        layout.on_event(Event::WindowResize);
+        layout.set_focus_index(1).unwrap();
+        assert_eq!(*log.lock(), ["+row", "+row", "+b", "-row"]);
     }
 
     /// Like `logged`, but the callbacks do the logging. It uses `x`.
