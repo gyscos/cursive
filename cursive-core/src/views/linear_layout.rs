@@ -46,8 +46,8 @@ pub struct LinearLayout {
     orientation: direction::Orientation,
     focus: usize,
 
-    // Whether this view has the focus: it took the focus, or a child took it for a key, and it did
-    // not receive `FocusLost` since.
+    // Whether this view has the focus: it took the focus, or a child took it for a key or a
+    // click, and it did not receive `FocusLost` since.
     //
     // A key alone is not enough: a parent can send keys to a view that refused the focus, and does
     // not tell it when the focus moves.
@@ -594,7 +594,7 @@ impl LinearLayout {
 
     // Handles any event except `FocusLost`.
     //
-    // `needs_focus` is whether views only receive this event with the focus, such as a key.
+    // `needs_focus` is whether a view must have the focus to use this event, such as a key or click.
     fn handle_event(&mut self, event: Event, needs_focus: bool) -> EventResult {
         if self.is_empty() {
             return EventResult::Ignored;
@@ -945,10 +945,11 @@ impl View for LinearLayout {
             self.has_focus = false;
             return self.take_pending().and(self.unfocus_child());
         }
-        let needs_focus = !matches!(
-            event,
-            Event::Mouse { .. } | Event::WindowResize | Event::Refresh
-        );
+        let needs_focus = match &event {
+            Event::Mouse { event, .. } => event.grabs_focus(),
+            Event::WindowResize | Event::Refresh => false,
+            _ => true,
+        };
         let result = self.handle_event(event, needs_focus);
         if !result.is_consumed() {
             // The callbacks keep waiting: with them, the event would be reported as consumed, and
@@ -1359,7 +1360,7 @@ mod tests {
 
     #[test]
     fn nested_focus_events_match_for_any_sequence() {
-        fn key(outer: &mut LinearLayout, event: Event) {
+        fn send(outer: &mut LinearLayout, event: Event) {
             drop(outer.on_event(event));
         }
         fn replace(outer: &mut LinearLayout, view: Canvas<()>) {
@@ -1372,8 +1373,8 @@ mod tests {
         const LAYOUT: usize = 1;
         const REPLACE: usize = 2;
         const REFUSE: usize = 3;
-        const OPS: [fn(&mut LinearLayout, Canvas<()>); 9] = [
-            |outer, _| key(outer, Event::FocusLost),
+        const OPS: [fn(&mut LinearLayout, Canvas<()>); 10] = [
+            |outer, _| send(outer, Event::FocusLost),
             |outer, _| outer.layout(Vec2::new(1, 5)),
             replace,
             |outer, view| {
@@ -1382,10 +1383,18 @@ mod tests {
                     view.with_take_focus(|_, _| Err(crate::view::CannotFocus)),
                 )
             },
-            |outer, _| key(outer, Event::Key(Key::Tab)),
-            |outer, _| key(outer, Event::Shift(Key::Tab)),
-            |outer, _| key(outer, Event::Char('q')),
-            |outer, _| key(outer, Event::Char('x')),
+            |outer, _| send(outer, Event::Key(Key::Tab)),
+            |outer, _| send(outer, Event::Shift(Key::Tab)),
+            |outer, _| send(outer, Event::Char('q')),
+            |outer, _| send(outer, Event::Char('x')),
+            |outer, _| {
+                let click = Event::Mouse {
+                    offset: Vec2::zero(),
+                    position: Vec2::zero(),
+                    event: MouseEvent::Press(MouseButton::Left),
+                };
+                send(outer, click);
+            },
             |outer, _| drop(outer.take_focus(Direction::front())),
         ];
         const LEN: u32 = 5;
@@ -1443,6 +1452,38 @@ mod tests {
         inner.add_child(logged("loaded", &log));
         outer.layout(Vec2::new(1, 2));
         assert_eq!(*log.lock(), ["+b"]);
+    }
+
+    #[test]
+    fn clicking_in_a_nested_layout_that_refuses_the_focus_focuses_it() {
+        let log = FocusLog::default();
+        let text = logged("text", &log).with_take_focus(|_, _| Err(crate::view::CannotFocus));
+        let inner = LinearLayout::vertical()
+            .child(logged("a", &log))
+            .child(text)
+            .child(logged("c", &log));
+        let mut outer = LinearLayout::vertical()
+            .child(inner)
+            .child(logged("b", &log));
+        outer.layout(Vec2::new(1, 4));
+        outer.take_focus(Direction::none()).unwrap();
+        let inner = outer.get_child_mut(0).unwrap();
+        let inner = inner.downcast_mut::<LinearLayout>().unwrap();
+        inner.set_focus_index(2).unwrap();
+        outer.on_event(Event::FocusLost);
+
+        // The focus of the inner layout is now on the text, and nothing after it takes the focus.
+        let inner = outer.get_child_mut(0).unwrap();
+        let inner = inner.downcast_mut::<LinearLayout>().unwrap();
+        inner.remove_child(2);
+        log.lock().clear();
+        outer.on_event(Event::Mouse {
+            offset: Vec2::zero(),
+            position: Vec2::zero(),
+            event: MouseEvent::Press(MouseButton::Left),
+        });
+        outer.on_event(Event::Key(Key::Tab));
+        assert_eq!(log.lock().last().unwrap(), "-a");
     }
 
     #[test]
