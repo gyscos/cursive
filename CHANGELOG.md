@@ -41,7 +41,8 @@
   around, such as with Tab on the last view of a layer.
 - `LinearLayout` only sends `Event::FocusLost` to a child that took the focus. A child that replaces
   the focused one now takes the focus during the next layout, so callbacks such as
-  `FocusTracker::on_focus` run for it.
+  `FocusTracker::on_focus` run for it. The callbacks that it returns run with the next event that the
+  layout uses.
 - Fix `LinearLayout::insert_child` and `swap_children` moving the focus to another view, when a child
   is inserted before the focused one or when the focused one is swapped.
 - `Cursive::focus` and `Cursive::focus_name` return the callbacks of the focus change, such as the

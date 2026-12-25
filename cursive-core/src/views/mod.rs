@@ -90,7 +90,6 @@ mod on_event_view;
 mod on_layout_view;
 mod padded_view;
 mod panel;
-mod pending_result;
 mod progress_bar;
 mod radio;
 mod resized_view;

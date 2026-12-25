@@ -10,7 +10,7 @@ use crate::{
         CannotFocus, IntoBoxedView, Selector, View, ViewNotFound, combine_layout_key,
         fresh_layout_key, layout_key_seed, layout_pass::current_pass,
     },
-    views::{BoxedView, pending_result::PendingResult},
+    views::BoxedView,
 };
 
 use parking_lot::Mutex;
@@ -694,7 +694,10 @@ pub struct TabView {
     // The titles key and the active index used by the last call to `layout`.
     laid_out: (u64, usize),
     // The result of telling a view that it lost the focus, when it happened outside of an event.
-    pending: PendingResult,
+    pending: EventResult,
+    // Set when `pending` has already waited for an event that was consumed, and met one that was
+    // not (see `deliver_pending`).
+    pending_waited: bool,
 
     // Changes whenever something that affects the size changes (except what is in `shared`
     // and the active view).
@@ -746,7 +749,8 @@ impl TabView {
             last_size: Vec2::zero(),
             seen_active: 0,
             laid_out: (titles_key, 0),
-            pending: PendingResult::new(),
+            pending: EventResult::Ignored,
+            pending_waited: false,
             structure: fresh_layout_key(),
             invalidated: true,
         }
@@ -1389,9 +1393,32 @@ impl TabView {
         }
         if let Some(view) = self.tabs.get_mut(previous) {
             let result = view.on_event(Event::FocusLost);
-            self.pending.keep(result);
+            self.keep_pending(result);
         }
         self.offer_focus();
+    }
+
+    // Keeps the callbacks of a result until there is an event to return them with.
+    fn keep_pending(&mut self, result: EventResult) {
+        if let EventResult::Consumed(Some(_)) = result {
+            self.pending = std::mem::replace(&mut self.pending, EventResult::Ignored).and(result);
+        }
+    }
+
+    // Combines the result of an event with the callbacks that are waiting.
+    //
+    // They go with an event that was consumed. An ignored event cannot carry them without being
+    // reported as consumed, which would stop the parent from using it: it lets them wait once.
+    fn deliver_pending(&mut self, result: EventResult) -> EventResult {
+        if !matches!(self.pending, EventResult::Consumed(Some(_))) {
+            return result;
+        }
+        if !result.is_consumed() && !self.pending_waited {
+            self.pending_waited = true;
+            return result;
+        }
+        self.pending_waited = false;
+        std::mem::replace(&mut self.pending, EventResult::Ignored).and(result)
     }
 
     // For a change of the active tab made in code, before it happens.
@@ -1402,7 +1429,7 @@ impl TabView {
             return false;
         }
         let result = self.lost_content();
-        self.pending.keep(result);
+        self.keep_pending(result);
         true
     }
 
@@ -1431,7 +1458,7 @@ impl TabView {
         match taken {
             Some(result) => {
                 self.focus = Some(Part::Content);
-                self.pending.keep(result);
+                self.keep_pending(result);
             }
             None if self.bar_focusable() => self.focus = Some(Part::Bar),
             None => self.focus = None,
@@ -2124,7 +2151,7 @@ impl View for TabView {
     fn on_event(&mut self, event: Event) -> EventResult {
         self.sync();
         let result = self.handle_event(event);
-        self.pending.deliver(result)
+        self.deliver_pending(result)
     }
 
     fn call_on_any(&mut self, selector: &Selector, callback: AnyCb) {
