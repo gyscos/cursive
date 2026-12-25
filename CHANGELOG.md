@@ -59,6 +59,9 @@
   text.
 - `Cursive::find_name` and `Finder::find_name` return `None` instead of hanging when a `ViewRef` to
   the same view is still alive, and `NamedView::get_mut` panics in that case, as documented.
+- Fix the arrow keys in `FixedLayout` moving the focus in the opposite direction, and Shift+Tab not
+  moving it to the previous child. Entering a `FixedLayout` from the right or from the bottom now
+  focuses the closest child.
 - Add `NamedView::try_get_mut`, which returns `None` when a `ViewRef` to the view is still alive.
 
 ### Breaking changes

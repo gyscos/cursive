@@ -6,6 +6,8 @@ use crate::{
     {Printer, Vec2, View, With},
 };
 
+use std::cmp::Reverse;
+
 /// Arranges its children in a fixed layout.
 ///
 /// Usually meant to use an external layout engine.
@@ -167,9 +169,14 @@ impl FixedLayout {
             Direction::Rel(Relative::Front) => Box::new(children),
             Direction::Rel(Relative::Back) => Box::new(children.rev()),
             Direction::Abs(abs) => {
-                // Sort children by the given direction
+                // Sort children by the given direction, starting from that side.
                 let mut children: Vec<_> = children.collect();
-                children.sort_by_key(|(_, c)| c.position.edge(abs));
+                match abs {
+                    Absolute::Right | Absolute::Down => {
+                        children.sort_by_key(|(_, c)| Reverse(c.position.edge(abs)));
+                    }
+                    _ => children.sort_by_key(|(_, c)| c.position.edge(abs)),
+                }
                 Box::new(children.into_iter())
             }
         }
@@ -192,8 +199,13 @@ impl FixedLayout {
 
     fn move_focus_rel(&mut self, target: Relative) -> EventResult {
         let source = Direction::Rel(target.swap());
+        // Skip everything up to the focused child, from the side we start from.
+        let skipped = match target {
+            Relative::Back => self.focus + 1,
+            Relative::Front => self.len() - self.focus,
+        };
         let focus_res = Self::iter_mut(source, &mut self.children)
-            .skip(self.focus + 1)
+            .skip(skipped)
             .find_map(Child::focuser(source));
 
         if let Some((i, res)) = focus_res {
@@ -219,7 +231,7 @@ impl FixedLayout {
         let focus_res = Self::iter_mut(source, &mut self.children)
             .filter(|(_, c)| {
                 // Only select children actually aligned with us
-                Some(rel) == Relative::a_to_b(current_edge, c.position.edge(target))
+                Some(rel) == Relative::a_to_b(c.position.edge(target), current_edge)
                     && intersects(c.position.side(orientation.swap()), current_side)
             })
             .find_map(Child::focuser(source));
@@ -406,7 +418,7 @@ impl View for FixedLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::views::Canvas;
+    use crate::{direction::Orientation, views::Canvas};
 
     #[test]
     fn moving_focus_consumes_the_key() {
@@ -419,6 +431,59 @@ mod tests {
             layout.set_focus_index(1).unwrap();
             assert!(layout.on_event(Event::Key(key)).is_consumed());
             assert_ne!(layout.get_focus_index(), 1);
+        }
+    }
+
+    // Four focusable children, added in order along a row or a column.
+    fn line(orientation: Orientation) -> FixedLayout {
+        (0..4).fold(FixedLayout::new(), |layout, i| {
+            layout.child(
+                Rect::from_size(orientation.make_vec(2 * i, 0), (1, 1)),
+                Canvas::new(()).with_take_focus(|_, _| Ok(EventResult::consumed())),
+            )
+        })
+    }
+
+    // The focus after each press of the key, starting from the given child.
+    fn focus_path(mut layout: FixedLayout, start: usize, event: Event) -> Vec<usize> {
+        layout.set_focus_index(start).unwrap();
+        let mut path = Vec::new();
+        while layout.on_event(event.clone()).is_consumed() {
+            path.push(layout.get_focus_index());
+            assert!(path.len() < 10, "{event:?} never stops: {path:?}");
+        }
+        path
+    }
+
+    #[test]
+    fn tab_moves_focus_one_child_at_a_time() {
+        let row = || line(Orientation::Horizontal);
+        assert_eq!(focus_path(row(), 0, Event::Key(Key::Tab)), [1, 2, 3]);
+        assert_eq!(focus_path(row(), 3, Event::Shift(Key::Tab)), [2, 1, 0]);
+    }
+
+    #[test]
+    fn arrows_move_focus_to_the_closest_child() {
+        let row = || line(Orientation::Horizontal);
+        assert_eq!(focus_path(row(), 0, Event::Key(Key::Right)), [1, 2, 3]);
+        assert_eq!(focus_path(row(), 3, Event::Key(Key::Left)), [2, 1, 0]);
+
+        let column = || line(Orientation::Vertical);
+        assert_eq!(focus_path(column(), 0, Event::Key(Key::Down)), [1, 2, 3]);
+        assert_eq!(focus_path(column(), 3, Event::Key(Key::Up)), [2, 1, 0]);
+    }
+
+    #[test]
+    fn take_focus_starts_from_the_source_side() {
+        for (orientation, source, expected) in [
+            (Orientation::Horizontal, Direction::left(), 0),
+            (Orientation::Horizontal, Direction::right(), 3),
+            (Orientation::Vertical, Direction::up(), 0),
+            (Orientation::Vertical, Direction::down(), 3),
+        ] {
+            let mut layout = line(orientation);
+            layout.take_focus(source).unwrap();
+            assert_eq!(layout.get_focus_index(), expected, "from {source:?}");
         }
     }
 }
