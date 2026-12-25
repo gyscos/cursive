@@ -6,8 +6,8 @@ use crate::{
     event::{Event, EventResult, Key, MouseButton, MouseEvent},
     view::{CannotFocus, Nameable, Resizable, Selector, View},
     views::{
-        Canvas, CircularFocus, Dialog, EnableableView, FixedLayout, HideableView, LinearLayout,
-        ListView, ScrollView, TabView,
+        Canvas, CircularFocus, Dialog, EnableableView, FixedLayout, FocusTracker, HideableView,
+        LinearLayout, ListView, ScrollView, TabView,
     },
 };
 use parking_lot::Mutex;
@@ -237,4 +237,67 @@ fn a_list_does_not_focus_a_row_without_having_the_focus() {
     layout.on_event(Event::Char('x'));
     layout.on_event(Event::FocusLost);
     assert_eq!(log.lock().last().unwrap(), "-row");
+}
+
+#[test]
+fn a_tracker_around_a_named_view_sees_the_focus() {
+    let log = FocusLog::default();
+    let push = |entry: &'static str| {
+        let log = log.clone();
+        move |_: &mut _| {
+            log.lock().push(entry.to_string());
+            EventResult::Ignored
+        }
+    };
+    let silent = Canvas::new(()).with_take_focus(|_, _| Ok(EventResult::consumed()));
+    let tracker = FocusTracker::new(silent.with_name("tracked"))
+        .on_focus(push("+tracked"))
+        .on_focus_lost(push("-tracked"));
+    let mut layout = LinearLayout::vertical()
+        .child(logged("a", &log))
+        .child(tracker);
+    layout.take_focus(Direction::none()).unwrap();
+    layout.focus_view(&Selector::Name("tracked")).unwrap();
+    layout.on_event(Event::FocusLost);
+    assert_eq!(*log.lock(), ["+a", "+tracked", "-a", "-tracked"]);
+}
+
+#[test]
+fn a_changed_list_does_not_take_the_focus_of_another_view() {
+    let log = FocusLog::default();
+    let mut layout = LinearLayout::vertical()
+        .child(ListView::new().child("", logged("row", &log)))
+        .child(logged("b", &log).with_name("b"));
+    layout.take_focus(Direction::none()).unwrap();
+    layout.set_focus_index(1).unwrap();
+    let list = layout.get_child_mut(0).unwrap();
+    list.downcast_mut::<ListView>().unwrap().row_mut(0);
+    log.lock().clear();
+    layout.focus_view(&Selector::Name("b")).unwrap();
+    assert_eq!(*log.lock(), ["+b"]);
+}
+
+#[test]
+fn rows_that_a_list_passes_over_return_their_callbacks() {
+    let log = FocusLog::default();
+    let row = |name: &str| {
+        let push = |entry: String| {
+            let log = log.clone();
+            move |_: &mut _| {
+                let (entry, log) = (entry.clone(), log.clone());
+                EventResult::with_cb(move |_| log.lock().push(entry.clone()))
+            }
+        };
+        FocusTracker::new(logged(name, &FocusLog::default()))
+            .on_focus(push(format!("+{name}")))
+            .on_focus_lost(push(format!("-{name}")))
+    };
+    let mut list = ListView::new()
+        .child("", row("a"))
+        .child("", row("b"))
+        .child("", row("c"));
+    drop(list.take_focus(Direction::none()));
+    list.on_event(Event::Key(Key::End))
+        .process(&mut crate::Cursive::new());
+    assert_eq!(*log.lock(), ["+b", "-b", "+c", "-a"]);
 }

@@ -465,18 +465,20 @@ impl ListView {
             .take(n);
 
         // We only know that a row takes the focus when it did: the rows on the way lose it again.
+        let mut passed = EventResult::Ignored;
         let mut target: Option<(usize, &mut ListChild, EventResult)> = None;
         for candidate in candidates {
-            if let Some((_, passed, _)) = target.replace(candidate)
-                && let Some(view) = passed.view()
+            if let Some((_, child, taken)) = target.replace(candidate)
+                && let Some(view) = child.view()
             {
-                view.on_event(Event::FocusLost);
+                let lost = view.on_event(Event::FocusLost);
+                passed = passed.and(taken).and(lost);
             }
         }
         let Some((i, _, res)) = target else {
             return EventResult::Ignored;
         };
-        let res = res.and(self.set_focus_unchecked(i));
+        let res = passed.and(res).and(self.set_focus_unchecked(i));
 
         res.and(self.on_select_result())
     }
@@ -767,6 +769,7 @@ impl View for ListView {
         let result = self.handle_event(event, needs_focus);
         self.child_focus.after_event(result, needs_focus)
     }
+
     fn take_focus(&mut self, source: direction::Direction) -> Result<EventResult, CannotFocus> {
         if self.focus_state != FocusState::Settled && source == direction::Direction::none() {
             return self
@@ -799,8 +802,6 @@ impl View for ListView {
 
     fn focus_view(&mut self, selector: &Selector) -> Result<EventResult, ViewNotFound> {
         // Try to focus each view. Skip over delimiters.
-        let checked = self.recheck_focus();
-        let lost = self.focus_state == FocusState::Lost;
         if let Some((i, res)) = self
             .children
             .iter_mut()
@@ -808,6 +809,9 @@ impl View for ListView {
             .filter_map(|(i, v)| v.view().map(|v| (i, v)))
             .find_map(|(i, v)| v.focus_view(selector).ok().map(|res| (i, res)))
         {
+            // Only now: this can give the focus to a row, but the view can be outside of the list.
+            let checked = self.recheck_focus();
+            let lost = self.focus_state == FocusState::Lost;
             let res = self.set_focus_unchecked(i).and(res);
             self.child_focus.container_took();
             Ok(checked.and(self.notify_if(lost, res)))

@@ -95,7 +95,8 @@ impl FixedLayout {
 
     // Focuses a child that took the focus, and tells the previous one if it had taken it.
     //
-    // `taken` is the result of taking the focus.
+    // `taken` is the result of taking the focus. Its callbacks run after the ones of the previous
+    // child.
     fn set_focus_unchecked(&mut self, index: usize, taken: EventResult) -> EventResult {
         if index == self.focus {
             return self.child_focus.child_took(taken);

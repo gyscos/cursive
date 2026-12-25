@@ -2,7 +2,7 @@ use crate::{
     With,
     direction::Direction,
     event::{Event, EventResult},
-    view::{CannotFocus, View, ViewWrapper},
+    view::{CannotFocus, Selector, View, ViewNotFound, ViewWrapper},
 };
 
 /// Detects focus events for a view.
@@ -69,6 +69,11 @@ impl<T: View> ViewWrapper for FocusTracker<T> {
             Ok(res) => Ok(res.and((self.on_focus)(&mut self.view))),
             Err(CannotFocus) => Err(CannotFocus),
         }
+    }
+
+    fn wrap_focus_view(&mut self, selector: &Selector) -> Result<EventResult, ViewNotFound> {
+        let res = self.view.focus_view(selector)?;
+        Ok(res.and((self.on_focus)(&mut self.view)))
     }
 
     fn wrap_on_event(&mut self, event: Event) -> EventResult {

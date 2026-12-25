@@ -47,7 +47,7 @@
   `FixedLayout` and `Dialog`, a child that replaces the focused one also takes the focus during the
   next layout.
 - Focusing a view by its name, for example with `Cursive::focus_name`, now calls its `take_focus`, so
-  `FocusTracker::on_focus` runs.
+  `FocusTracker::on_focus` runs. It also runs when a view inside of the tracker is focused this way.
 - `EnableableView` and `HideableView` forward `Event::FocusLost` while disabled or hidden.
 - `Dialog::set_focus` gives the focus to the content when it moves there from a button.
 - `ListView` sends `Event::FocusLost` to the rows that PageUp, PageDown, Home and End pass over. An
