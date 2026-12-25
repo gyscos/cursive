@@ -341,6 +341,8 @@ impl Dialog {
         match self.focus {
             DialogFocus::Button(_) if self.buttons.is_empty() => self.focus_content(),
             DialogFocus::Button(focus) => {
+                // Keep the same button focused, or the next one if it was removed.
+                let focus = if i < focus { focus - 1 } else { focus };
                 self.focus = DialogFocus::Button(min(focus, self.buttons.len() - 1));
                 EventResult::Ignored
             }
@@ -677,6 +679,28 @@ impl Dialog {
     // Tells the content that it loses the focus, if it had taken it.
     fn leave_content(&mut self) -> EventResult {
         self.content_focus.leave_child(&mut self.content)
+    }
+
+    // Handles any event except `FocusLost`.
+    fn handle_event(&mut self, event: Event, needs_focus: bool) -> EventResult {
+        // A wheel over the content scrolls it (or whatever it contains) and
+        // does not move focus onto a button or a form control. A wheel over a
+        // button does nothing with the focus either.
+        if let Some(result) = self.on_wheel(&event) {
+            return result;
+        }
+
+        // First: some mouse events can instantly change the focus.
+        let res = self
+            .check_focus_grab(&event)
+            .unwrap_or(EventResult::Ignored);
+
+        res.and(match self.focus {
+            // If we are on the content, we can only go to the buttons.
+            DialogFocus::Content => self.on_event_content(event, needs_focus),
+            // If we are on a button, we have more choice
+            DialogFocus::Button(i) => self.on_event_button(event, i),
+        })
     }
 
     // An event is received while the content is in focus
@@ -1123,32 +1147,15 @@ impl View for Dialog {
     }
 
     fn on_event(&mut self, event: Event) -> EventResult {
-        if event == Event::FocusLost {
-            return self.content_focus.container_lost(Some(&mut self.content));
-        }
-
-        // A wheel over the content scrolls it (or whatever it contains) and
-        // does not move focus onto a button or a form control. A wheel over a
-        // button does nothing with the focus either.
-        if let Some(result) = self.on_wheel(&event) {
-            return result;
-        }
-
-        // First: some mouse events can instantly change the focus.
-        let res = self
-            .check_focus_grab(&event)
-            .unwrap_or(EventResult::Ignored);
-
         let dismiss = self.dismiss_events.contains(&event);
 
-        let needs_focus = needs_focus(&event);
-        let handled = res.and(match self.focus {
-            // If we are on the content, we can only go to the buttons.
-            DialogFocus::Content => self.on_event_content(event, needs_focus),
-            // If we are on a button, we have more choice
-            DialogFocus::Button(i) => self.on_event_button(event, i),
-        });
-        let handled = self.content_focus.after_event(handled, needs_focus);
+        let handled = if event == Event::FocusLost {
+            self.content_focus.container_lost(Some(&mut self.content))
+        } else {
+            let needs_focus = needs_focus(&event);
+            let result = self.handle_event(event, needs_focus);
+            self.content_focus.after_event(result, needs_focus)
+        };
 
         match handled {
             EventResult::Ignored if dismiss => EventResult::with_cb(Self::dismiss),
@@ -1593,12 +1600,22 @@ mod tests {
     fn removing_buttons_keeps_the_focus_valid() {
         let mut dialog = checkbox_dialog(Orientation::Horizontal);
         dialog.set_focus(DialogFocus::Button(1));
+        dialog.add_button("Other", |_| ());
+        dialog.remove_button(0);
+        assert_eq!(dialog.focus(), DialogFocus::Button(0));
+        dialog.set_focus(DialogFocus::Button(1));
         dialog.remove_button(1);
         assert_eq!(dialog.focus(), DialogFocus::Button(0));
         dialog.on_event(Event::Char('q'));
         dialog.remove_button(0);
         assert_eq!(dialog.focus(), DialogFocus::Content);
         dialog.on_event(Event::Char('q'));
+    }
+
+    #[test]
+    fn dismiss_on_focus_lost() {
+        let mut dialog = Dialog::text("a").dismiss_on(Event::FocusLost);
+        assert!(dialog.on_event(Event::FocusLost).is_consumed());
     }
 
     #[test]

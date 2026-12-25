@@ -1384,19 +1384,17 @@ mod tests {
     }
 
     #[test]
-    fn a_child_that_uses_an_event_before_the_layout_can_lose_the_focus() {
-        // A `ListView` can give the focus to its row for either event.
-        for event in [Event::Char('x'), Event::WindowResize] {
-            let log = FocusLog::default();
-            let mut layout = LinearLayout::vertical().child(logged("old", &log));
-            layout.take_focus(Direction::none()).unwrap();
-            layout.clear();
-            layout.add_child(crate::views::ListView::new().child("", logged("row", &log)));
-            layout.add_child(logged("b", &log));
-            layout.on_event(event);
-            layout.set_focus_index(1).unwrap();
-            assert_eq!(log.lock().last().unwrap(), "-row");
-        }
+    fn a_child_that_uses_a_key_before_the_layout_can_lose_the_focus() {
+        let log = FocusLog::default();
+        let mut layout = LinearLayout::vertical().child(logged("old", &log));
+        layout.take_focus(Direction::none()).unwrap();
+        layout.clear();
+        // The list gives the focus to its row for the key.
+        layout.add_child(crate::views::ListView::new().child("", logged("row", &log)));
+        layout.add_child(logged("b", &log));
+        layout.on_event(Event::Char('x'));
+        layout.set_focus_index(1).unwrap();
+        assert_eq!(log.lock().last().unwrap(), "-row");
     }
 
     /// Like `logged`, but the callbacks do the logging. It uses `x`.

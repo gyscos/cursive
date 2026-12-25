@@ -43,14 +43,17 @@
   the focused one now takes the focus during the next layout, so callbacks such as
   `FocusTracker::on_focus` run for it. The callbacks that it returns run with the next event that the
   layout uses.
-- `FixedLayout`, `ListView` and `Dialog` only send `Event::FocusLost` to a child that took the focus. In
+- `FixedLayout`, `ListView`, `ScrollView` and `Dialog` only send `Event::FocusLost` to a child that took the focus. In
   `FixedLayout` and `Dialog`, a child that replaces the focused one also takes the focus during the
   next layout.
 - Focusing a view by its name, for example with `Cursive::focus_name`, now calls its `take_focus`, so
   `FocusTracker::on_focus` runs.
 - `EnableableView` and `HideableView` forward `Event::FocusLost` while disabled or hidden.
 - `Dialog::set_focus` gives the focus to the content when it moves there from a button.
-- Fix a panic in `Dialog` when the focused button was the last one and `remove_button` removed it.
+- `ListView` sends `Event::FocusLost` to the rows that PageUp, PageDown, Home and End pass over. An
+  event such as `Event::Refresh` no longer gives the focus to a row when the list does not have it.
+- `Dialog::remove_button` keeps the same button focused. Fix a panic when the focused button was the
+  last one and was removed.
 - Fix `LinearLayout::insert_child` and `swap_children` moving the focus to another view, when a child
   is inserted before the focused one or when the focused one is swapped.
 - `Cursive::focus` and `Cursive::focus_name` return the callbacks of the focus change, such as the

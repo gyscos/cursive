@@ -4,6 +4,7 @@ use crate::{
     event::{AnyCb, Callback, Event, EventResult, Key, WheelPosition},
     rect::Rect,
     view::{CannotFocus, IntoBoxedView, Selector, View, ViewNotFound},
+    views::child_focus::{ChildFocus, needs_focus},
 };
 use log::debug;
 use std::sync::Arc;
@@ -81,8 +82,9 @@ pub struct ListView {
     // Whether the child at `focus` actually has focus.
     focus_state: FocusState,
 
-    // Whether the child at `focus` took the focus, and did not receive `FocusLost` since.
-    child_has_focus: bool,
+    // Whether the child at `focus` has the focus. `focus_state` does not change when the list loses
+    // the focus, but this does.
+    child_focus: ChildFocus,
 
     // Set when a scan found no focusable child, so events don't repeat it.
     //
@@ -104,7 +106,7 @@ impl ListView {
             children_heights: Vec::new(),
             focus: 0,
             focus_state: FocusState::Unset,
-            child_has_focus: false,
+            child_focus: ChildFocus::new(),
             scan_failed: false,
             on_select: None,
         }
@@ -242,7 +244,7 @@ impl ListView {
         self.children_heights.clear();
         self.focus = 0;
         self.focus_state = FocusState::Unset;
-        self.child_has_focus = false;
+        self.child_focus.forget_child();
         self.scan_failed = false;
     }
 
@@ -354,33 +356,28 @@ impl ListView {
 
     // Tells the focused child that it loses the focus, if it had taken it.
     fn unfocus_child(&mut self) -> EventResult {
-        if !std::mem::replace(&mut self.child_has_focus, false) {
-            return EventResult::Ignored;
+        match self.children.get_mut(self.focus).and_then(ListChild::view) {
+            Some(view) => self.child_focus.leave_child(view),
+            None => EventResult::Ignored,
         }
-        self.children
-            .get_mut(self.focus)
-            .and_then(ListChild::view)
-            .map(|v| v.on_event(Event::FocusLost))
-            .unwrap_or(EventResult::Ignored)
     }
 
     // Move focus to the given index, regardless of whether that child accepts focus.
     fn set_focus_unchecked(&mut self, index: usize) -> EventResult {
         let res = if index != self.focus && self.focus_state == FocusState::Settled {
-            EventResult::consumed().and(self.unfocus_child())
+            self.unfocus_child()
         } else {
-            EventResult::consumed()
+            EventResult::Ignored
         };
         self.focus = index;
         self.focus_state = FocusState::Settled;
-        self.child_has_focus = true;
         self.scan_failed = false;
-        res
+        res.and(self.child_focus.child_took(EventResult::consumed()))
     }
 
     // The focused child is gone: the next focus acquisition is a selection change.
     fn lose_focus(&mut self) {
-        self.child_has_focus = false;
+        self.child_focus.forget_child();
         if matches!(
             self.focus_state,
             FocusState::Settled | FocusState::Unchecked
@@ -453,19 +450,30 @@ impl ListView {
     }
 
     fn move_focus(&mut self, n: usize, source: direction::Direction) -> EventResult {
-        let (i, res) = if let Some((i, res)) = source
-            .relative(direction::Orientation::Vertical)
-            .and_then(|rel| {
-                // The iterator starts at the focused element.
-                // We don't want that one.
-                self.iter_mut(true, rel)
-                    .skip(1)
-                    .filter_map(|p| try_focus(p, source))
-                    .take(n)
-                    .last()
-            }) {
-            (i, res)
-        } else {
+        let Some(rel) = source.relative(direction::Orientation::Vertical) else {
+            return EventResult::Ignored;
+        };
+
+        // The iterator starts at the focused element. We don't want that one.
+        let candidates = self
+            .iter_mut(true, rel)
+            .skip(1)
+            .filter_map(|(i, child)| {
+                let (_, res) = try_focus((i, &mut *child), source)?;
+                Some((i, child, res))
+            })
+            .take(n);
+
+        // We only know that a row takes the focus when it did: the rows on the way lose it again.
+        let mut target: Option<(usize, &mut ListChild, EventResult)> = None;
+        for candidate in candidates {
+            if let Some((_, passed, _)) = target.replace(candidate)
+                && let Some(view) = passed.view()
+            {
+                view.on_event(Event::FocusLost);
+            }
+        }
+        let Some((i, _, res)) = target else {
             return EventResult::Ignored;
         };
         let res = res.and(self.set_focus_unchecked(i));
@@ -528,6 +536,77 @@ impl ListView {
             .unwrap_or(0)
     }
 
+    // Handles any event except `FocusLost`.
+    fn handle_event(&mut self, event: Event, needs_focus: bool) -> EventResult {
+        if self.children.is_empty() {
+            return EventResult::Ignored;
+        }
+
+        // A wheel selects nothing. It goes to the row under the cursor, and
+        // if that row does not use it the result stays `Ignored` so a parent
+        // `ScrollView` can scroll.
+        if let Some(result) = self.on_wheel(&event) {
+            return result;
+        }
+
+        let res = self
+            .check_focus_grab(&event)
+            .unwrap_or(EventResult::Ignored);
+        // A `Refresh` or a resize must not give the focus to a row while it is in another view.
+        let acquire = needs_focus || self.child_focus.container_has_focus();
+        let res = if acquire && self.focus_state != FocusState::Settled && !self.scan_failed {
+            match self.repair_focus() {
+                Ok(repaired) => res.and(repaired),
+                Err(_) => res,
+            }
+        } else {
+            res
+        };
+        // Nothing can take focus: only mouse events (scrolling, clicks on
+        // rows that react without focus) still go to the child at `focus`.
+        if acquire
+            && self.focus_state != FocusState::Settled
+            && !matches!(event, Event::Mouse { .. })
+        {
+            return res;
+        }
+
+        // Send the event to the focused child.
+        let labels_width = self.labels_width();
+        if let ListChild::Row(_, ref mut view) = self.children[self.focus] {
+            let y = self.children_heights[..self.focus].iter().sum();
+            let offset = (labels_width + 1, y);
+            let result = view.on_event(event.relativized(offset));
+            if result.is_consumed() {
+                let result = self
+                    .child_focus
+                    .after_child_event(&mut **view, result, needs_focus);
+                return res.and(result);
+            }
+        }
+
+        // If the child ignored this event, change the focus.
+        res.and(match event {
+            Event::Key(Key::Up) if self.focus > 0 => {
+                self.move_focus(1, direction::Direction::down())
+            }
+            Event::Key(Key::Down) if self.focus + 1 < self.children.len() => {
+                self.move_focus(1, direction::Direction::up())
+            }
+            Event::Key(Key::PageUp) => self.move_focus(10, direction::Direction::down()),
+            Event::Key(Key::PageDown) => self.move_focus(10, direction::Direction::up()),
+            Event::Key(Key::Home) | Event::Ctrl(Key::Home) => {
+                self.move_focus(usize::MAX, direction::Direction::back())
+            }
+            Event::Key(Key::End) | Event::Ctrl(Key::End) => {
+                self.move_focus(usize::MAX, direction::Direction::front())
+            }
+            Event::Key(Key::Tab) => self.move_focus(1, direction::Direction::front()),
+            Event::Shift(Key::Tab) => self.move_focus(1, direction::Direction::back()),
+            _ => EventResult::Ignored,
+        })
+    }
+
     fn check_focus_grab(&mut self, event: &Event) -> Option<EventResult> {
         if let Event::Mouse {
             offset,
@@ -551,6 +630,7 @@ impl ListView {
                 && let Ok(res) = view.take_focus(direction::Direction::none())
             {
                 let res = self.set_focus_unchecked(i).and(res);
+                self.child_focus.container_took();
                 return Some(checked.and(self.notify_if(lost, res)));
             }
         }
@@ -672,80 +752,26 @@ impl View for ListView {
     }
 
     fn on_event(&mut self, event: Event) -> EventResult {
-        if self.children.is_empty() {
-            return EventResult::Ignored;
-        }
-
-        // A wheel selects nothing. It goes to the row under the cursor, and
-        // if that row does not use it the result stays `Ignored` so a parent
-        // `ScrollView` can scroll.
-        if let Some(result) = self.on_wheel(&event) {
-            return result;
-        }
-
-        // Losing focus must not acquire a new child just to unfocus it.
         if event == Event::FocusLost {
-            match self.focus_state {
-                FocusState::Settled => (),
+            // Losing focus must not acquire a new child just to unfocus it.
+            if self.focus_state == FocusState::Unchecked {
                 // The focused row may have been replaced, but it is the one to tell.
-                FocusState::Unchecked => self.focus_state = FocusState::Settled,
-                FocusState::Unset | FocusState::Lost => return EventResult::Ignored,
+                self.focus_state = FocusState::Settled;
             }
-            return self.unfocus_child();
+            let child = self.children.get_mut(self.focus);
+            return self
+                .child_focus
+                .container_lost(child.and_then(ListChild::view));
         }
-        let res = self
-            .check_focus_grab(&event)
-            .unwrap_or(EventResult::Ignored);
-        let res = if self.focus_state != FocusState::Settled && !self.scan_failed {
-            match self.repair_focus() {
-                Ok(repaired) => res.and(repaired),
-                Err(_) => res,
-            }
-        } else {
-            res
-        };
-        // Nothing can take focus: only mouse events (scrolling, clicks on
-        // rows that react without focus) still go to the child at `focus`.
-        if self.focus_state != FocusState::Settled && !matches!(event, Event::Mouse { .. }) {
-            return res;
-        }
-
-        // Send the event to the focused child.
-        let labels_width = self.labels_width();
-        if let ListChild::Row(_, ref mut view) = self.children[self.focus] {
-            let y = self.children_heights[..self.focus].iter().sum();
-            let offset = (labels_width + 1, y);
-            let result = view.on_event(event.relativized(offset));
-            if result.is_consumed() {
-                return res.and(result);
-            }
-        }
-
-        // If the child ignored this event, change the focus.
-        res.and(match event {
-            Event::Key(Key::Up) if self.focus > 0 => {
-                self.move_focus(1, direction::Direction::down())
-            }
-            Event::Key(Key::Down) if self.focus + 1 < self.children.len() => {
-                self.move_focus(1, direction::Direction::up())
-            }
-            Event::Key(Key::PageUp) => self.move_focus(10, direction::Direction::down()),
-            Event::Key(Key::PageDown) => self.move_focus(10, direction::Direction::up()),
-            Event::Key(Key::Home) | Event::Ctrl(Key::Home) => {
-                self.move_focus(usize::MAX, direction::Direction::back())
-            }
-            Event::Key(Key::End) | Event::Ctrl(Key::End) => {
-                self.move_focus(usize::MAX, direction::Direction::front())
-            }
-            Event::Key(Key::Tab) => self.move_focus(1, direction::Direction::front()),
-            Event::Shift(Key::Tab) => self.move_focus(1, direction::Direction::back()),
-            _ => EventResult::Ignored,
-        })
+        let needs_focus = needs_focus(&event);
+        let result = self.handle_event(event, needs_focus);
+        self.child_focus.after_event(result, needs_focus)
     }
-
     fn take_focus(&mut self, source: direction::Direction) -> Result<EventResult, CannotFocus> {
         if self.focus_state != FocusState::Settled && source == direction::Direction::none() {
-            return self.repair_focus();
+            return self
+                .repair_focus()
+                .inspect(|_| self.child_focus.container_took());
         }
         let checked = self.recheck_focus();
         let lost = self.focus_state == FocusState::Lost;
@@ -760,6 +786,7 @@ impl View for ListView {
             return Err(CannotFocus);
         };
         let res = self.set_focus_unchecked(i).and(res);
+        self.child_focus.container_took();
         Ok(checked.and(self.notify_if(lost, res)))
     }
 
@@ -782,6 +809,7 @@ impl View for ListView {
             .find_map(|(i, v)| v.focus_view(selector).ok().map(|res| (i, res)))
         {
             let res = self.set_focus_unchecked(i).and(res);
+            self.child_focus.container_took();
             Ok(checked.and(self.notify_if(lost, res)))
         } else {
             Err(ViewNotFound)

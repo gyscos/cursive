@@ -4,10 +4,10 @@ use crate::{
     Rect, Vec2,
     direction::Direction,
     event::{Event, EventResult, Key, MouseButton, MouseEvent},
-    view::{Nameable, Selector, View},
+    view::{CannotFocus, Nameable, Resizable, Selector, View},
     views::{
         Canvas, CircularFocus, Dialog, EnableableView, FixedLayout, HideableView, LinearLayout,
-        ListView, TabView,
+        ListView, ScrollView, TabView,
     },
 };
 use parking_lot::Mutex;
@@ -42,7 +42,7 @@ const SIZE: Vec2 = Vec2 { x: 20, y: 6 };
 type Container = fn(&FocusLog) -> Box<dyn View>;
 
 /// Containers with the views `a` and `b`. `b` has a name.
-const CONTAINERS: [(&str, Container); 7] = [
+const CONTAINERS: [(&str, Container); 11] = [
     ("LinearLayout", |log| {
         Box::new(
             LinearLayout::vertical()
@@ -90,6 +90,41 @@ const CONTAINERS: [(&str, Container); 7] = [
             .child(Rect::from_size((0, 5), (1, 1)), logged("a", log));
         Box::new(CircularFocus::new(layout).wrap_tab())
     }),
+    ("ListView with a nested layout", |log| {
+        let layout = LinearLayout::horizontal()
+            .child(logged("a", log))
+            .child(logged("b", log).with_name("b"));
+        Box::new(
+            ListView::new()
+                .child("", layout)
+                .child("", logged("c", log))
+                .child("", logged("d", log)),
+        )
+    }),
+    ("ListView with a nested Dialog", |log| {
+        let dialog = Dialog::around(logged("b", log).with_name("b")).button("Ok", |_| ());
+        Box::new(
+            ListView::new()
+                .child("", dialog)
+                .child("", logged("c", log)),
+        )
+    }),
+    ("ScrollView", |log| {
+        let list = ListView::new()
+            .child("", logged("a", log))
+            .child("", logged("b", log).with_name("b"));
+        Box::new(ScrollView::new(list))
+    }),
+    ("ScrollView with a view that refuses the focus", |log| {
+        let text = logged("a", log)
+            .with_take_focus(|_, _| Err(CannotFocus))
+            .fixed_height(20);
+        Box::new(
+            LinearLayout::vertical()
+                .child(ScrollView::new(text))
+                .child(logged("b", log).with_name("b")),
+        )
+    }),
 ];
 
 fn click(view: &mut dyn View, position: Vec2) {
@@ -100,7 +135,7 @@ fn click(view: &mut dyn View, position: Vec2) {
     }));
 }
 
-const OPS: [fn(&mut dyn View); 14] = [
+const OPS: [fn(&mut dyn View); 18] = [
     |view| drop(view.take_focus(Direction::none())),
     |view| drop(view.take_focus(Direction::front())),
     |view| drop(view.take_focus(Direction::back())),
@@ -111,6 +146,10 @@ const OPS: [fn(&mut dyn View); 14] = [
     |view| drop(view.on_event(Event::Key(Key::Up))),
     |view| drop(view.on_event(Event::Char('x'))),
     |view| drop(view.on_event(Event::Char('q'))),
+    |view| drop(view.on_event(Event::Key(Key::PageDown))),
+    |view| drop(view.on_event(Event::Key(Key::Home))),
+    |view| drop(view.on_event(Event::Key(Key::End))),
+    |view| drop(view.on_event(Event::Refresh)),
     |view| click(view, Vec2::new(0, 0)),
     |view| click(view, Vec2::new(2, 1)),
     |view| view.layout(SIZE),
@@ -181,4 +220,21 @@ fn a_child_that_replaces_the_focused_one_takes_the_focus() {
     layout.layout(SIZE);
     layout.on_event(Event::FocusLost);
     assert_eq!(*log.lock(), ["+old", "+new", "-new"]);
+}
+
+#[test]
+fn a_list_does_not_focus_a_row_without_having_the_focus() {
+    let log = FocusLog::default();
+    let area = Rect::from_size((0, 0), (1, 1));
+    let mut layout = FixedLayout::new().child(area, ListView::new());
+    layout.take_focus(Direction::none()).unwrap_err();
+    let list = layout.get_child_mut(0).unwrap();
+    let list = list.downcast_mut::<ListView>().unwrap();
+    list.add_child("", logged("row", &log));
+    layout.on_event(Event::Refresh);
+    assert!(log.lock().is_empty());
+
+    layout.on_event(Event::Char('x'));
+    layout.on_event(Event::FocusLost);
+    assert_eq!(log.lock().last().unwrap(), "-row");
 }

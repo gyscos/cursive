@@ -53,6 +53,11 @@ impl ChildFocus {
         self.state != State::Unset
     }
 
+    /// Whether the container has the focus, as far as it knows.
+    pub fn container_has_focus(&self) -> bool {
+        self.has_focus
+    }
+
     /// Records that the container took the focus.
     pub fn container_took(&mut self) {
         self.has_focus = true;
@@ -121,7 +126,7 @@ impl ChildFocus {
         result: EventResult,
         needs_focus: bool,
     ) -> EventResult {
-        if !result.is_consumed() || !(needs_focus || self.has_focus) {
+        if !result.is_consumed() || !needs_focus {
             return result;
         }
         if self.state == State::Unset {
