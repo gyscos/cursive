@@ -7,7 +7,10 @@ use crate::{
     style::PaletteStyle,
     utils::markup::StyledString,
     view::{CannotFocus, IntoBoxedView, Margins, Selector, View, ViewNotFound},
-    views::{BoxedView, Button, DummyView, LastSizeView, TextView},
+    views::{
+        BoxedView, Button, DummyView, LastSizeView, TextView,
+        child_focus::{ChildFocus, needs_focus},
+    },
 };
 use parking_lot::Mutex;
 use std::cmp::{max, min};
@@ -151,6 +154,9 @@ pub struct Dialog {
     // The current element in focus
     focus: DialogFocus,
 
+    // The focus of the content. Buttons do not need focus events.
+    content_focus: ChildFocus,
+
     // How to align the buttons under the view.
     align: Align,
 
@@ -181,6 +187,7 @@ impl Dialog {
             title_position: HAlign::Center,
             title_delimiters: true,
             focus: DialogFocus::Content,
+            content_focus: ChildFocus::new(),
             padding: Margins::lr(1, 1),
             borders: Margins::lrtb(1, 1, 1, 1),
             align: Align::top_right(),
@@ -252,6 +259,7 @@ impl Dialog {
     /// Previous content will be returned.
     pub fn set_content<V: IntoBoxedView>(&mut self, view: V) -> Box<dyn View> {
         self.invalidate();
+        self.content_focus.forget_child();
         std::mem::replace(&mut self.content, LastSizeView::new(BoxedView::boxed(view)))
             .view
             .unwrap()
@@ -316,10 +324,7 @@ impl Dialog {
         self.buttons.clear();
         self.invalidate();
         if self.focus != DialogFocus::Content {
-            self.focus = DialogFocus::Content;
-            self.content
-                .take_focus(Direction::none())
-                .unwrap_or(EventResult::Ignored)
+            self.focus_content()
         } else {
             EventResult::Ignored
         }
@@ -333,21 +338,16 @@ impl Dialog {
     pub fn remove_button(&mut self, i: usize) -> EventResult {
         self.buttons.remove(i);
         self.invalidate();
-        // Fix focus?
-        match (self.buttons.len(), self.focus) {
-            (0, ref mut focus) => {
-                *focus = DialogFocus::Content;
-                return self
-                    .content
-                    .take_focus(Direction::none())
-                    .unwrap_or(EventResult::Ignored);
+        match self.focus {
+            DialogFocus::Button(_) if self.buttons.is_empty() => self.focus_content(),
+            DialogFocus::Button(focus) => {
+                // Keep the same button focused, or the next one if it was removed.
+                let focus = if i < focus { focus - 1 } else { focus };
+                self.focus = DialogFocus::Button(min(focus, self.buttons.len() - 1));
+                EventResult::Ignored
             }
-            (n, DialogFocus::Button(ref mut i)) => {
-                *i = usize::min(*i, n - 1);
-            }
-            _ => (),
+            DialogFocus::Content => EventResult::Ignored,
         }
-        EventResult::Ignored
     }
 
     /// Sets the horizontal alignment for the buttons, if any.
@@ -624,29 +624,93 @@ impl Dialog {
     /// attempting to focus a button that no longer exists will instead focus
     /// one that does (or the content, if no buttons exist).
     pub fn set_focus(&mut self, new_focus: DialogFocus) -> EventResult {
-        let mut result = EventResult::Ignored;
-
-        self.focus = match new_focus {
-            DialogFocus::Content => DialogFocus::Content,
-            DialogFocus::Button(_) if self.buttons.is_empty() => DialogFocus::Content,
-            DialogFocus::Button(c) => {
-                if self.focus == DialogFocus::Content {
-                    result = self.content.on_event(Event::FocusLost);
-                }
-                DialogFocus::Button(min(c, self.buttons.len() - 1))
+        match new_focus {
+            DialogFocus::Button(i) if !self.buttons.is_empty() => {
+                self.focus_button(min(i, self.buttons.len() - 1))
             }
-        };
-
-        result
+            _ if self.focus == DialogFocus::Content => EventResult::Ignored,
+            _ => self.focus_content(),
+        }
     }
 
     // Private methods
 
+    // Moves the focus to the content, even if it refuses it.
+    fn focus_content(&mut self) -> EventResult {
+        self.focus = DialogFocus::Content;
+        match self.content.take_focus(Direction::none()) {
+            Ok(taken) => self.content_focus.child_took(taken),
+            Err(CannotFocus) => EventResult::Ignored,
+        }
+    }
+
+    // Offers the focus to the content, and moves it there if the content takes it.
+    fn offer_content(&mut self, source: Direction) -> Result<EventResult, CannotFocus> {
+        let taken = self.content.take_focus(source)?;
+        self.focus = DialogFocus::Content;
+        Ok(self.content_focus.child_took(taken))
+    }
+
+    // Moves the focus to the content or to a button, depending on where it comes from.
+    fn focus_from(&mut self, source: Direction) -> Result<EventResult, CannotFocus> {
+        if source == Direction::none() {
+            // Keep the current focus if possible.
+            if matches!(self.focus, DialogFocus::Button(_)) && !self.buttons.is_empty() {
+                return Ok(EventResult::consumed());
+            }
+        } else if self.is_buttons_first(source) && !self.buttons.is_empty() {
+            return Ok(EventResult::consumed().and(self.focus_button(self.buttons.len() - 1)));
+        }
+
+        match self.offer_content(source) {
+            Err(CannotFocus) if !self.buttons.is_empty() => {
+                Ok(EventResult::consumed().and(self.focus_button(0)))
+            }
+            result => result,
+        }
+    }
+
+    // Moves the focus to a button. Returns what the content answered, if it lost the focus.
+    fn focus_button(&mut self, i: usize) -> EventResult {
+        self.focus = DialogFocus::Button(i);
+        self.leave_content()
+    }
+
+    // Tells the content that it loses the focus, if it had taken it.
+    fn leave_content(&mut self) -> EventResult {
+        self.content_focus.leave_child(&mut self.content)
+    }
+
+    // Handles any event except `FocusLost`.
+    fn handle_event(&mut self, event: Event, needs_focus: bool) -> EventResult {
+        // A wheel over the content scrolls it (or whatever it contains) and
+        // does not move focus onto a button or a form control. A wheel over a
+        // button does nothing with the focus either.
+        if let Some(result) = self.on_wheel(&event) {
+            return result;
+        }
+
+        // First: some mouse events can instantly change the focus.
+        let res = self
+            .check_focus_grab(&event)
+            .unwrap_or(EventResult::Ignored);
+
+        res.and(match self.focus {
+            // If we are on the content, we can only go to the buttons.
+            DialogFocus::Content => self.on_event_content(event, needs_focus),
+            // If we are on a button, we have more choice
+            DialogFocus::Button(i) => self.on_event_button(event, i),
+        })
+    }
+
     // An event is received while the content is in focus
-    fn on_event_content(&mut self, event: Event) -> EventResult {
-        match self
+    fn on_event_content(&mut self, event: Event, needs_focus: bool) -> EventResult {
+        let result = self
             .content
-            .on_event(event.relativized((self.padding + self.borders).top_left()))
+            .on_event(event.relativized((self.padding + self.borders).top_left()));
+        match self
+            .content_focus
+            .after_child_event(&mut self.content, result, needs_focus)
         {
             EventResult::Ignored => {
                 if self.buttons.is_empty() {
@@ -657,11 +721,7 @@ impl Dialog {
                             if key == Key::Tab || key == self.navigation().to_buttons =>
                         {
                             // Start from the first button.
-                            self.focus = DialogFocus::Button(0);
-
-                            // Return the content's FocusLost trigger, but also make sure it is
-                            // consumed.
-                            EventResult::Consumed(None).and(self.content.on_event(Event::FocusLost))
+                            EventResult::consumed().and(self.focus_button(0))
                         }
                         _ => EventResult::Ignored,
                     }
@@ -683,25 +743,13 @@ impl Dialog {
         match result {
             EventResult::Ignored => {
                 match event {
-                    Event::Key(key) if key == navigation.to_content => {
-                        if let Ok(res) = self
-                            .content
-                            .take_focus(Direction::Abs(navigation.buttons_side))
-                        {
-                            self.focus = DialogFocus::Content;
-                            EventResult::consumed().and(res)
-                        } else {
-                            EventResult::Ignored
-                        }
-                    }
+                    Event::Key(key) if key == navigation.to_content => self
+                        .offer_content(Direction::Abs(navigation.buttons_side))
+                        .unwrap_or(EventResult::Ignored),
                     Event::Shift(Key::Tab) if self.focus == DialogFocus::Button(0) => {
                         // If we're at the first button, jump back to the content.
-                        if let Ok(res) = self.content.take_focus(Direction::back()) {
-                            self.focus = DialogFocus::Content;
-                            EventResult::consumed().and(res)
-                        } else {
-                            EventResult::Ignored
-                        }
+                        self.offer_content(Direction::back())
+                            .unwrap_or(EventResult::Ignored)
                     }
                     Event::Shift(Key::Tab) => {
                         // Otherwise, jump to the previous button.
@@ -969,12 +1017,13 @@ impl Dialog {
                 // If position fits there...
                 position.fits_in_rect(*btn.offset.lock(), btn.button.size)
             }) {
+                self.content_focus.container_took();
                 return Some(self.set_focus(DialogFocus::Button(i)));
             } else if self.is_over_content(position)
-                && let Ok(res) = self.content.take_focus(Direction::none())
+                && let Ok(res) = self.offer_content(Direction::none())
             {
                 // Or did we click the content?
-                self.focus = DialogFocus::Content;
+                self.content_focus.container_took();
                 return Some(res);
             }
         }
@@ -1091,29 +1140,22 @@ impl View for Dialog {
             .layout(size.saturating_sub(Vec2::from_major_minor(across, buttons_room, 0)));
 
         self.invalidated = false;
+
+        if self.focus == DialogFocus::Content {
+            self.content_focus.after_layout(&mut self.content);
+        }
     }
 
     fn on_event(&mut self, event: Event) -> EventResult {
-        // A wheel over the content scrolls it (or whatever it contains) and
-        // does not move focus onto a button or a form control. A wheel over a
-        // button does nothing with the focus either.
-        if let Some(result) = self.on_wheel(&event) {
-            return result;
-        }
-
-        // First: some mouse events can instantly change the focus.
-        let res = self
-            .check_focus_grab(&event)
-            .unwrap_or(EventResult::Ignored);
-
         let dismiss = self.dismiss_events.contains(&event);
 
-        let handled = res.and(match self.focus {
-            // If we are on the content, we can only go to the buttons.
-            DialogFocus::Content => self.on_event_content(event),
-            // If we are on a button, we have more choice
-            DialogFocus::Button(i) => self.on_event_button(event, i),
-        });
+        let handled = if event == Event::FocusLost {
+            self.content_focus.container_lost(Some(&mut self.content))
+        } else {
+            let needs_focus = needs_focus(&event);
+            let result = self.handle_event(event, needs_focus);
+            self.content_focus.after_event(result, needs_focus)
+        };
 
         match handled {
             EventResult::Ignored if dismiss => EventResult::with_cb(Self::dismiss),
@@ -1122,72 +1164,9 @@ impl View for Dialog {
     }
 
     fn take_focus(&mut self, source: Direction) -> Result<EventResult, CannotFocus> {
-        match source {
-            Direction::Abs(Absolute::None) => {
-                // Only reject focus if no buttons and no focus-taking content.
-                // Also fix focus if we're focusing the wrong thing.
-                match (self.focus, !self.buttons.is_empty()) {
-                    (DialogFocus::Button(_), true) => {
-                        // Focus stays on the button.
-                        Ok(EventResult::Consumed(None))
-                    }
-                    (DialogFocus::Button(_), false) => {
-                        let res = self.content.take_focus(source);
-                        if res.is_ok() {
-                            self.focus = DialogFocus::Content;
-                        }
-                        res
-                    }
-                    (DialogFocus::Content, false) => self.content.take_focus(source),
-                    (DialogFocus::Content, true) => {
-                        // Content had focus, but now refuses to take it again. So it loses it.
-                        match self.content.take_focus(source) {
-                            Ok(res) => Ok(res),
-                            Err(CannotFocus) => {
-                                self.focus = DialogFocus::Button(0);
-                                Ok(self
-                                    .content
-                                    .on_event(Event::FocusLost)
-                                    .and(EventResult::consumed()))
-                            }
-                        }
-                    }
-                }
-            }
-            source if !self.is_buttons_first(source) => {
-                // Forward focus: content, then buttons
-                if let Ok(res) = self.content.take_focus(source) {
-                    self.focus = DialogFocus::Content;
-                    Ok(res)
-                } else if self.buttons.is_empty() {
-                    Err(CannotFocus)
-                } else {
-                    let mut result = EventResult::consumed();
-                    if self.focus == DialogFocus::Content {
-                        // The content had focus, but now refuses to take it.
-                        result = result.and(self.content.on_event(Event::FocusLost));
-                    }
-                    self.focus = DialogFocus::Button(0);
-                    Ok(result)
-                }
-            }
-            _ => {
-                // Back focus: first buttons, then content
-                if !self.buttons.is_empty() {
-                    let mut result = EventResult::consumed();
-                    if self.focus == DialogFocus::Content {
-                        result = result.and(self.content.on_event(Event::FocusLost));
-                    }
-                    self.focus = DialogFocus::Button(self.buttons.len() - 1);
-                    Ok(result)
-                } else if let Ok(res) = self.content.take_focus(source) {
-                    self.focus = DialogFocus::Content;
-                    Ok(res)
-                } else {
-                    Err(CannotFocus)
-                }
-            }
-        }
+        let taken = self.focus_from(source)?;
+        self.content_focus.container_took();
+        Ok(taken)
     }
 
     fn call_on_any(&mut self, selector: &Selector, callback: AnyCb) {
@@ -1195,11 +1174,10 @@ impl View for Dialog {
     }
 
     fn focus_view(&mut self, selector: &Selector) -> Result<EventResult, ViewNotFound> {
-        let res = self.content.focus_view(selector);
-        if res.is_ok() {
-            self.set_focus(DialogFocus::Content);
-        }
-        res
+        let taken = self.content.focus_view(selector)?;
+        self.focus = DialogFocus::Content;
+        self.content_focus.container_took();
+        Ok(self.content_focus.child_took(taken))
     }
 
     fn important_area(&self, _: Vec2) -> Rect {
@@ -1285,6 +1263,7 @@ mod tests {
     use super::*;
     use crate::buffer::PrintBuffer;
     use crate::theme::Theme;
+    use crate::views::focus_tests::{FocusLog, logged};
     use std::cell::RefCell;
 
     fn esc_dismisses(dialog: Dialog) -> (bool, usize) {
@@ -1615,6 +1594,44 @@ mod tests {
 
         dialog.set_button_orientation(Orientation::Horizontal);
         assert!(dialog.needs_relayout());
+    }
+
+    #[test]
+    fn removing_buttons_keeps_the_focus_valid() {
+        let mut dialog = checkbox_dialog(Orientation::Horizontal);
+        dialog.set_focus(DialogFocus::Button(1));
+        dialog.add_button("Other", |_| ());
+        dialog.remove_button(0);
+        assert_eq!(dialog.focus(), DialogFocus::Button(0));
+        dialog.set_focus(DialogFocus::Button(1));
+        dialog.remove_button(1);
+        assert_eq!(dialog.focus(), DialogFocus::Button(0));
+        dialog.on_event(Event::Char('q'));
+        dialog.remove_button(0);
+        assert_eq!(dialog.focus(), DialogFocus::Content);
+        dialog.on_event(Event::Char('q'));
+    }
+
+    #[test]
+    fn dismiss_on_focus_lost() {
+        let mut dialog = Dialog::text("a").dismiss_on(Event::FocusLost);
+        assert!(dialog.on_event(Event::FocusLost).is_consumed());
+    }
+
+    #[test]
+    fn new_content_takes_the_focus() {
+        let log = FocusLog::default();
+        let mut dialog = Dialog::around(logged("old", &log)).button("Ok", |_| ());
+        dialog.take_focus(Direction::none()).unwrap();
+        dialog.set_content(logged("new", &log));
+        dialog.layout(Vec2::new(20, 5));
+        assert_eq!(press(&mut dialog, Key::Tab), DialogFocus::Button(0));
+
+        // A new content does not take the focus from the button.
+        dialog.set_content(logged("other", &log));
+        dialog.layout(Vec2::new(20, 5));
+        dialog.set_focus(DialogFocus::Content);
+        assert_eq!(*log.lock(), ["+old", "+new", "-new", "+other"]);
     }
 
     #[test]

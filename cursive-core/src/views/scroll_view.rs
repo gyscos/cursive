@@ -3,6 +3,7 @@ use crate::{
     direction::Direction,
     event::{AnyCb, Event, EventResult},
     view::{CannotFocus, ScrollStrategy, Selector, View, ViewNotFound, scroll},
+    views::child_focus::{ChildFocus, needs_focus},
 };
 
 use std::sync::Arc;
@@ -14,6 +15,9 @@ type ScrollCallback = dyn Fn(&mut Cursive, Rect) + Send + Sync;
 pub struct ScrollView<V> {
     /// The wrapped view.
     inner: V,
+
+    // The inner view can refuse the focus when this view takes it to scroll.
+    inner_focus: ChildFocus,
 
     core: scroll::Core,
 
@@ -33,6 +37,7 @@ impl<V> ScrollView<V> {
     pub fn new(inner: V) -> Self {
         ScrollView {
             inner,
+            inner_focus: ChildFocus::new(),
             core: scroll::Core::new(),
             inner_key: None,
             on_scroll: Arc::new(|_, _| EventResult::Ignored),
@@ -382,10 +387,18 @@ where
     }
 
     fn on_event(&mut self, event: Event) -> EventResult {
+        let needs_focus = needs_focus(&event);
         match scroll::on_event(
             self,
             event,
-            |s, e| s.inner.on_event(e),
+            |s, e| {
+                if e == Event::FocusLost {
+                    return s.inner_focus.container_lost(Some(&mut s.inner));
+                }
+                let result = s.inner.on_event(e);
+                s.inner_focus
+                    .after_child_event(&mut s.inner, result, needs_focus)
+            },
             |s, si| s.inner.important_area(si),
         ) {
             EventResult::Ignored => EventResult::Ignored,
@@ -425,15 +438,17 @@ where
     }
 
     fn focus_view(&mut self, selector: &Selector) -> Result<EventResult, ViewNotFound> {
-        self.inner.focus_view(selector).inspect(|_res| {
-            self.scroll_to_important_area();
-        })
+        let taken = self.inner.focus_view(selector)?;
+        self.scroll_to_important_area();
+        Ok(self.inner_focus.child_took(taken))
     }
 
     fn take_focus(&mut self, source: Direction) -> Result<EventResult, CannotFocus> {
         // If the inner view takes focus, re-align the important area.
         match self.inner.take_focus(source) {
             Ok(res) => {
+                let res = self.inner_focus.child_took(res);
+
                 // Don't do anything if we come from `None`
                 if source != Direction::none() {
                     self.scroll_to_important_area();

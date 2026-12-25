@@ -1,0 +1,352 @@
+//! Checks that views get matching focus events: one or more `take_focus`, then one `FocusLost`.
+
+use crate::{
+    Rect, Vec2,
+    direction::Direction,
+    event::{Event, EventResult, Key, MouseButton, MouseEvent},
+    view::{CannotFocus, Nameable, Resizable, Selector, View},
+    views::{
+        Canvas, CircularFocus, Dialog, EnableableView, FixedLayout, FocusTracker, HideableView,
+        LinearLayout, ListView, ScrollView, TabView,
+    },
+};
+use parking_lot::Mutex;
+use std::sync::Arc;
+
+/// The focus events of several views, in order.
+pub(crate) type FocusLog = Arc<Mutex<Vec<String>>>;
+
+/// A view that logs `+name` when it takes the focus, and `-name` when it loses it. It uses `x`.
+pub(crate) fn logged(name: impl Into<String>, log: &FocusLog) -> Canvas<()> {
+    let name = name.into();
+    let taken = (format!("+{name}"), log.clone());
+    let lost = (format!("-{name}"), log.clone());
+    Canvas::new(())
+        .with_required_size(|_, _| Vec2::new(1, 1))
+        .with_take_focus(move |_, _| {
+            taken.1.lock().push(taken.0.clone());
+            Ok(EventResult::consumed())
+        })
+        .with_on_event(move |_, event| match event {
+            Event::FocusLost => {
+                lost.1.lock().push(lost.0.clone());
+                EventResult::Ignored
+            }
+            Event::Char('x') => EventResult::consumed(),
+            _ => EventResult::Ignored,
+        })
+}
+
+const SIZE: Vec2 = Vec2 { x: 20, y: 6 };
+
+type Container = fn(&FocusLog) -> Box<dyn View>;
+
+/// Containers with the views `a` and `b`. `b` has a name.
+const CONTAINERS: [(&str, Container); 11] = [
+    ("LinearLayout", |log| {
+        Box::new(
+            LinearLayout::vertical()
+                .child(logged("a", log))
+                .child(logged("b", log).with_name("b")),
+        )
+    }),
+    ("FixedLayout", |log| {
+        Box::new(
+            FixedLayout::new()
+                .child(Rect::from_size((0, 0), (1, 1)), logged("a", log))
+                .child(
+                    Rect::from_size((0, 1), (1, 1)),
+                    logged("b", log).with_name("b"),
+                ),
+        )
+    }),
+    ("ListView", |log| {
+        Box::new(
+            ListView::new()
+                .child("", logged("a", log))
+                .child("", logged("b", log).with_name("b")),
+        )
+    }),
+    ("Dialog", |log| {
+        Box::new(Dialog::around(logged("b", log).with_name("b")).button("Ok", |_| ()))
+    }),
+    ("TabView", |log| {
+        Box::new(
+            TabView::new()
+                .tab("A", logged("a", log))
+                .tab("B", logged("b", log).with_name("b")),
+        )
+    }),
+    ("nested ListView", |log| {
+        let list = ListView::new()
+            .child("", logged("a", log))
+            .child("", logged("b", log).with_name("b"));
+        Box::new(LinearLayout::vertical().child(list).child(logged("c", log)))
+    }),
+    ("nested Dialog", |log| {
+        let dialog = Dialog::around(logged("b", log).with_name("b")).button("Ok", |_| ());
+        let layout = FixedLayout::new()
+            .child(Rect::from_size((0, 0), (20, 5)), dialog)
+            .child(Rect::from_size((0, 5), (1, 1)), logged("a", log));
+        Box::new(CircularFocus::new(layout).wrap_tab())
+    }),
+    ("ListView with a nested layout", |log| {
+        let layout = LinearLayout::horizontal()
+            .child(logged("a", log))
+            .child(logged("b", log).with_name("b"));
+        Box::new(
+            ListView::new()
+                .child("", layout)
+                .child("", logged("c", log))
+                .child("", logged("d", log)),
+        )
+    }),
+    ("ListView with a nested Dialog", |log| {
+        let dialog = Dialog::around(logged("b", log).with_name("b")).button("Ok", |_| ());
+        Box::new(
+            ListView::new()
+                .child("", dialog)
+                .child("", logged("c", log)),
+        )
+    }),
+    ("ScrollView", |log| {
+        let list = ListView::new()
+            .child("", logged("a", log))
+            .child("", logged("b", log).with_name("b"));
+        Box::new(ScrollView::new(list))
+    }),
+    ("ScrollView with a view that refuses the focus", |log| {
+        let text = logged("a", log)
+            .with_take_focus(|_, _| Err(CannotFocus))
+            .fixed_height(20);
+        Box::new(
+            LinearLayout::vertical()
+                .child(ScrollView::new(text))
+                .child(logged("b", log).with_name("b")),
+        )
+    }),
+];
+
+fn click(view: &mut dyn View, position: Vec2) {
+    drop(view.on_event(Event::Mouse {
+        offset: Vec2::zero(),
+        position,
+        event: MouseEvent::Press(MouseButton::Left),
+    }));
+}
+
+type Operation = fn(&mut dyn View);
+
+const OPS: [(&str, Operation); 18] = [
+    ("take none", |view| drop(view.take_focus(Direction::none()))),
+    ("take front", |view| {
+        drop(view.take_focus(Direction::front()))
+    }),
+    ("take back", |view| drop(view.take_focus(Direction::back()))),
+    ("lost", |view| drop(view.on_event(Event::FocusLost))),
+    ("Tab", |view| drop(view.on_event(Event::Key(Key::Tab)))),
+    ("Shift+Tab", |view| {
+        drop(view.on_event(Event::Shift(Key::Tab)))
+    }),
+    ("Down", |view| drop(view.on_event(Event::Key(Key::Down)))),
+    ("Up", |view| drop(view.on_event(Event::Key(Key::Up)))),
+    ("x", |view| drop(view.on_event(Event::Char('x')))),
+    ("q", |view| drop(view.on_event(Event::Char('q')))),
+    ("PageDown", |view| {
+        drop(view.on_event(Event::Key(Key::PageDown)))
+    }),
+    ("Home", |view| drop(view.on_event(Event::Key(Key::Home)))),
+    ("End", |view| drop(view.on_event(Event::Key(Key::End)))),
+    ("Refresh", |view| drop(view.on_event(Event::Refresh))),
+    ("click 0", |view| click(view, Vec2::new(0, 0))),
+    ("click 1", |view| click(view, Vec2::new(2, 1))),
+    ("layout", |view| view.layout(SIZE)),
+    ("focus b", |view| {
+        drop(view.focus_view(&Selector::Name("b")))
+    }),
+];
+
+#[test]
+fn focus_events_match_in_every_container() {
+    const LEN: u32 = 3;
+
+    for (name, container) in CONTAINERS {
+        for sequence in 0..OPS.len().pow(LEN) {
+            let ops: Vec<_> = (0..LEN)
+                .map(|i| OPS[sequence / OPS.len().pow(i) % OPS.len()])
+                .collect();
+            let log = FocusLog::default();
+            let mut view = container(&log);
+            view.required_size(SIZE);
+            view.layout(SIZE);
+            for (_, op) in &ops {
+                op(&mut *view);
+            }
+            let ops: Vec<_> = ops.iter().map(|(name, _)| name).collect();
+            view.on_event(Event::FocusLost);
+
+            let entries = log.lock();
+            let mut open = Vec::new();
+            for entry in &*entries {
+                let (sign, child) = entry.split_at(1);
+                let was_open = open.contains(&child);
+                open.retain(|name| *name != child);
+                if sign == "+" {
+                    open.push(child);
+                } else {
+                    assert!(was_open, "{name}, {ops:?}: extra FocusLost in {entries:?}");
+                }
+            }
+            assert!(
+                open.is_empty(),
+                "{name}, {ops:?}: no FocusLost in {entries:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_disabled_or_hidden_view_loses_the_focus() {
+    let log = FocusLog::default();
+    let mut view = EnableableView::new(logged("a", &log));
+    view.take_focus(Direction::none()).unwrap();
+    view.disable();
+    view.on_event(Event::FocusLost);
+
+    let mut view = HideableView::new(logged("b", &log));
+    view.take_focus(Direction::none()).unwrap();
+    view.hide();
+    view.on_event(Event::FocusLost);
+    assert_eq!(*log.lock(), ["+a", "-a", "+b", "-b"]);
+}
+
+#[test]
+fn a_child_that_replaces_the_focused_one_takes_the_focus() {
+    let log = FocusLog::default();
+    let area = Rect::from_size((0, 0), (1, 1));
+    let mut layout = FixedLayout::new().child(area, logged("old", &log));
+    layout.take_focus(Direction::none()).unwrap();
+    layout.remove_child(0);
+    layout.add_child(area, logged("new", &log));
+    layout.layout(SIZE);
+    layout.on_event(Event::FocusLost);
+    assert_eq!(*log.lock(), ["+old", "+new", "-new"]);
+}
+
+#[test]
+fn a_list_does_not_focus_a_row_without_having_the_focus() {
+    let log = FocusLog::default();
+    let area = Rect::from_size((0, 0), (1, 1));
+    let mut layout = FixedLayout::new().child(area, ListView::new());
+    layout.take_focus(Direction::none()).unwrap_err();
+    let list = layout.get_child_mut(0).unwrap();
+    let list = list.downcast_mut::<ListView>().unwrap();
+    list.add_child("", logged("row", &log));
+    layout.on_event(Event::Refresh);
+    assert!(log.lock().is_empty());
+
+    layout.on_event(Event::Char('x'));
+    layout.on_event(Event::FocusLost);
+    assert_eq!(log.lock().last().unwrap(), "-row");
+}
+
+#[test]
+fn a_tracker_around_a_named_view_sees_the_focus() {
+    let log = FocusLog::default();
+    let push = |entry: &'static str| {
+        let log = log.clone();
+        move |_: &mut _| {
+            log.lock().push(entry.to_string());
+            EventResult::Ignored
+        }
+    };
+    let silent = Canvas::new(()).with_take_focus(|_, _| Ok(EventResult::consumed()));
+    let tracker = FocusTracker::new(silent.with_name("tracked"))
+        .on_focus(push("+tracked"))
+        .on_focus_lost(push("-tracked"));
+    let mut layout = LinearLayout::vertical()
+        .child(logged("a", &log))
+        .child(tracker);
+    layout.take_focus(Direction::none()).unwrap();
+    layout.focus_view(&Selector::Name("tracked")).unwrap();
+    layout.on_event(Event::FocusLost);
+    assert_eq!(*log.lock(), ["+a", "+tracked", "-a", "-tracked"]);
+}
+
+#[test]
+fn a_changed_list_does_not_take_the_focus_of_another_view() {
+    let log = FocusLog::default();
+    let mut layout = LinearLayout::vertical()
+        .child(ListView::new().child("", logged("row", &log)))
+        .child(logged("b", &log).with_name("b"));
+    layout.take_focus(Direction::none()).unwrap();
+    layout.set_focus_index(1).unwrap();
+    let list = layout.get_child_mut(0).unwrap();
+    list.downcast_mut::<ListView>().unwrap().row_mut(0);
+    log.lock().clear();
+    layout.focus_view(&Selector::Name("b")).unwrap();
+    assert_eq!(*log.lock(), ["+b"]);
+}
+
+#[test]
+fn rows_that_a_list_passes_over_return_their_callbacks() {
+    let log = FocusLog::default();
+    let row = |name: &str| {
+        let push = |entry: String| {
+            let log = log.clone();
+            move |_: &mut _| {
+                let (entry, log) = (entry.clone(), log.clone());
+                EventResult::with_cb(move |_| log.lock().push(entry.clone()))
+            }
+        };
+        FocusTracker::new(logged(name, &FocusLog::default()))
+            .on_focus(push(format!("+{name}")))
+            .on_focus_lost(push(format!("-{name}")))
+    };
+    let mut list = ListView::new()
+        .child("", row("a"))
+        .child("", row("b"))
+        .child("", row("c"));
+    drop(list.take_focus(Direction::none()));
+    list.on_event(Event::Key(Key::PageDown))
+        .process(&mut crate::Cursive::new());
+    assert_eq!(*log.lock(), ["+b", "-b", "+c", "-a"]);
+}
+
+#[test]
+fn home_and_end_do_not_focus_the_rows_between() {
+    let log = FocusLog::default();
+    let mut list = ListView::new()
+        .child("", logged("a", &log))
+        .child("", logged("b", &log))
+        .child("", logged("c", &log));
+    list.take_focus(Direction::none()).unwrap();
+    list.on_event(Event::Key(Key::End));
+    assert_eq!(list.focus(), 2);
+    list.on_event(Event::Key(Key::Home));
+    assert_eq!(list.focus(), 0);
+    assert_eq!(*log.lock(), ["+a", "+c", "-a", "+a", "-c"]);
+}
+
+#[test]
+fn removing_children_keeps_the_focus_events_in_pairs() {
+    let log = FocusLog::default();
+    let mut list = ListView::new()
+        .child("", logged("a", &log))
+        .child("", logged("b", &log));
+    list.take_focus(Direction::none()).unwrap();
+    list.remove_child(0);
+    list.on_event(Event::Char('x'));
+    list.on_event(Event::FocusLost);
+    assert_eq!(std::mem::take(&mut *log.lock()), ["+a", "+b", "-b"]);
+
+    let area = |y| Rect::from_size((0, y), (1, 1));
+    let mut layout = FixedLayout::new()
+        .child(area(0), logged("a", &log))
+        .child(area(1), logged("b", &log));
+    layout.set_focus_index(1).unwrap();
+    layout.remove_child(0);
+    layout.layout(SIZE);
+    layout.on_event(Event::FocusLost);
+    assert_eq!(*log.lock(), ["+b", "-b"]);
+}

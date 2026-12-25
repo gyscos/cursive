@@ -3,6 +3,7 @@ use crate::{
     event::{AnyCb, Event, EventResult, Key, WheelPosition},
     rect::Rect,
     view::{CannotFocus, IntoBoxedView, Selector, ViewNotFound},
+    views::child_focus::{ChildFocus, needs_focus},
     {Printer, Vec2, View, With},
 };
 
@@ -31,6 +32,7 @@ use crate::{
 pub struct FixedLayout {
     children: Vec<Child>,
     focus: usize,
+    child_focus: ChildFocus,
 }
 
 // TODO: Add an option to have percentages as size/positions
@@ -56,6 +58,7 @@ impl FixedLayout {
         FixedLayout {
             children: Vec::new(),
             focus: 0,
+            child_focus: ChildFocus::new(),
         }
     }
 
@@ -86,18 +89,23 @@ impl FixedLayout {
         self.children
             .get_mut(index)
             .and_then(|child| child.view.take_focus(Direction::none()).ok())
-            .map(|res| self.set_focus_unchecked(index).and(res))
+            .map(|res| self.set_focus_unchecked(index, res))
             .ok_or(ViewNotFound)
     }
 
-    fn set_focus_unchecked(&mut self, index: usize) -> EventResult {
-        if index != self.focus {
-            let result = self.children[self.focus].view.on_event(Event::FocusLost);
-            self.focus = index;
-            result
-        } else {
-            EventResult::Consumed(None)
+    // Focuses a child that took the focus, and tells the previous one if it had taken it.
+    //
+    // `taken` is the result of taking the focus. Its callbacks run after the ones of the previous
+    // child.
+    fn set_focus_unchecked(&mut self, index: usize, taken: EventResult) -> EventResult {
+        if index == self.focus {
+            return self.child_focus.child_took(taken);
         }
+        let previous = std::mem::replace(&mut self.focus, index);
+        let lost = self
+            .child_focus
+            .leave_child(&mut *self.children[previous].view);
+        lost.and(self.child_focus.child_took(taken))
     }
 
     /// How many children are in this view.
@@ -131,6 +139,10 @@ impl FixedLayout {
     pub fn remove_child(&mut self, i: usize) -> Option<Box<dyn View>> {
         if i >= self.len() {
             return None;
+        }
+
+        if i == self.focus {
+            self.child_focus.forget_child();
         }
 
         if self.focus > i || (self.focus != 0 && self.focus == self.children.len() - 1) {
@@ -197,8 +209,7 @@ impl FixedLayout {
             .find_map(Child::focuser(source));
 
         if let Some((i, res)) = focus_res {
-            let lost = self.set_focus_unchecked(i);
-            return EventResult::consumed().and(lost).and(res);
+            return self.set_focus_unchecked(i, res);
         }
 
         EventResult::Ignored
@@ -225,8 +236,7 @@ impl FixedLayout {
             .find_map(Child::focuser(source));
 
         if let Some((i, res)) = focus_res {
-            let lost = self.set_focus_unchecked(i);
-            return EventResult::consumed().and(lost).and(res);
+            return self.set_focus_unchecked(i, res);
         }
         EventResult::Ignored
     }
@@ -251,6 +261,43 @@ impl FixedLayout {
         Some(EventResult::Ignored)
     }
 
+    // Handles any event except `FocusLost`.
+    fn handle_event(&mut self, event: Event, needs_focus: bool) -> EventResult {
+        if self.is_empty() {
+            return EventResult::Ignored;
+        }
+
+        if let Some(result) = self.on_wheel(&event) {
+            return result;
+        }
+
+        let res = self
+            .check_focus_grab(&event)
+            .unwrap_or(EventResult::Ignored);
+
+        let child = &mut self.children[self.focus];
+
+        let result = child
+            .view
+            .on_event(event.relativized(child.position.top_left()));
+        let result = self
+            .child_focus
+            .after_child_event(&mut *child.view, result, needs_focus);
+
+        res.and(match result {
+            EventResult::Ignored => match event {
+                Event::Shift(Key::Tab) => self.move_focus_rel(Relative::Front),
+                Event::Key(Key::Tab) => self.move_focus_rel(Relative::Back),
+                Event::Key(Key::Left) => self.move_focus_abs(Absolute::Left),
+                Event::Key(Key::Right) => self.move_focus_abs(Absolute::Right),
+                Event::Key(Key::Up) => self.move_focus_abs(Absolute::Up),
+                Event::Key(Key::Down) => self.move_focus_abs(Absolute::Down),
+                _ => EventResult::Ignored,
+            },
+            res => res,
+        })
+    }
+
     fn check_focus_grab(&mut self, event: &Event) -> Option<EventResult> {
         if let Event::Mouse {
             offset,
@@ -271,7 +318,9 @@ impl FixedLayout {
                 .filter(|(_, c)| c.position.contains(position))
                 .find_map(Child::focuser(Direction::none()))
             {
-                return Some(self.set_focus_unchecked(i).and(res));
+                let res = self.set_focus_unchecked(i, res);
+                self.child_focus.container_took();
+                return Some(res);
             }
         }
 
@@ -302,39 +351,22 @@ impl View for FixedLayout {
         for child in &mut self.children {
             child.view.layout(child.position.size());
         }
+
+        if let Some(child) = self.children.get_mut(self.focus) {
+            self.child_focus.after_layout(&mut *child.view);
+        }
     }
 
     fn on_event(&mut self, event: Event) -> EventResult {
-        if self.is_empty() {
-            return EventResult::Ignored;
+        if event == Event::FocusLost {
+            let child = self.children.get_mut(self.focus);
+            return self
+                .child_focus
+                .container_lost(child.map(|child| &mut *child.view));
         }
-
-        if let Some(result) = self.on_wheel(&event) {
-            return result;
-        }
-
-        let res = self
-            .check_focus_grab(&event)
-            .unwrap_or(EventResult::Ignored);
-
-        let child = &mut self.children[self.focus];
-
-        let result = child
-            .view
-            .on_event(event.relativized(child.position.top_left()));
-
-        res.and(match result {
-            EventResult::Ignored => match event {
-                Event::Shift(Key::Tab) => self.move_focus_rel(Relative::Front),
-                Event::Key(Key::Tab) => self.move_focus_rel(Relative::Back),
-                Event::Key(Key::Left) => self.move_focus_abs(Absolute::Left),
-                Event::Key(Key::Right) => self.move_focus_abs(Absolute::Right),
-                Event::Key(Key::Up) => self.move_focus_abs(Absolute::Up),
-                Event::Key(Key::Down) => self.move_focus_abs(Absolute::Down),
-                _ => EventResult::Ignored,
-            },
-            res => res,
-        })
+        let needs_focus = needs_focus(&event);
+        let result = self.handle_event(event, needs_focus);
+        self.child_focus.after_event(result, needs_focus)
     }
 
     fn important_area(&self, size: Vec2) -> Rect {
@@ -364,7 +396,9 @@ impl View for FixedLayout {
                 let focus_res = Self::circular_mut(self.focus, &mut self.children)
                     .find_map(Child::focuser(source));
                 if let Some((i, res)) = focus_res {
-                    return Ok(self.set_focus_unchecked(i).and(res));
+                    let res = self.set_focus_unchecked(i, res);
+                    self.child_focus.container_took();
+                    return Ok(res);
                 }
 
                 Err(CannotFocus)
@@ -373,7 +407,9 @@ impl View for FixedLayout {
                 let focus_res =
                     Self::iter_mut(source, &mut self.children).find_map(Child::focuser(source));
                 if let Some((i, res)) = focus_res {
-                    return Ok(self.set_focus_unchecked(i).and(res));
+                    let res = self.set_focus_unchecked(i, res);
+                    self.child_focus.container_took();
+                    return Ok(res);
                 }
 
                 Err(CannotFocus)
@@ -394,7 +430,9 @@ impl View for FixedLayout {
             .enumerate()
             .find_map(|(i, c)| c.view.focus_view(selector).ok().map(|res| (i, res)));
         if let Some((i, res)) = focus_res {
-            return Ok(self.set_focus_unchecked(i).and(res));
+            let res = self.set_focus_unchecked(i, res);
+            self.child_focus.container_took();
+            return Ok(res);
         }
 
         Err(ViewNotFound)

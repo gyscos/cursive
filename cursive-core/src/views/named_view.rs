@@ -1,4 +1,5 @@
 use crate::{
+    direction::Direction,
     event::{AnyCb, EventResult},
     view::{Selector, View, ViewNotFound, ViewWrapper},
 };
@@ -121,7 +122,14 @@ impl<T: View + 'static> ViewWrapper for NamedView<T> {
 
     fn wrap_focus_view(&mut self, selector: &Selector) -> Result<EventResult, ViewNotFound> {
         match selector {
-            &Selector::Name(name) if name == self.name => Ok(EventResult::Consumed(None)),
+            &Selector::Name(name) if name == self.name => {
+                // The view was found, even if it refuses the focus.
+                let taken = self.with_view_mut(|v| v.take_focus(Direction::none()));
+                Ok(match taken {
+                    Some(Ok(taken)) => EventResult::consumed().and(taken),
+                    _ => EventResult::consumed(),
+                })
+            }
             s => self
                 .view
                 .try_lock()
