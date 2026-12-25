@@ -135,25 +135,35 @@ fn click(view: &mut dyn View, position: Vec2) {
     }));
 }
 
-const OPS: [fn(&mut dyn View); 18] = [
-    |view| drop(view.take_focus(Direction::none())),
-    |view| drop(view.take_focus(Direction::front())),
-    |view| drop(view.take_focus(Direction::back())),
-    |view| drop(view.on_event(Event::FocusLost)),
-    |view| drop(view.on_event(Event::Key(Key::Tab))),
-    |view| drop(view.on_event(Event::Shift(Key::Tab))),
-    |view| drop(view.on_event(Event::Key(Key::Down))),
-    |view| drop(view.on_event(Event::Key(Key::Up))),
-    |view| drop(view.on_event(Event::Char('x'))),
-    |view| drop(view.on_event(Event::Char('q'))),
-    |view| drop(view.on_event(Event::Key(Key::PageDown))),
-    |view| drop(view.on_event(Event::Key(Key::Home))),
-    |view| drop(view.on_event(Event::Key(Key::End))),
-    |view| drop(view.on_event(Event::Refresh)),
-    |view| click(view, Vec2::new(0, 0)),
-    |view| click(view, Vec2::new(2, 1)),
-    |view| view.layout(SIZE),
-    |view| drop(view.focus_view(&Selector::Name("b"))),
+type Operation = fn(&mut dyn View);
+
+const OPS: [(&str, Operation); 18] = [
+    ("take none", |view| drop(view.take_focus(Direction::none()))),
+    ("take front", |view| {
+        drop(view.take_focus(Direction::front()))
+    }),
+    ("take back", |view| drop(view.take_focus(Direction::back()))),
+    ("lost", |view| drop(view.on_event(Event::FocusLost))),
+    ("Tab", |view| drop(view.on_event(Event::Key(Key::Tab)))),
+    ("Shift+Tab", |view| {
+        drop(view.on_event(Event::Shift(Key::Tab)))
+    }),
+    ("Down", |view| drop(view.on_event(Event::Key(Key::Down)))),
+    ("Up", |view| drop(view.on_event(Event::Key(Key::Up)))),
+    ("x", |view| drop(view.on_event(Event::Char('x')))),
+    ("q", |view| drop(view.on_event(Event::Char('q')))),
+    ("PageDown", |view| {
+        drop(view.on_event(Event::Key(Key::PageDown)))
+    }),
+    ("Home", |view| drop(view.on_event(Event::Key(Key::Home)))),
+    ("End", |view| drop(view.on_event(Event::Key(Key::End)))),
+    ("Refresh", |view| drop(view.on_event(Event::Refresh))),
+    ("click 0", |view| click(view, Vec2::new(0, 0))),
+    ("click 1", |view| click(view, Vec2::new(2, 1))),
+    ("layout", |view| view.layout(SIZE)),
+    ("focus b", |view| {
+        drop(view.focus_view(&Selector::Name("b")))
+    }),
 ];
 
 #[test]
@@ -163,15 +173,16 @@ fn focus_events_match_in_every_container() {
     for (name, container) in CONTAINERS {
         for sequence in 0..OPS.len().pow(LEN) {
             let ops: Vec<_> = (0..LEN)
-                .map(|i| sequence / OPS.len().pow(i) % OPS.len())
+                .map(|i| OPS[sequence / OPS.len().pow(i) % OPS.len()])
                 .collect();
             let log = FocusLog::default();
             let mut view = container(&log);
             view.required_size(SIZE);
             view.layout(SIZE);
-            for &op in &ops {
-                OPS[op](&mut *view);
+            for (_, op) in &ops {
+                op(&mut *view);
             }
+            let ops: Vec<_> = ops.iter().map(|(name, _)| name).collect();
             view.on_event(Event::FocusLost);
 
             let entries = log.lock();
@@ -297,7 +308,45 @@ fn rows_that_a_list_passes_over_return_their_callbacks() {
         .child("", row("b"))
         .child("", row("c"));
     drop(list.take_focus(Direction::none()));
-    list.on_event(Event::Key(Key::End))
+    list.on_event(Event::Key(Key::PageDown))
         .process(&mut crate::Cursive::new());
     assert_eq!(*log.lock(), ["+b", "-b", "+c", "-a"]);
+}
+
+#[test]
+fn home_and_end_do_not_focus_the_rows_between() {
+    let log = FocusLog::default();
+    let mut list = ListView::new()
+        .child("", logged("a", &log))
+        .child("", logged("b", &log))
+        .child("", logged("c", &log));
+    list.take_focus(Direction::none()).unwrap();
+    list.on_event(Event::Key(Key::End));
+    assert_eq!(list.focus(), 2);
+    list.on_event(Event::Key(Key::Home));
+    assert_eq!(list.focus(), 0);
+    assert_eq!(*log.lock(), ["+a", "+c", "-a", "+a", "-c"]);
+}
+
+#[test]
+fn removing_children_keeps_the_focus_events_in_pairs() {
+    let log = FocusLog::default();
+    let mut list = ListView::new()
+        .child("", logged("a", &log))
+        .child("", logged("b", &log));
+    list.take_focus(Direction::none()).unwrap();
+    list.remove_child(0);
+    list.on_event(Event::Char('x'));
+    list.on_event(Event::FocusLost);
+    assert_eq!(std::mem::take(&mut *log.lock()), ["+a", "+b", "-b"]);
+
+    let area = |y| Rect::from_size((0, y), (1, 1));
+    let mut layout = FixedLayout::new()
+        .child(area(0), logged("a", &log))
+        .child(area(1), logged("b", &log));
+    layout.set_focus_index(1).unwrap();
+    layout.remove_child(0);
+    layout.layout(SIZE);
+    layout.on_event(Event::FocusLost);
+    assert_eq!(*log.lock(), ["+b", "-b"]);
 }

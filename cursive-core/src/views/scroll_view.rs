@@ -439,7 +439,6 @@ where
 
     fn focus_view(&mut self, selector: &Selector) -> Result<EventResult, ViewNotFound> {
         let taken = self.inner.focus_view(selector)?;
-        self.inner_focus.container_took();
         self.scroll_to_important_area();
         Ok(self.inner_focus.child_took(taken))
     }
@@ -448,7 +447,6 @@ where
         // If the inner view takes focus, re-align the important area.
         match self.inner.take_focus(source) {
             Ok(res) => {
-                self.inner_focus.container_took();
                 let res = self.inner_focus.child_took(res);
 
                 // Don't do anything if we come from `None`

@@ -50,8 +50,9 @@
   `FocusTracker::on_focus` runs. It also runs when a view inside of the tracker is focused this way.
 - `EnableableView` and `HideableView` forward `Event::FocusLost` while disabled or hidden.
 - `Dialog::set_focus` gives the focus to the content when it moves there from a button.
-- `ListView` sends `Event::FocusLost` to the rows that PageUp, PageDown, Home and End pass over. An
-  event such as `Event::Refresh` no longer gives the focus to a row when the list does not have it.
+- `ListView` sends `Event::FocusLost` to the rows that PageUp and PageDown pass over. Home and End no
+  longer give the focus to the rows between. An event such as `Event::Refresh` no longer gives the
+  focus to a row when the list does not have it.
 - `Dialog::remove_button` keeps the same button focused. Fix a panic when the focused button was the
   last one and was removed.
 - Fix `LinearLayout::insert_child` and `swap_children` moving the focus to another view, when a child

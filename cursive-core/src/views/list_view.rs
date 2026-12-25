@@ -46,10 +46,12 @@ enum RowHit {
     Unknown,
 }
 
-/// Whether `ListView::focus` points at a child that currently has focus.
+/// Whether `ListView::focus` points at a selected child.
+///
+/// This does not change when the list loses the focus: see `ListView::child_focus`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FocusState {
-    /// The child at `focus` has focus.
+    /// The child at `focus` is selected: it took the focus.
     Settled,
     /// No child was focused yet (new or cleared list).
     ///
@@ -82,8 +84,7 @@ pub struct ListView {
     // Whether the child at `focus` actually has focus.
     focus_state: FocusState,
 
-    // Whether the child at `focus` has the focus. `focus_state` does not change when the list loses
-    // the focus, but this does.
+    // Whether the child at `focus` has the focus now.
     child_focus: ChildFocus,
 
     // Set when a scan found no focusable child, so events don't repeat it.
@@ -478,9 +479,34 @@ impl ListView {
         let Some((i, _, res)) = target else {
             return EventResult::Ignored;
         };
-        let res = passed.and(res).and(self.set_focus_unchecked(i));
+        passed.and(self.select(i, res))
+    }
 
-        res.and(self.on_select_result())
+    // Moves the focus to the last row that takes it, in the direction away from `source`.
+    fn jump_focus(&mut self, source: direction::Direction) -> EventResult {
+        let children = self.children.iter_mut().enumerate();
+        // Start from the far end, so that the rows on the way do not take the focus.
+        let target = match source.relative(direction::Orientation::Vertical) {
+            Some(direction::Relative::Front) => children
+                .skip(self.focus + 1)
+                .rev()
+                .find_map(|p| try_focus(p, source)),
+            Some(direction::Relative::Back) => {
+                children.take(self.focus).find_map(|p| try_focus(p, source))
+            }
+            None => None,
+        };
+        match target {
+            Some((i, res)) => self.select(i, res),
+            None => EventResult::Ignored,
+        }
+    }
+
+    // Completes a move of the focus by the user to a row that took it.
+    fn select(&mut self, index: usize, taken: EventResult) -> EventResult {
+        taken
+            .and(self.set_focus_unchecked(index))
+            .and(self.on_select_result())
     }
 
     /// Forwards a wheel event to the row under the cursor, without `take_focus`.
@@ -598,10 +624,10 @@ impl ListView {
             Event::Key(Key::PageUp) => self.move_focus(10, direction::Direction::down()),
             Event::Key(Key::PageDown) => self.move_focus(10, direction::Direction::up()),
             Event::Key(Key::Home) | Event::Ctrl(Key::Home) => {
-                self.move_focus(usize::MAX, direction::Direction::back())
+                self.jump_focus(direction::Direction::back())
             }
             Event::Key(Key::End) | Event::Ctrl(Key::End) => {
-                self.move_focus(usize::MAX, direction::Direction::front())
+                self.jump_focus(direction::Direction::front())
             }
             Event::Key(Key::Tab) => self.move_focus(1, direction::Direction::front()),
             Event::Shift(Key::Tab) => self.move_focus(1, direction::Direction::back()),
