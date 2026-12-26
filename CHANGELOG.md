@@ -20,6 +20,8 @@
   example.
 - Add `IndexedCow::try_from_str`.
 - Fix Esc not closing an empty `MenuPopup`, such as the popup of an empty menubar subtree.
+- `MenuPopup` skips disabled items and delimiters when opening and navigating. Right no longer
+  opens a disabled submenu.
 - Termion backend: support the arrow keys with Shift, Alt or Ctrl, Ctrl+Home, Ctrl+End and F12. They
   were reported as unknown events.
 - Mouse wheel events no longer move focus. The view under the cursor receives the
