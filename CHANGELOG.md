@@ -52,6 +52,7 @@
 - Focusing a view by its name, for example with `Cursive::focus_name`, now calls its `take_focus`, so
   `FocusTracker::on_focus` runs. It also runs when a view inside of the tracker is focused this way.
 - `EnableableView` and `HideableView` forward `Event::FocusLost` while disabled or hidden.
+- The callbacks of the first `take_focus` of a layer now run. They were dropped.
 - `Dialog::set_focus` gives the focus to the content when it moves there from a button.
 - `ListView` sends `Event::FocusLost` to the rows that PageUp and PageDown pass over. Home and End no
   longer give the focus to the rows between. An event such as `Event::Refresh` no longer gives the
@@ -105,6 +106,16 @@
 - `Printer` holds its `PrintBuffer` in a `RefCell` instead of an `RwLock`: `Printer::new` takes a
   `&RefCell<PrintBuffer>`, and `Printer` is no longer `Send`. Re-entrant printing now panics
   instead of deadlocking.
+- `StackView` and `ScreensView` move the focus when the top layer or the active screen changes. The
+  previous one receives `Event::FocusLost`, and the new one `take_focus`. For example, opening a
+  dialog or a menu runs the `FocusTracker::on_focus_lost` callback of the view behind it, and closing
+  it runs `on_focus` again. A layer keeps the focus while it can receive keys, such as behind a
+  `Modeless` layer. The focus moves during the next layout, and `Cursive` runs the callbacks after
+  the draw. If `focus_name` finds a view in a layer that does not have the focus, the next layout
+  gives the focus to this layer again, so `on_focus` can run twice. A covered layer that calls
+  `Cursive::pop_layer` on `Event::FocusLost` removes the layer above it. This includes
+  `Dialog::dismiss_on(Event::FocusLost)`, and `OnEventView` with
+  `EventTrigger::any()`.
 
 ### Theming
 

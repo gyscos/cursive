@@ -1,13 +1,14 @@
 //! Checks that views get matching focus events: one or more `take_focus`, then one `FocusLost`.
 
 use crate::{
-    Rect, Vec2,
+    Cursive, Rect, Vec2,
     direction::Direction,
     event::{Event, EventResult, Key, MouseButton, MouseEvent},
     view::{CannotFocus, Nameable, Resizable, Selector, View},
     views::{
         Canvas, CircularFocus, Dialog, EnableableView, FixedLayout, FocusTracker, HideableView,
-        LinearLayout, ListView, ScrollView, TabView,
+        LayerPosition, LinearLayout, ListView, ScreensView, ScrollView, StackView, TabView,
+        stack_view::Modeless,
     },
 };
 use parking_lot::Mutex;
@@ -349,4 +350,326 @@ fn removing_children_keeps_the_focus_events_in_pairs() {
     layout.layout(SIZE);
     layout.on_event(Event::FocusLost);
     assert_eq!(*log.lock(), ["+b", "-b"]);
+}
+
+/// The layers that a `StackView` must have, from back to front.
+#[derive(Default)]
+struct LayerModel {
+    layers: Vec<LayerInfo>,
+    added: usize,
+}
+
+#[derive(Clone)]
+struct LayerInfo {
+    name: String,
+    modal: bool,
+}
+
+impl LayerModel {
+    fn add(&mut self, stack: &mut StackView, log: &FocusLog, modal: bool) {
+        let name = self.added.to_string();
+        self.added += 1;
+        let view = logged(name.clone(), log).with_name(name.clone());
+        if modal {
+            stack.add_layer(view);
+        } else {
+            stack.add_layer(Modeless(view));
+        }
+        self.layers.push(LayerInfo { name, modal });
+    }
+
+    /// The names of the layers that can receive keys.
+    fn active(&self) -> Vec<&str> {
+        let first = self.layers.iter().rposition(|layer| layer.modal);
+        let active = &self.layers[first.unwrap_or(0)..];
+        active.iter().map(|layer| layer.name.as_str()).collect()
+    }
+}
+
+type LayerOperation = fn(&mut StackView, &mut LayerModel, &FocusLog);
+
+const LAYER_OPS: [(&str, LayerOperation); 9] = [
+    ("add", |stack, model, log| model.add(stack, log, true)),
+    ("add modeless", |stack, model, log| {
+        model.add(stack, log, false)
+    }),
+    ("pop", |stack, model, _| {
+        stack.pop_layer();
+        model.layers.pop();
+    }),
+    ("back to front", |stack, model, _| {
+        if !model.layers.is_empty() {
+            stack.move_to_front(LayerPosition::FromBack(0));
+            model.layers.rotate_left(1);
+        }
+    }),
+    ("front modeless", |stack, model, _| {
+        if let Some(layer) = model.layers.last_mut() {
+            stack.set_modal(LayerPosition::FromFront(0), false);
+            layer.modal = false;
+        }
+    }),
+    ("x", |stack, _, _| drop(stack.on_event(Event::Char('x')))),
+    ("focus back", |stack, model, _| {
+        if let Some(layer) = model.layers.first() {
+            stack.focus_view(&Selector::Name(&layer.name)).unwrap();
+        }
+    }),
+    ("lost", |stack, _, _| drop(stack.on_event(Event::FocusLost))),
+    ("layout", |stack, _, _| stack.layout(SIZE)),
+];
+
+#[test]
+fn the_layers_that_can_receive_keys_have_the_focus() {
+    const LEN: u32 = 5;
+
+    for sequence in 0..LAYER_OPS.len().pow(LEN) {
+        let ops: Vec<_> = (0..LEN)
+            .map(|i| LAYER_OPS[sequence / LAYER_OPS.len().pow(i) % LAYER_OPS.len()])
+            .collect();
+        let log = FocusLog::default();
+        let mut stack = StackView::new();
+        let mut model = LayerModel::default();
+        model.add(&mut stack, &log, true);
+        for (_, op) in &ops {
+            op(&mut stack, &mut model, &log);
+        }
+        let ops: Vec<_> = ops.iter().map(|(name, _)| name).collect();
+        drop(stack.take_focus(Direction::none()));
+        stack.layout(SIZE);
+
+        let mut focused = Vec::new();
+        for entry in &*log.lock() {
+            let (sign, layer) = entry.split_at(1);
+            let is_focused = focused.iter().any(|name| name == layer);
+            assert!(
+                sign == "+" || is_focused,
+                "{ops:?}: extra {entry} in {log:?}"
+            );
+            focused.retain(|name| name != layer);
+            if sign == "+" {
+                focused.push(layer.to_string());
+            }
+        }
+        // A removed layer does not lose the focus.
+        focused.retain(|name| model.layers.iter().any(|layer| layer.name == *name));
+        focused.sort();
+        let mut active = model.active();
+        active.sort();
+        assert_eq!(focused, active, "{ops:?}: {log:?}");
+    }
+}
+
+#[test]
+fn replacing_a_layer_does_not_focus_the_one_behind() {
+    let log = FocusLog::default();
+    let mut stack = StackView::new().layer(logged("main", &log));
+    stack.layout(SIZE);
+    stack.add_layer(logged("first", &log));
+    stack.layout(SIZE);
+    stack.pop_layer();
+    stack.add_layer(logged("second", &log));
+    stack.layout(SIZE);
+    stack.pop_layer();
+    stack.layout(SIZE);
+    assert_eq!(
+        *log.lock(),
+        ["+main", "-main", "+first", "+second", "+main"]
+    );
+}
+
+#[test]
+fn the_focus_follows_the_active_screen() {
+    let log = FocusLog::default();
+    let mut screens = ScreensView::new();
+    screens.add_screen(logged("a", &log).with_name("a"));
+    screens.add_screen(logged("b", &log).with_name("b"));
+    screens.layout(SIZE);
+    assert!(log.lock().is_empty(), "no focus before `take_focus`");
+
+    screens.take_focus(Direction::none()).unwrap();
+    screens.set_active_screen(1);
+    screens.layout(SIZE);
+    screens.set_active_screen(0);
+    screens.on_event(Event::Char('x'));
+    screens.focus_view(&Selector::Name("b")).unwrap();
+    screens.on_event(Event::FocusLost);
+    assert_eq!(
+        *log.lock(),
+        ["+a", "-a", "+b", "-b", "+a", "+b", "-a", "-b"]
+    );
+}
+
+/// A view with the given name, whose focus callbacks write in the log.
+fn tracked(name: &str, log: &FocusLog) -> impl View {
+    let push = |entry: String| {
+        let log = log.clone();
+        move |_: &mut _| {
+            let (entry, log) = (entry.clone(), log.clone());
+            EventResult::with_cb(move |_| log.lock().push(entry.clone()))
+        }
+    };
+    FocusTracker::new(logged(name, &FocusLog::default()))
+        .on_focus(push(format!("+{name}")))
+        .on_focus_lost(push(format!("-{name}")))
+}
+
+/// Runs a layout and all callbacks, and returns the new entries of the log.
+fn update(siv: &mut Cursive, log: &FocusLog) -> Vec<String> {
+    siv.layout(SIZE);
+    while siv.process_callback() {}
+    std::mem::take(&mut *log.lock())
+}
+
+#[test]
+fn cursive_runs_the_focus_callbacks_of_layers_and_screens() {
+    let log = FocusLog::default();
+    let mut siv = Cursive::new();
+    // A dumped `Cursive` must work like a new one.
+    siv.dump();
+
+    siv.add_layer(tracked("main", &log));
+    assert_eq!(update(&mut siv, &log), ["+main"]);
+    assert!(update(&mut siv, &log).is_empty());
+
+    siv.add_layer(tracked("dialog", &log));
+    assert_eq!(update(&mut siv, &log), ["-main", "+dialog"]);
+    siv.pop_layer();
+    assert_eq!(update(&mut siv, &log), ["+main"]);
+
+    let first = siv.active_screen();
+    siv.add_active_screen();
+    assert_eq!(update(&mut siv, &log), ["-main"]);
+    siv.add_layer(tracked("other", &log));
+    assert_eq!(update(&mut siv, &log), ["+other"]);
+    siv.set_screen(first);
+    assert_eq!(update(&mut siv, &log), ["-other", "+main"]);
+}
+
+#[test]
+fn focus_callbacks_of_the_layout_run_before_the_next_event() {
+    let log = FocusLog::default();
+    let mut siv = Cursive::new();
+    siv.add_layer(
+        LinearLayout::vertical()
+            .child(tracked("a", &log))
+            .child(tracked("b", &log)),
+    );
+    siv.layout(SIZE);
+    siv.on_event(Event::Key(Key::Down));
+    assert_eq!(update(&mut siv, &log), ["+a", "+b", "-a"]);
+}
+
+#[test]
+fn a_focus_change_without_callback_requests_a_frame() {
+    let mut siv = Cursive::new();
+    siv.add_layer(logged("main", &FocusLog::default()));
+    siv.layout(SIZE);
+    assert!(siv.process_callback());
+    siv.layout(SIZE);
+    assert!(!siv.process_callback());
+}
+
+#[test]
+fn a_layer_that_refused_the_focus_before_the_first_layout_gets_it() {
+    let log = FocusLog::default();
+    let scrolling = Canvas::new(false)
+        .with_layout(|is_ready, _| *is_ready = true)
+        .with_take_focus(|is_ready, _| is_ready.then(EventResult::consumed).ok_or(CannotFocus));
+    let tracker = log.clone();
+    let view = FocusTracker::new(scrolling).on_focus(move |_| {
+        tracker.lock().push("+a".to_string());
+        EventResult::consumed()
+    });
+    let mut stack = StackView::new().layer(view.with_name("a"));
+    stack.focus_view(&Selector::Name("a")).unwrap();
+    assert!(log.lock().is_empty());
+    stack.layout(SIZE);
+    assert_eq!(*log.lock(), ["+a"]);
+}
+
+#[test]
+fn a_stack_asks_its_layer_for_each_take_focus() {
+    let accepts = Arc::new(Mutex::new(true));
+    let layer_accepts = accepts.clone();
+    let layer = Canvas::new(()).with_take_focus(move |_, _| {
+        let accepts = *layer_accepts.lock();
+        accepts.then(EventResult::consumed).ok_or(CannotFocus)
+    });
+    let mut stack = StackView::new().layer(layer);
+    stack.layout(SIZE);
+    assert!(stack.take_focus(Direction::none()).is_ok());
+    *accepts.lock() = false;
+    assert!(stack.take_focus(Direction::none()).is_err());
+}
+
+#[test]
+fn a_new_layer_takes_the_focus_once() {
+    let log = FocusLog::default();
+    let mut siv = Cursive::new();
+    siv.add_layer(tracked("main", &log));
+    // The layer uses a key before its first layout.
+    siv.on_event(Event::Char('x'));
+    assert_eq!(update(&mut siv, &log), ["+main"]);
+
+    let first = siv.active_screen();
+    siv.add_active_screen();
+    assert_eq!(update(&mut siv, &log), ["-main"]);
+    siv.set_screen(first);
+    siv.on_event(Event::Char('x'));
+    assert_eq!(update(&mut siv, &log), ["+main"]);
+
+    siv.add_active_screen();
+    assert_eq!(update(&mut siv, &log), ["-main"]);
+    siv.set_screen(first);
+    siv.add_layer(tracked("dialog", &log));
+    assert_eq!(update(&mut siv, &log), ["+dialog"]);
+    assert!(update(&mut siv, &log).is_empty());
+}
+
+#[test]
+fn an_empty_stack_refuses_the_focus() {
+    let mut stack = StackView::new().layer(logged("a", &FocusLog::default()));
+    stack.layout(SIZE);
+    stack.pop_layer();
+    assert!(stack.take_focus(Direction::none()).is_err());
+}
+
+#[test]
+fn a_focus_callback_that_quits_stops_the_event() {
+    let mut siv = Cursive::new();
+    let view = FocusTracker::new(logged("a", &FocusLog::default()))
+        .on_focus(|_| EventResult::with_cb(Cursive::quit));
+    siv.add_layer(view);
+    siv.add_global_callback('q', |_| panic!("the event was handled after `quit`"));
+    siv.layout(SIZE);
+    siv.on_event(Event::Char('q'));
+    assert!(!siv.is_running());
+}
+
+#[test]
+fn a_covered_layer_keeps_its_inner_focus() {
+    type Layer = fn(LinearLayout) -> Box<dyn View>;
+    let layers: [Layer; 3] = [
+        |content| Box::new(content),
+        |content| Box::new(Dialog::around(content).button("Ok", |_| ())),
+        |content| Box::new(ScrollView::new(content)),
+    ];
+    for (i, layer) in layers.into_iter().enumerate() {
+        let log = FocusLog::default();
+        let mut siv = Cursive::new();
+        siv.add_layer(layer(
+            LinearLayout::vertical()
+                .child(tracked("a", &log))
+                .child(tracked("b", &log)),
+        ));
+        update(&mut siv, &log);
+        siv.on_event(Event::Key(Key::Down));
+        assert_eq!(update(&mut siv, &log), ["+b", "-a"], "layer {i}");
+
+        siv.add_layer(Dialog::info("covers the layer"));
+        assert_eq!(update(&mut siv, &log), ["-b"], "layer {i}");
+        siv.pop_layer();
+        assert_eq!(update(&mut siv, &log), ["+b"], "layer {i}");
+    }
 }

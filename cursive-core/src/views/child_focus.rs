@@ -91,6 +91,14 @@ impl ChildFocus {
         pending.and(child.on_event(Event::FocusLost))
     }
 
+    /// Tells the current child that it loses the focus, before another one becomes the current one.
+    ///
+    /// Unlike in [`Self::move_child`], the new child did not take the focus yet. The callbacks wait.
+    pub fn switch_child(&mut self, previous: &mut dyn View) {
+        self.pending = self.leave_child(previous);
+        self.state = State::Unset;
+    }
+
     /// Forgets the current child, which was removed or replaced.
     ///
     /// Its waiting callbacks are not relevant anymore.
@@ -162,7 +170,8 @@ impl ChildFocus {
         }
     }
 
-    fn take_pending(&mut self) -> EventResult {
+    /// Takes the callbacks that are waiting.
+    pub fn take_pending(&mut self) -> EventResult {
         std::mem::replace(&mut self.pending, EventResult::Ignored)
     }
 }

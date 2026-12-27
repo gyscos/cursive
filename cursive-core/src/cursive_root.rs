@@ -76,6 +76,11 @@ pub type CbSink = Sender<Box<dyn FnOnce(&mut Cursive) + Send>>;
 
 new_default!(Cursive);
 
+fn new_root() -> RootView {
+    let screens = views::ScreensView::single_screen(views::StackView::new());
+    views::OnEventView::new(screens.into_root())
+}
+
 impl Cursive {
     /// Creates a new Cursive root, and initialize the back-end.
     ///
@@ -91,9 +96,7 @@ impl Cursive {
 
         let mut cursive = Cursive {
             theme,
-            root: views::OnEventView::new(views::ScreensView::single_screen(
-                views::StackView::new(),
-            )),
+            root: new_root(),
             menubar: views::Menubar::new(),
             last_size: Vec2::zero(),
             needs_clear: true,
@@ -123,6 +126,18 @@ impl Cursive {
         let size = size.saturating_sub((0, offset));
         // One pass for the whole tree, so containers can share memoized sizes.
         crate::view::layout_pass::in_layout_pass(|| self.root.layout(size));
+    }
+
+    /// Runs the callbacks of the focus changes that happened during the last layout.
+    ///
+    /// They can change the view tree, so they must not run between the layout and the draw.
+    ///
+    /// Returns `true` if the focus changed, even without callbacks: the views may have changed too.
+    fn run_focus_callbacks(&mut self) -> bool {
+        let result = self.root.get_inner_mut().take_focus_callbacks();
+        let has_changed = result.is_consumed();
+        result.process(self);
+        has_changed
     }
 
     pub(crate) fn draw(&mut self, buffer: &RefCell<crate::buffer::PrintBuffer>) {
@@ -874,6 +889,8 @@ impl Cursive {
 
     /// Add a layer to the current screen.
     ///
+    /// It takes the focus during the next layout. See [`StackView`](views::StackView).
+    ///
     /// # Examples
     ///
     /// ```rust
@@ -900,6 +917,9 @@ impl Cursive {
     }
 
     /// Convenient method to remove a layer from the current screen.
+    ///
+    /// The layer behind it takes the focus during the next layout. See
+    /// [`StackView`](views::StackView).
     pub fn pop_layer(&mut self) -> Option<Box<dyn View>> {
         self.screen_mut().pop_layer()
     }
@@ -915,6 +935,13 @@ impl Cursive {
     /// * The view tree will be handled the event.
     /// * If ignored, global_callbacks will be checked for this event.
     pub fn on_event(&mut self, event: Event) {
+        // This event can move the focus again, so the callbacks of older changes must run first.
+        let was_running = self.running;
+        self.run_focus_callbacks();
+        if was_running && !self.running {
+            return;
+        }
+
         if let Event::Mouse {
             event, position, ..
         } = event
@@ -939,11 +966,14 @@ impl Cursive {
         }
     }
 
-    /// Try to process a single callback.
+    /// Try to process a single callback, or the ones of the last focus change.
     ///
     /// Returns `true` if a callback was processed, `false` if there was
     /// nothing to process.
     pub(crate) fn process_callback(&mut self) -> bool {
+        if self.run_focus_callbacks() {
+            return true;
+        }
         match self.cb_source.try_recv() {
             Ok(cb) => {
                 cb(self);
@@ -1037,14 +1067,12 @@ impl Cursive {
     /// After calling this, the cursive object will be as if newly created.
     pub fn dump(&mut self) -> crate::Dump {
         let (cb_sink, cb_source) = crossbeam_channel::unbounded();
-        let root =
-            views::OnEventView::new(views::ScreensView::single_screen(views::StackView::new()));
         Dump {
             cb_sink: std::mem::replace(&mut self.cb_sink, cb_sink),
             cb_source: std::mem::replace(&mut self.cb_source, cb_source),
             fps: self.fps.take(),
             menubar: std::mem::take(&mut self.menubar),
-            root_view: std::mem::replace(&mut self.root, root),
+            root_view: std::mem::replace(&mut self.root, new_root()),
             theme: std::mem::take(&mut self.theme),
             user_data: std::mem::replace(&mut self.user_data, Box::new(())),
         }
