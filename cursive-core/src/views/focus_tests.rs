@@ -602,3 +602,47 @@ fn a_stack_asks_its_layer_for_each_take_focus() {
     *accepts.lock() = false;
     assert!(stack.take_focus(Direction::none()).is_err());
 }
+
+#[test]
+fn a_new_layer_takes_the_focus_once() {
+    let log = FocusLog::default();
+    let mut siv = Cursive::new();
+    siv.add_layer(tracked("main", &log));
+    // The layer uses a key before its first layout.
+    siv.on_event(Event::Char('x'));
+    assert_eq!(update(&mut siv, &log), ["+main"]);
+
+    let first = siv.active_screen();
+    siv.add_active_screen();
+    assert_eq!(update(&mut siv, &log), ["-main"]);
+    siv.set_screen(first);
+    siv.on_event(Event::Char('x'));
+    assert_eq!(update(&mut siv, &log), ["+main"]);
+
+    siv.add_active_screen();
+    assert_eq!(update(&mut siv, &log), ["-main"]);
+    siv.set_screen(first);
+    siv.add_layer(tracked("dialog", &log));
+    assert_eq!(update(&mut siv, &log), ["+dialog"]);
+    assert!(update(&mut siv, &log).is_empty());
+}
+
+#[test]
+fn an_empty_stack_refuses_the_focus() {
+    let mut stack = StackView::new().layer(logged("a", &FocusLog::default()));
+    stack.layout(SIZE);
+    stack.pop_layer();
+    assert!(stack.take_focus(Direction::none()).is_err());
+}
+
+#[test]
+fn a_focus_callback_that_quits_stops_the_event() {
+    let mut siv = Cursive::new();
+    let view = FocusTracker::new(logged("a", &FocusLog::default()))
+        .on_focus(|_| EventResult::with_cb(Cursive::quit));
+    siv.add_layer(view);
+    siv.add_global_callback('q', |_| panic!("the event was handled after `quit`"));
+    siv.layout(SIZE);
+    siv.on_event(Event::Char('q'));
+    assert!(!siv.is_running());
+}

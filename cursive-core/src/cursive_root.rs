@@ -931,7 +931,11 @@ impl Cursive {
     /// * If ignored, global_callbacks will be checked for this event.
     pub fn on_event(&mut self, event: Event) {
         // This event can move the focus again, so the callbacks of older changes must run first.
+        let was_running = self.running;
         self.run_focus_callbacks();
+        if was_running && !self.running {
+            return;
+        }
 
         if let Event::Mouse {
             event, position, ..

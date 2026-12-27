@@ -39,8 +39,9 @@ pub struct StackView {
     // The results of the focus changes that happened during `layout`.
     pending: EventResult,
 
-    // Whether `pending` includes the result of a `take_focus`.
-    pending_taken: bool,
+    // Whether a layer took the focus during the last layout or event. If the parent then calls
+    // `take_focus` to complete that change, the layers must not take it again.
+    just_taken: bool,
 }
 
 // This is a poor man's optional parameter, or kinda builder pattern.
@@ -326,25 +327,33 @@ struct Child {
     placement: Placement,
     modal: bool,
 
-    // Whether the layer took the focus, and did not receive `FocusLost` since.
-    has_focus: bool,
+    focus: LayerFocus,
+}
 
-    // Whether `take_focus` was called after a layout. Some views refuse the focus before their first
-    // layout, so an earlier call is not enough.
-    was_offered: bool,
+/// What a layer knows about the focus.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayerFocus {
+    /// It did not take the focus, or received `FocusLost` since.
+    Lost,
+    /// `focus_view` found a view in it. This view may have refused the focus, for example because it
+    /// had no layout yet.
+    Found,
+    /// It took the focus.
+    Held,
 }
 
 impl Child {
     fn take_focus(&mut self, source: Direction) -> Result<EventResult, CannotFocus> {
         let taken = self.view.take_focus(source)?;
-        self.has_focus = true;
+        self.focus = LayerFocus::Held;
         Ok(taken)
     }
 
     fn lose_focus(&mut self) -> EventResult {
-        if !std::mem::take(&mut self.has_focus) {
+        if self.focus == LayerFocus::Lost {
             return EventResult::Ignored;
         }
+        self.focus = LayerFocus::Lost;
         EventResult::consumed().and(self.view.on_event(Event::FocusLost))
     }
 }
@@ -360,7 +369,7 @@ impl StackView {
             bg_dirty: std::sync::atomic::AtomicBool::new(true),
             has_focus: true,
             pending: EventResult::Ignored,
-            pending_taken: false,
+            just_taken: false,
         }
     }
 
@@ -424,8 +433,7 @@ impl StackView {
             modal,
             placement,
             size: Vec2::zero(),
-            has_focus: false,
-            was_offered: false,
+            focus: LayerFocus::Lost,
         });
     }
 
@@ -600,15 +608,12 @@ impl StackView {
         let taken = active
             .iter_mut()
             .rev()
-            .filter(|layer| !layer.has_focus || !layer.was_offered)
-            .filter_map(|layer| {
-                layer.was_offered = true;
-                layer.take_focus(Direction::none()).ok()
-            })
+            .filter(|layer| layer.focus != LayerFocus::Held)
+            .filter_map(|layer| layer.take_focus(Direction::none()).ok())
             .reduce(EventResult::and);
 
         let changes = self.take_focus_callbacks().and(lost);
-        self.pending_taken = taken.is_some();
+        self.just_taken = taken.is_some();
         self.pending = match taken {
             Some(taken) => changes.and(EventResult::consumed()).and(taken),
             None => changes,
@@ -617,7 +622,6 @@ impl StackView {
 
     /// Takes the callbacks of the focus changes that happened during the layout.
     pub(crate) fn take_focus_callbacks(&mut self) -> EventResult {
-        self.pending_taken = false;
         std::mem::replace(&mut self.pending, EventResult::Ignored)
     }
 
@@ -860,6 +864,7 @@ impl View for StackView {
         }
 
         let needs_focus = needs_focus(&event);
+        self.just_taken = false;
 
         // Use the stack position iterator to get the offset of the top layer.
         // TODO: save it instead when drawing?
@@ -872,11 +877,12 @@ impl View for StackView {
             let mut result = v.view.on_event(event.relativized(offset));
             if result.is_consumed() {
                 if needs_focus
-                    && !v.has_focus
+                    && v.focus != LayerFocus::Held
                     && let Ok(taken) = v.take_focus(Direction::none())
                 {
                     // A layer that was just added can use an event before its first layout.
                     self.has_focus = true;
+                    self.just_taken = true;
                     result = result.and(taken);
                 }
                 return self.take_focus_callbacks().and(result);
@@ -919,13 +925,17 @@ impl View for StackView {
     }
 
     fn take_focus(&mut self, source: Direction) -> Result<EventResult, CannotFocus> {
-        if source == Direction::none() && self.pending_taken {
-            // The layers just took the focus, during the layout.
-            self.has_focus = true;
-            return Ok(self.take_focus_callbacks());
-        }
+        let just_taken = std::mem::take(&mut self.just_taken);
         let first = self.backmost_active();
-        let taken = self.layers[first..]
+        let active = &mut self.layers[first..];
+        if just_taken
+            && source == Direction::none()
+            && active.iter().any(|layer| layer.focus == LayerFocus::Held)
+        {
+            self.has_focus = true;
+            return Ok(EventResult::consumed().and(self.take_focus_callbacks()));
+        }
+        let taken = active
             .iter_mut()
             .rev()
             .filter_map(|layer| layer.take_focus(source).ok())
@@ -945,7 +955,9 @@ impl View for StackView {
         for layer in &mut self.layers {
             if let Ok(result) = layer.view.focus_view(selector) {
                 // If the layer is covered, it loses the focus again during the next layout.
-                layer.has_focus = true;
+                if layer.focus == LayerFocus::Lost {
+                    layer.focus = LayerFocus::Found;
+                }
                 self.has_focus = true;
                 let pending = self.take_focus_callbacks();
                 return Ok(EventResult::consumed().and(pending).and(result));
@@ -1125,8 +1137,7 @@ impl crate::builder::Resolvable for Child {
             modal: modal.unwrap_or(true),
             size: Vec2::zero(),
             placement,
-            has_focus: false,
-            was_offered: false,
+            focus: LayerFocus::Lost,
         })
     }
 }
