@@ -32,6 +32,7 @@
 - Support tuple structs in `wrap_impl!`.
 - `Cursive::cb_sink` now returns a `CbSink` instead of a reference to one.
 - Fix `ProgressBar` to inherit the background color instead of hard-coding it.
+- Fix a panic when parsing some non-ASCII strings as a color, for example in a theme.
 - Replace the generic `From<S>` impl for `BorderStyle` with `FromStr`.
 - Bump MSRV requirements: bump resolver and rust edition to 2024.
 - Fix keys moving the focus twice when `View::take_focus` returns `Ok(EventResult::Ignored)`. When
@@ -59,7 +60,6 @@
   text.
 - `Cursive::find_name` and `Finder::find_name` return `None` instead of hanging when a `ViewRef` to
   the same view is still alive, and `NamedView::get_mut` panics in that case, as documented.
-- Fix a panic when parsing some non-ASCII strings as a color, for example in a theme.
 - Add `NamedView::try_get_mut`, which returns `None` when a `ViewRef` to the view is still alive.
 
 ### Breaking changes
