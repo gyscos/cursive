@@ -70,6 +70,8 @@
 - `Printer::on_window` no longer panics when the output window does not fit the backend buffer: the
   closure now gets the part that fits, which can be empty. This fixes a panic in off-screen
   `GradientView`s.
+- Fix text losing its style when it changes between bold and dim in the crossterm and termion
+  backends.
 - The `ansi` parser now uses `vte` instead of `ansi-parser`. Graphics sequences with more than 5
   parameters (like `ESC[48;5;22;38;5;231m`) and colon sub-parameters (like `ESC[4:3m`) are
   applied, and other, invalid or cancelled escape sequences (like `ESC[0K`) are no longer shown as

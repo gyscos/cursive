@@ -1,7 +1,7 @@
 //! Output buffer
 
 use crate::backend::Backend;
-use crate::style::ConcreteStyle;
+use crate::style::{ConcreteStyle, Effect};
 use crate::{Rect, Vec2};
 
 use unicode_segmentation::UnicodeSegmentation;
@@ -590,26 +590,34 @@ fn apply_diff(old: ConcreteStyle, new: ConcreteStyle, backend: &dyn Backend) {
         backend.set_color(new.color);
     }
 
-    // Check the diff between two effect sets:
-    // - Effects in new but not in old
-    for effect in new.effects.iter() {
-        if old.effects.contains(effect) {
-            continue;
-        }
-        backend.set_effect(effect);
-    }
-    // - Effects in old but not in new
+    let intensity_reset = (old.effects.contains(Effect::Bold)
+        && !new.effects.contains(Effect::Bold))
+        || (old.effects.contains(Effect::Dim) && !new.effects.contains(Effect::Dim));
+
+    // Unset effects in old but not in new first: some backends (e.g. Crossterm
+    // and Termion) use SGR 22 to unset either Bold or Dim, which clears both.
     for effect in old.effects.iter() {
         if new.effects.contains(effect) {
             continue;
         }
         backend.unset_effect(effect);
     }
+
+    // Set effects in new but not in old. If Bold or Dim was reset by an unset
+    // above, re-enable it even when it was already present in old.
+    for effect in new.effects.iter() {
+        let is_intensity = matches!(effect, Effect::Bold | Effect::Dim);
+        if old.effects.contains(effect) && !(intensity_reset && is_intensity) {
+            continue;
+        }
+        backend.set_effect(effect);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use enumset::EnumSet;
     use std::cell::RefCell;
 
     /// A persistent backend emulating a single-line terminal grid.
@@ -617,6 +625,7 @@ mod tests {
         /// One grapheme per cell; `""` marks the right half of a wide grapheme.
         cells: RefCell<Vec<String>>,
         cursor: RefCell<usize>,
+        effects: RefCell<EnumSet<Effect>>,
     }
 
     impl Terminal {
@@ -624,6 +633,7 @@ mod tests {
             Terminal {
                 cells: RefCell::new(vec![" ".to_string(); width]),
                 cursor: RefCell::new(0),
+                effects: RefCell::new(EnumSet::empty()),
             }
         }
 
@@ -694,8 +704,17 @@ mod tests {
         fn set_color(&self, colors: crate::style::ColorPair) -> crate::style::ColorPair {
             colors
         }
-        fn set_effect(&self, _: crate::style::Effect) {}
-        fn unset_effect(&self, _: crate::style::Effect) {}
+        fn set_effect(&self, effect: Effect) {
+            self.effects.borrow_mut().insert(effect);
+        }
+        fn unset_effect(&self, effect: Effect) {
+            let mut effects = self.effects.borrow_mut();
+            effects.remove(effect);
+            // SGR 22 resets both.
+            if matches!(effect, Effect::Bold | Effect::Dim) {
+                effects.remove_all(Effect::Bold | Effect::Dim);
+            }
+        }
     }
 
     #[test]
@@ -710,6 +729,26 @@ mod tests {
             buffer.print_at(Vec2::zero(), text, style);
             buffer.flush(&terminal);
             assert_eq!(terminal.line(), expected, "after printing {text:?}");
+        }
+    }
+
+    #[test]
+    fn effects_match_the_new_style() {
+        let with_effects = |effects| ConcreteStyle {
+            effects,
+            ..ConcreteStyle::terminal_default()
+        };
+        let sets = [
+            EnumSet::empty(),
+            Effect::Bold.into(),
+            Effect::Dim.into(),
+            Effect::Bold | Effect::Dim,
+        ];
+        for (old, new) in sets.iter().flat_map(|&old| sets.map(|new| (old, new))) {
+            let terminal = Terminal::new(1);
+            *terminal.effects.borrow_mut() = old;
+            apply_diff(with_effects(old), with_effects(new), &terminal);
+            assert_eq!(*terminal.effects.borrow(), new, "from {old:?}");
         }
     }
 }
