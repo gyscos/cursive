@@ -122,6 +122,13 @@ impl Gauge {
     /// A gauge has a fixed size, so the layout does not depend on the value:
     /// the closure is not called when computing the layout.
     ///
+    /// The screen is drawn after events and callbacks, when a
+    /// [`Shared`](crate::utils::shared::Shared) value read by the closure
+    /// changes, and every frame when
+    /// [`Cursive::set_fps`](crate::Cursive::set_fps) is set: set it if the
+    /// closure reads other state that can change without any event, such as
+    /// an atomic.
+    ///
     /// The other defaults are the same as [`Gauge::new`].
     ///
     /// # Examples
@@ -183,7 +190,7 @@ impl Gauge {
     /// Shows the value given by a closure.
     ///
     /// This replaces a series or a fixed value. See [`Gauge::live`] for when the
-    /// closure is called.
+    /// closure is called, and when a change refreshes the screen.
     pub fn set_source<F>(&mut self, source: F)
     where
         F: Fn() -> f64 + Send + Sync + 'static,
