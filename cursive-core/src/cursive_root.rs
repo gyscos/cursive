@@ -76,7 +76,7 @@ pub type CbSink = Sender<Box<dyn FnOnce(&mut Cursive) + Send>>;
 
 new_default!(Cursive);
 
-fn new_root() -> views::OnEventView<views::ScreensView<views::StackView>> {
+fn new_root() -> RootView {
     let screens = views::ScreensView::single_screen(views::StackView::new());
     views::OnEventView::new(screens.into_root())
 }
@@ -889,6 +889,8 @@ impl Cursive {
 
     /// Add a layer to the current screen.
     ///
+    /// It takes the focus during the next layout. See [`StackView`](views::StackView).
+    ///
     /// # Examples
     ///
     /// ```rust
@@ -915,6 +917,9 @@ impl Cursive {
     }
 
     /// Convenient method to remove a layer from the current screen.
+    ///
+    /// The layer behind it takes the focus during the next layout. See
+    /// [`StackView`](views::StackView).
     pub fn pop_layer(&mut self) -> Option<Box<dyn View>> {
         self.screen_mut().pop_layer()
     }

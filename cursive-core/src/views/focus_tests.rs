@@ -646,3 +646,30 @@ fn a_focus_callback_that_quits_stops_the_event() {
     siv.on_event(Event::Char('q'));
     assert!(!siv.is_running());
 }
+
+#[test]
+fn a_covered_layer_keeps_its_inner_focus() {
+    type Layer = fn(LinearLayout) -> Box<dyn View>;
+    let layers: [Layer; 3] = [
+        |content| Box::new(content),
+        |content| Box::new(Dialog::around(content).button("Ok", |_| ())),
+        |content| Box::new(ScrollView::new(content)),
+    ];
+    for (i, layer) in layers.into_iter().enumerate() {
+        let log = FocusLog::default();
+        let mut siv = Cursive::new();
+        siv.add_layer(layer(
+            LinearLayout::vertical()
+                .child(tracked("a", &log))
+                .child(tracked("b", &log)),
+        ));
+        update(&mut siv, &log);
+        siv.on_event(Event::Key(Key::Down));
+        assert_eq!(update(&mut siv, &log), ["+b", "-a"], "layer {i}");
+
+        siv.add_layer(Dialog::info("covers the layer"));
+        assert_eq!(update(&mut siv, &log), ["-b"], "layer {i}");
+        siv.pop_layer();
+        assert_eq!(update(&mut siv, &log), ["+b"], "layer {i}");
+    }
+}

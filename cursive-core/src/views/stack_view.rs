@@ -23,6 +23,9 @@ use std::ops::Deref;
 /// The layers that can receive input have the focus. When this changes, for example with a new
 /// layer, the focus moves during the next layout. A layer that is removed does not receive
 /// [`Event::FocusLost`].
+///
+/// [`Cursive`](crate::Cursive) runs the callbacks of these focus changes after the draw. In a
+/// `StackView` that is inside of another view, they wait for the next event that it uses.
 pub struct StackView {
     // Store layers from back to front.
     layers: Vec<Child>,
