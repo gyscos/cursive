@@ -11,12 +11,18 @@ use crate::{
     view::{
         CannotFocus, IntoBoxedView, Offset, Position, Selector, View, ViewNotFound, ViewWrapper,
     },
-    views::{BoxedView, CircularFocus, Layer, ShadowView},
+    views::{BoxedView, CircularFocus, Layer, ShadowView, child_focus::needs_focus},
 };
 use std::ops::Deref;
 
 /// Simple stack of views.
-/// Only the top-most view is active and can receive input.
+///
+/// Only the top-most view is active and can receive input, unless it is [`Modeless`]: the view
+/// behind it then receives the events that it ignores.
+///
+/// The layers that can receive input have the focus. When this changes, for example with a new
+/// layer, the focus moves during the next layout. A layer that is removed does not receive
+/// [`Event::FocusLost`].
 pub struct StackView {
     // Store layers from back to front.
     layers: Vec<Child>,
@@ -26,6 +32,12 @@ pub struct StackView {
     // TODO: this is broken! Transparent views could change their content and lead to weirdness.
     // Instead, just rely on buffered backend.
     bg_dirty: std::sync::atomic::AtomicBool,
+
+    // Whether this view has the focus. A new `StackView` assumes that it does.
+    has_focus: bool,
+
+    // The results of the focus changes that happened during `layout`.
+    pending: EventResult,
 }
 
 // This is a poor man's optional parameter, or kinda builder pattern.
@@ -311,11 +323,26 @@ struct Child {
     placement: Placement,
     modal: bool,
 
-    // We cannot call `take_focus` until we've called `layout()`
-    // (for instance, a textView must know it will scroll to be focusable).
-    // So we want to call `take_focus` right after the first call to `layout`.
-    // This flag remembers when we've done that.
-    virgin: bool,
+    // Whether the layer took the focus, and did not receive `FocusLost` since.
+    has_focus: bool,
+}
+
+impl Child {
+    fn take_focus(&mut self, source: Direction) -> Result<EventResult, CannotFocus> {
+        if self.has_focus && source == Direction::none() {
+            return Ok(EventResult::consumed());
+        }
+        let taken = self.view.take_focus(source)?;
+        self.has_focus = true;
+        Ok(taken)
+    }
+
+    fn lose_focus(&mut self) -> EventResult {
+        if !std::mem::take(&mut self.has_focus) {
+            return EventResult::Ignored;
+        }
+        self.view.on_event(Event::FocusLost)
+    }
 }
 
 new_default!(StackView);
@@ -327,6 +354,8 @@ impl StackView {
             layers: Vec::new(),
             last_size: Vec2::zero(),
             bg_dirty: std::sync::atomic::AtomicBool::new(true),
+            has_focus: true,
+            pending: EventResult::Ignored,
         }
     }
 
@@ -390,7 +419,7 @@ impl StackView {
             modal,
             placement,
             size: Vec2::zero(),
-            virgin: true,
+            has_focus: false,
         });
     }
 
@@ -540,6 +569,37 @@ impl StackView {
             .unwrap()
             .into_inner()
             .unwrap()
+    }
+
+    // The index of the backmost layer that can receive input.
+    fn backmost_active(&self) -> usize {
+        self.layers
+            .iter()
+            .rposition(|layer| layer.modal)
+            .unwrap_or(0)
+    }
+
+    // Gives the focus to the layers that can receive input, and takes it from the other ones.
+    fn update_focus(&mut self) {
+        if !self.has_focus {
+            return;
+        }
+        let first = self.backmost_active();
+        let (covered, active) = self.layers.split_at_mut(first);
+        let lost = covered.iter_mut().rev().map(Child::lose_focus);
+        let taken = active
+            .iter_mut()
+            .rev()
+            .filter_map(|layer| layer.take_focus(Direction::none()).ok());
+        let changes = lost
+            .chain(taken)
+            .fold(EventResult::Ignored, EventResult::and);
+        self.pending = self.take_focus_callbacks().and(changes);
+    }
+
+    /// Takes the callbacks of the focus changes that happened during the layout.
+    pub(crate) fn take_focus_callbacks(&mut self) -> EventResult {
+        std::mem::replace(&mut self.pending, EventResult::Ignored)
     }
 
     fn set_dirty(&self) {
@@ -773,6 +833,15 @@ impl View for StackView {
             self.set_dirty();
         }
 
+        if event == Event::FocusLost {
+            self.has_focus = false;
+            let lost = self.layers.iter_mut().rev().map(Child::lose_focus);
+            let lost = lost.fold(EventResult::Ignored, EventResult::and);
+            return self.take_focus_callbacks().and(lost);
+        }
+
+        let needs_focus = needs_focus(&event);
+
         // Use the stack position iterator to get the offset of the top layer.
         // TODO: save it instead when drawing?
         let stack_positions: Vec<_> =
@@ -781,8 +850,14 @@ impl View for StackView {
         // Start from the end of the stack (the front-most layer).
         for (v, offset) in stack_positions.into_iter().rev() {
             // Pop up the first view that consumes the event.
-            if let event @ EventResult::Consumed(_) = v.view.on_event(event.relativized(offset)) {
-                return event;
+            let mut result = v.view.on_event(event.relativized(offset));
+            if result.is_consumed() {
+                if needs_focus && let Ok(taken) = v.take_focus(Direction::none()) {
+                    // A layer that was just added can use an event before its first layout.
+                    self.has_focus = true;
+                    result = result.and(taken);
+                }
+                return self.take_focus_callbacks().and(result);
             }
 
             // Stop at the first modal view.
@@ -805,19 +880,11 @@ impl View for StackView {
             let size = Vec2::min(size, layer.view.required_size(size));
             layer.size = size;
             layer.view.layout(layer.size);
-
-            // We need to call `layout()` on the view before giving it focus
-            // for the first time. Otherwise it will not be properly set up.
-            // Ex: `cursive/examples/lorem.rs`
-            // The text view takes focus because it's scrolling, but it only
-            // knows that after a call to `layout()`.
-            if layer.virgin {
-                // Here we can't really forward the callback.
-                // So just ignore the result. :(
-                layer.view.take_focus(Direction::none()).ok();
-                layer.virgin = false;
-            }
         }
+
+        // A view can only take the focus after a call to `layout()`: for example, a text view only
+        // knows then if it scrolls.
+        self.update_focus();
     }
 
     fn required_size(&mut self, size: Vec2) -> Vec2 {
@@ -830,10 +897,15 @@ impl View for StackView {
     }
 
     fn take_focus(&mut self, source: Direction) -> Result<EventResult, CannotFocus> {
-        match self.layers.last_mut() {
-            None => Err(CannotFocus),
-            Some(v) => v.view.take_focus(source),
-        }
+        let first = self.backmost_active();
+        let taken = self.layers[first..]
+            .iter_mut()
+            .rev()
+            .filter_map(|layer| layer.take_focus(source).ok())
+            .reduce(EventResult::and)
+            .ok_or(CannotFocus)?;
+        self.has_focus = true;
+        Ok(self.take_focus_callbacks().and(taken))
     }
 
     fn call_on_any(&mut self, selector: &Selector, callback: AnyCb) {
@@ -845,6 +917,9 @@ impl View for StackView {
     fn focus_view(&mut self, selector: &Selector) -> Result<EventResult, ViewNotFound> {
         for layer in &mut self.layers {
             if let Ok(result) = layer.view.focus_view(selector) {
+                // If the layer is covered, it loses the focus again during the next layout.
+                layer.has_focus = true;
+                self.has_focus = true;
                 return Ok(EventResult::consumed().and(result));
             }
         }
@@ -1022,7 +1097,7 @@ impl crate::builder::Resolvable for Child {
             modal: modal.unwrap_or(true),
             size: Vec2::zero(),
             placement,
-            virgin: true,
+            has_focus: false,
         })
     }
 }

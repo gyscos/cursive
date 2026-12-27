@@ -7,7 +7,8 @@ use crate::{
     view::{CannotFocus, Nameable, Resizable, Selector, View},
     views::{
         Canvas, CircularFocus, Dialog, EnableableView, FixedLayout, FocusTracker, HideableView,
-        LinearLayout, ListView, ScrollView, TabView,
+        LayerPosition, LinearLayout, ListView, ScreensView, ScrollView, StackView, TabView,
+        stack_view::Modeless,
     },
 };
 use parking_lot::Mutex;
@@ -349,4 +350,192 @@ fn removing_children_keeps_the_focus_events_in_pairs() {
     layout.layout(SIZE);
     layout.on_event(Event::FocusLost);
     assert_eq!(*log.lock(), ["+b", "-b"]);
+}
+
+/// The layers that a `StackView` must have, from back to front.
+#[derive(Default)]
+struct LayerModel {
+    layers: Vec<LayerInfo>,
+    added: usize,
+}
+
+#[derive(Clone)]
+struct LayerInfo {
+    name: String,
+    modal: bool,
+}
+
+impl LayerModel {
+    fn add(&mut self, stack: &mut StackView, log: &FocusLog, modal: bool) {
+        let name = self.added.to_string();
+        self.added += 1;
+        let view = logged(name.clone(), log).with_name(name.clone());
+        if modal {
+            stack.add_layer(view);
+        } else {
+            stack.add_layer(Modeless(view));
+        }
+        self.layers.push(LayerInfo { name, modal });
+    }
+
+    /// The names of the layers that can receive keys.
+    fn active(&self) -> Vec<&str> {
+        let first = self.layers.iter().rposition(|layer| layer.modal);
+        let active = &self.layers[first.unwrap_or(0)..];
+        active.iter().map(|layer| layer.name.as_str()).collect()
+    }
+}
+
+type LayerOperation = fn(&mut StackView, &mut LayerModel, &FocusLog);
+
+const LAYER_OPS: [(&str, LayerOperation); 9] = [
+    ("add", |stack, model, log| model.add(stack, log, true)),
+    ("add modeless", |stack, model, log| {
+        model.add(stack, log, false)
+    }),
+    ("pop", |stack, model, _| {
+        stack.pop_layer();
+        model.layers.pop();
+    }),
+    ("back to front", |stack, model, _| {
+        if !model.layers.is_empty() {
+            stack.move_to_front(LayerPosition::FromBack(0));
+            model.layers.rotate_left(1);
+        }
+    }),
+    ("front modeless", |stack, model, _| {
+        if let Some(layer) = model.layers.last_mut() {
+            stack.set_modal(LayerPosition::FromFront(0), false);
+            layer.modal = false;
+        }
+    }),
+    ("x", |stack, _, _| drop(stack.on_event(Event::Char('x')))),
+    ("focus back", |stack, model, _| {
+        if let Some(layer) = model.layers.first() {
+            stack.focus_view(&Selector::Name(&layer.name)).unwrap();
+        }
+    }),
+    ("lost", |stack, _, _| drop(stack.on_event(Event::FocusLost))),
+    ("layout", |stack, _, _| stack.layout(SIZE)),
+];
+
+#[test]
+fn the_layers_that_can_receive_keys_have_the_focus() {
+    const LEN: u32 = 5;
+
+    for sequence in 0..LAYER_OPS.len().pow(LEN) {
+        let ops: Vec<_> = (0..LEN)
+            .map(|i| LAYER_OPS[sequence / LAYER_OPS.len().pow(i) % LAYER_OPS.len()])
+            .collect();
+        let log = FocusLog::default();
+        let mut stack = StackView::new();
+        let mut model = LayerModel::default();
+        model.add(&mut stack, &log, true);
+        for (_, op) in &ops {
+            op(&mut stack, &mut model, &log);
+        }
+        let ops: Vec<_> = ops.iter().map(|(name, _)| name).collect();
+        drop(stack.take_focus(Direction::none()));
+        stack.layout(SIZE);
+
+        let mut focused = Vec::new();
+        for entry in &*log.lock() {
+            let (sign, layer) = entry.split_at(1);
+            let is_focused = focused.iter().any(|name| name == layer);
+            assert!(
+                sign == "+" || is_focused,
+                "{ops:?}: extra {entry} in {log:?}"
+            );
+            focused.retain(|name| name != layer);
+            if sign == "+" {
+                focused.push(layer.to_string());
+            }
+        }
+        // A removed layer does not lose the focus.
+        focused.retain(|name| model.layers.iter().any(|layer| layer.name == *name));
+        focused.sort();
+        let mut active = model.active();
+        active.sort();
+        assert_eq!(focused, active, "{ops:?}: {log:?}");
+    }
+}
+
+#[test]
+fn replacing_a_layer_does_not_focus_the_one_behind() {
+    let log = FocusLog::default();
+    let mut stack = StackView::new().layer(logged("main", &log));
+    stack.layout(SIZE);
+    stack.add_layer(logged("first", &log));
+    stack.layout(SIZE);
+    stack.pop_layer();
+    stack.add_layer(logged("second", &log));
+    stack.layout(SIZE);
+    stack.pop_layer();
+    stack.layout(SIZE);
+    assert_eq!(
+        *log.lock(),
+        ["+main", "-main", "+first", "+second", "+main"]
+    );
+}
+
+#[test]
+fn the_focus_follows_the_active_screen() {
+    let log = FocusLog::default();
+    let mut screens = ScreensView::new();
+    screens.add_screen(logged("a", &log).with_name("a"));
+    screens.add_screen(logged("b", &log).with_name("b"));
+    screens.layout(SIZE);
+    assert!(log.lock().is_empty(), "no focus before `take_focus`");
+
+    screens.take_focus(Direction::none()).unwrap();
+    screens.set_active_screen(1);
+    screens.layout(SIZE);
+    screens.set_active_screen(0);
+    screens.on_event(Event::Char('x'));
+    screens.focus_view(&Selector::Name("b")).unwrap();
+    screens.on_event(Event::FocusLost);
+    assert_eq!(
+        *log.lock(),
+        ["+a", "-a", "+b", "-b", "+a", "+b", "-a", "-b"]
+    );
+}
+
+#[test]
+fn cursive_runs_the_focus_callbacks_of_layers_and_screens() {
+    let log = FocusLog::default();
+    let tracked = |name: &str| {
+        let push = |entry: String| {
+            let log = log.clone();
+            move |_: &mut _| {
+                let (entry, log) = (entry.clone(), log.clone());
+                EventResult::with_cb(move |_| log.lock().push(entry.clone()))
+            }
+        };
+        FocusTracker::new(logged(name, &FocusLog::default()))
+            .on_focus(push(format!("+{name}")))
+            .on_focus_lost(push(format!("-{name}")))
+    };
+    let mut siv = crate::Cursive::new();
+    let update = |siv: &mut crate::Cursive| {
+        siv.layout(SIZE);
+        while siv.process_callback() {}
+        std::mem::take(&mut *log.lock())
+    };
+
+    siv.add_layer(tracked("main"));
+    assert_eq!(update(&mut siv), ["+main"]);
+    assert!(update(&mut siv).is_empty());
+
+    siv.add_layer(tracked("dialog"));
+    assert_eq!(update(&mut siv), ["-main", "+dialog"]);
+    siv.pop_layer();
+    assert_eq!(update(&mut siv), ["+main"]);
+
+    let first = siv.active_screen();
+    siv.add_active_screen();
+    assert_eq!(update(&mut siv), ["-main"]);
+    siv.add_layer(tracked("other"));
+    assert_eq!(update(&mut siv), ["+other"]);
+    siv.set_screen(first);
+    assert_eq!(update(&mut siv), ["-other", "+main"]);
 }

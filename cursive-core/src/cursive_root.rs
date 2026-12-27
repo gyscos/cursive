@@ -91,9 +91,9 @@ impl Cursive {
 
         let mut cursive = Cursive {
             theme,
-            root: views::OnEventView::new(views::ScreensView::single_screen(
-                views::StackView::new(),
-            )),
+            root: views::OnEventView::new(
+                views::ScreensView::single_screen(views::StackView::new()).into_root(),
+            ),
             menubar: views::Menubar::new(),
             last_size: Vec2::zero(),
             needs_clear: true,
@@ -123,6 +123,12 @@ impl Cursive {
         let size = size.saturating_sub((0, offset));
         // One pass for the whole tree, so containers can share memoized sizes.
         crate::view::layout_pass::in_layout_pass(|| self.root.layout(size));
+
+        // The callbacks can change the tree, so they must not run between the layout and the draw.
+        let callbacks = self.root.get_inner_mut().take_focus_callbacks();
+        if let EventResult::Consumed(Some(cb)) = callbacks {
+            self.cb_sink.send(Box::new(move |s| cb(s))).unwrap();
+        }
     }
 
     pub(crate) fn draw(&mut self, buffer: &RefCell<crate::buffer::PrintBuffer>) {
