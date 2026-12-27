@@ -38,6 +38,9 @@ pub struct StackView {
 
     // The results of the focus changes that happened during `layout`.
     pending: EventResult,
+
+    // Whether `pending` includes the result of a `take_focus`.
+    pending_taken: bool,
 }
 
 // This is a poor man's optional parameter, or kinda builder pattern.
@@ -325,13 +328,14 @@ struct Child {
 
     // Whether the layer took the focus, and did not receive `FocusLost` since.
     has_focus: bool,
+
+    // Whether `take_focus` was called after a layout. Some views refuse the focus before their first
+    // layout, so an earlier call is not enough.
+    was_offered: bool,
 }
 
 impl Child {
     fn take_focus(&mut self, source: Direction) -> Result<EventResult, CannotFocus> {
-        if self.has_focus && source == Direction::none() {
-            return Ok(EventResult::consumed());
-        }
         let taken = self.view.take_focus(source)?;
         self.has_focus = true;
         Ok(taken)
@@ -341,7 +345,7 @@ impl Child {
         if !std::mem::take(&mut self.has_focus) {
             return EventResult::Ignored;
         }
-        self.view.on_event(Event::FocusLost)
+        EventResult::consumed().and(self.view.on_event(Event::FocusLost))
     }
 }
 
@@ -356,6 +360,7 @@ impl StackView {
             bg_dirty: std::sync::atomic::AtomicBool::new(true),
             has_focus: true,
             pending: EventResult::Ignored,
+            pending_taken: false,
         }
     }
 
@@ -420,6 +425,7 @@ impl StackView {
             placement,
             size: Vec2::zero(),
             has_focus: false,
+            was_offered: false,
         });
     }
 
@@ -586,19 +592,32 @@ impl StackView {
         }
         let first = self.backmost_active();
         let (covered, active) = self.layers.split_at_mut(first);
-        let lost = covered.iter_mut().rev().map(Child::lose_focus);
+        let lost = covered
+            .iter_mut()
+            .rev()
+            .map(Child::lose_focus)
+            .fold(EventResult::Ignored, EventResult::and);
         let taken = active
             .iter_mut()
             .rev()
-            .filter_map(|layer| layer.take_focus(Direction::none()).ok());
-        let changes = lost
-            .chain(taken)
-            .fold(EventResult::Ignored, EventResult::and);
-        self.pending = self.take_focus_callbacks().and(changes);
+            .filter(|layer| !layer.has_focus || !layer.was_offered)
+            .filter_map(|layer| {
+                layer.was_offered = true;
+                layer.take_focus(Direction::none()).ok()
+            })
+            .reduce(EventResult::and);
+
+        let changes = self.take_focus_callbacks().and(lost);
+        self.pending_taken = taken.is_some();
+        self.pending = match taken {
+            Some(taken) => changes.and(EventResult::consumed()).and(taken),
+            None => changes,
+        };
     }
 
     /// Takes the callbacks of the focus changes that happened during the layout.
     pub(crate) fn take_focus_callbacks(&mut self) -> EventResult {
+        self.pending_taken = false;
         std::mem::replace(&mut self.pending, EventResult::Ignored)
     }
 
@@ -852,7 +871,10 @@ impl View for StackView {
             // Pop up the first view that consumes the event.
             let mut result = v.view.on_event(event.relativized(offset));
             if result.is_consumed() {
-                if needs_focus && let Ok(taken) = v.take_focus(Direction::none()) {
+                if needs_focus
+                    && !v.has_focus
+                    && let Ok(taken) = v.take_focus(Direction::none())
+                {
                     // A layer that was just added can use an event before its first layout.
                     self.has_focus = true;
                     result = result.and(taken);
@@ -897,6 +919,11 @@ impl View for StackView {
     }
 
     fn take_focus(&mut self, source: Direction) -> Result<EventResult, CannotFocus> {
+        if source == Direction::none() && self.pending_taken {
+            // The layers just took the focus, during the layout.
+            self.has_focus = true;
+            return Ok(self.take_focus_callbacks());
+        }
         let first = self.backmost_active();
         let taken = self.layers[first..]
             .iter_mut()
@@ -920,7 +947,8 @@ impl View for StackView {
                 // If the layer is covered, it loses the focus again during the next layout.
                 layer.has_focus = true;
                 self.has_focus = true;
-                return Ok(EventResult::consumed().and(result));
+                let pending = self.take_focus_callbacks();
+                return Ok(EventResult::consumed().and(pending).and(result));
             }
         }
 
@@ -1098,6 +1126,7 @@ impl crate::builder::Resolvable for Child {
             size: Vec2::zero(),
             placement,
             has_focus: false,
+            was_offered: false,
         })
     }
 }

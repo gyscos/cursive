@@ -111,7 +111,9 @@
   dialog or a menu runs the `FocusTracker::on_focus_lost` callback of the view behind it, and closing
   it runs `on_focus` again. A layer keeps the focus while it can receive keys, such as behind a
   `Modeless` layer. The focus moves during the next layout, and `Cursive` runs the callbacks after
-  it.
+  the draw. A covered layer that calls `Cursive::pop_layer` on `Event::FocusLost` removes the layer
+  above it. This includes `Dialog::dismiss_on(Event::FocusLost)`, and `OnEventView` with
+  `EventTrigger::any()`.
 
 ### Theming
 
