@@ -507,7 +507,7 @@ fn parse_hex_color(value: &str) -> Option<Color> {
         parse_hex(value).map(Color::from)
     } else if value.len() == 6 {
         parse_hex(value).map(Color::from)
-    } else if value.len() == 3 {
+    } else if value.len() == 3 && value.is_ascii() {
         // RGB values between 0 and 5 maybe?
         // Like 050 for green
         let rgb: Vec<_> = value.chars().map(|c| c as i16 - '0' as i16).collect();
@@ -525,6 +525,11 @@ fn parse_hex_color(value: &str) -> Option<Color> {
 
 /// This parses a purely hex string (either rrggbb or rgb) into a color.
 fn parse_hex(value: &str) -> Option<Rgb<u8>> {
+    // We slice by bytes below.
+    if !value.is_ascii() {
+        return None;
+    }
+
     // Compute per-color length, and amplitude
     let (l, multiplier) = match value.len() {
         6 => (2, 1),
@@ -626,6 +631,18 @@ mod tests {
         assert_eq!(Color::parse("#abcdef"), Some(Color::Rgb(0xab, 0xcd, 0xef)));
 
         assert_eq!(Color::parse("0xFEDCBA"), Some(Color::Rgb(0xfe, 0xdc, 0xba)));
+    }
+
+    #[test]
+    fn test_parse_non_ascii() {
+        // These are 3 or 6 bytes long, but are not hexadecimal codes.
+        for value in ["né", "€", "红色", "ab€d", "жжж"] {
+            for prefix in ["", "#", "0x"] {
+                let value = format!("{prefix}{value}");
+                assert_eq!(Color::parse(&value), None, "{value}");
+                assert!(value.parse::<Rgb<u8>>().is_err(), "{value}");
+            }
+        }
     }
 
     #[test]

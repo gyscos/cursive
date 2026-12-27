@@ -32,6 +32,7 @@
 - Support tuple structs in `wrap_impl!`.
 - `Cursive::cb_sink` now returns a `CbSink` instead of a reference to one.
 - Fix `ProgressBar` to inherit the background color instead of hard-coding it.
+- Fix a panic when parsing some non-ASCII strings as a color, for example in a theme.
 - Replace the generic `From<S>` impl for `BorderStyle` with `FromStr`.
 - Bump MSRV requirements: bump resolver and rust edition to 2024.
 - Fix keys moving the focus twice when `View::take_focus` returns `Ok(EventResult::Ignored)`. When
