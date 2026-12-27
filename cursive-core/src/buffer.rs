@@ -1,7 +1,7 @@
 //! Output buffer
 
 use crate::backend::Backend;
-use crate::style::ConcreteStyle;
+use crate::style::{ConcreteStyle, Effect};
 use crate::{Rect, Vec2};
 
 use unicode_segmentation::UnicodeSegmentation;
@@ -590,20 +590,27 @@ fn apply_diff(old: ConcreteStyle, new: ConcreteStyle, backend: &dyn Backend) {
         backend.set_color(new.color);
     }
 
-    // Check the diff between two effect sets:
-    // - Effects in new but not in old
-    for effect in new.effects.iter() {
-        if old.effects.contains(effect) {
-            continue;
-        }
-        backend.set_effect(effect);
-    }
-    // - Effects in old but not in new
+    let intensity_reset = (old.effects.contains(Effect::Bold)
+        && !new.effects.contains(Effect::Bold))
+        || (old.effects.contains(Effect::Dim) && !new.effects.contains(Effect::Dim));
+
+    // Unset effects in old but not in new first: some backends (e.g. Crossterm
+    // and Termion) use SGR 22 to unset either Bold or Dim, which clears both.
     for effect in old.effects.iter() {
         if new.effects.contains(effect) {
             continue;
         }
         backend.unset_effect(effect);
+    }
+
+    // Set effects in new but not in old. If Bold or Dim was reset by an unset
+    // above, re-enable it even when it was already present in old.
+    for effect in new.effects.iter() {
+        let is_intensity = matches!(effect, Effect::Bold | Effect::Dim);
+        if old.effects.contains(effect) && !(intensity_reset && is_intensity) {
+            continue;
+        }
+        backend.set_effect(effect);
     }
 }
 
