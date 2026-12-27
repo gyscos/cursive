@@ -21,7 +21,8 @@ use std::sync::Arc;
 /// [2]: crate::Cursive::menubar()
 pub struct MenuPopup {
     menu: Arc<menu::Tree>,
-    focus: usize,
+    // None when the menu has no enabled items.
+    focus: Option<usize>,
     scroll_core: scroll::Core,
     align: Align,
     on_dismiss: Option<Callback>,
@@ -40,17 +41,22 @@ impl MenuPopup {
     pub fn new(menu: Arc<menu::Tree>) -> Self {
         MenuPopup {
             menu,
-            focus: 0,
+            focus: None,
             scroll_core: scroll::Core::new(),
             align: Align::top_left(),
             on_dismiss: None,
             on_action: None,
         }
+        .focus(0)
     }
 
     /// Sets the currently focused element.
+    ///
+    /// If the requested item is unavailable, picks the next enabled item,
+    /// falling back to the last enabled item before it.
     pub fn set_focus(&mut self, focus: usize) {
-        self.focus = min(focus, self.menu.len());
+        let focus = min(focus, self.menu.len());
+        self.move_focus((focus..self.menu.len()).chain((0..focus).rev()), 1);
     }
 
     /// Sets the currently focused element.
@@ -61,9 +67,9 @@ impl MenuPopup {
         self.with(|s| s.set_focus(focus))
     }
 
-    /// Returns the position of the currently focused child.
+    /// Returns the position of the focused child, or zero if none are enabled.
     pub fn get_focus(&self) -> usize {
-        self.focus
+        self.focus.unwrap_or(0)
     }
 
     fn item_width(item: &menu::Item) -> usize {
@@ -125,68 +131,20 @@ impl MenuPopup {
         self.on_action = Some(Callback::from_fn(f));
     }
 
-    // Scroll up by `n` rows.
-    //
-    // # Panics
-    //
-    // If `self.menu.children.is_empty()`.
-    fn scroll_up(&mut self, mut n: usize, mut cycle: bool) {
-        if self.menu.is_empty() {
-            return;
-        }
-
-        while n > 0 {
-            if self.focus > 0 {
-                self.focus -= 1;
-            } else if cycle {
-                // Only cycle once to prevent endless loop
-                cycle = false;
-                self.focus = self.menu.children.len() - 1;
-            } else {
-                break;
-            }
-
-            if self.menu.children[self.focus].is_enabled() {
-                n -= 1;
-            }
-        }
-    }
-
-    // Scroll down by `n` rows.
-    //
-    // # Panics
-    //
-    // If `self.menu.children.is_empty()`.
-    fn scroll_down(&mut self, mut n: usize, mut cycle: bool) {
-        if self.menu.is_empty() {
-            return;
-        }
-
-        while n > 0 {
-            if self.focus + 1 < self.menu.children.len() {
-                self.focus += 1;
-            } else if cycle {
-                // Only cycle once to prevent endless loop
-                cycle = false;
-                self.focus = 0;
-            } else {
-                // Stop if we're at the bottom.
-                break;
-            }
-
-            if self.menu.children[self.focus].is_enabled() {
-                n -= 1;
-            }
+    // Move up to `n` enabled items, stopping at the last one if the page is short.
+    fn move_focus(&mut self, indices: impl Iterator<Item = usize>, n: usize) {
+        if let Some(index) = indices
+            .filter(|&i| self.menu.children[i].is_enabled())
+            .take(n)
+            .last()
+        {
+            self.focus = Some(index);
         }
     }
 
     // Prepare the callback for when an item has been picked.
-    //
-    // # Panics
-    //
-    // If `self.menu.children.is_empty()`.
-    fn submit(&mut self) -> EventResult {
-        match self.menu.children[self.focus] {
+    fn submit(&self, focus: usize) -> EventResult {
+        match self.menu.children[focus] {
             menu::Item::Leaf { ref cb, .. } => {
                 let cb = cb.clone();
                 let action_cb = self.on_action.clone();
@@ -201,7 +159,7 @@ impl MenuPopup {
                     cb.clone()(s);
                 })
             }
-            menu::Item::Subtree { ref tree, .. } => self.make_subtree_cb(tree),
+            menu::Item::Subtree { ref tree, .. } => self.make_subtree_cb(tree, focus),
             _ => unreachable!("Delimiters cannot be submitted."),
         }
     }
@@ -216,7 +174,7 @@ impl MenuPopup {
         })
     }
 
-    fn make_subtree_cb(&self, tree: &Arc<menu::Tree>) -> EventResult {
+    fn make_subtree_cb(&self, tree: &Arc<menu::Tree>, focus: usize) -> EventResult {
         let tree = Arc::clone(tree);
         let max_width = 4 + self
             .menu
@@ -225,7 +183,7 @@ impl MenuPopup {
             .map(MenuPopup::item_width)
             .max()
             .unwrap_or(1);
-        let offset = Vec2::new(max_width, self.focus);
+        let offset = Vec2::new(max_width, focus);
         let action_cb = self.on_action.clone();
 
         EventResult::with_cb(move |s| {
@@ -252,32 +210,29 @@ impl MenuPopup {
     ///
     /// Here the event has already been relativized. This means `y=0` points to the first item.
     fn inner_on_event(&mut self, event: Event) -> EventResult {
-        // If there is no item, nothing can be done (but we can still be dismissed).
-        if self.menu.children.is_empty() {
+        // An empty or entirely disabled menu can still be dismissed.
+        let Some(focus) = self.focus else {
             return match event {
                 Event::Key(Key::Esc) => self.dismiss(),
                 _ => EventResult::Ignored,
             };
-        }
+        };
 
+        let before = 0..focus;
+        let after = focus + 1..self.menu.len();
         match event {
-            Event::Key(Key::Up) => self.scroll_up(1, true),
-            Event::Key(Key::PageUp) => self.scroll_up(5, false),
-            Event::Key(Key::Down) => self.scroll_down(1, true),
-            Event::Key(Key::PageDown) => self.scroll_down(5, false),
+            // Arrows wrap around, but PageUp and PageDown stop at the ends.
+            Event::Key(Key::Up) => self.move_focus(before.rev().chain(after.rev()), 1),
+            Event::Key(Key::Down) => self.move_focus(after.chain(before), 1),
+            Event::Key(Key::PageUp) => self.move_focus(before.rev(), 5),
+            Event::Key(Key::PageDown) => self.move_focus(after, 5),
+            Event::Key(Key::Home) => self.move_focus(0..self.menu.len(), 1),
+            Event::Key(Key::End) => self.move_focus((0..self.menu.len()).rev(), 1),
 
-            Event::Key(Key::Home) => self.focus = 0,
-            Event::Key(Key::End) => self.focus = self.menu.children.len().saturating_sub(1),
-
-            Event::Key(Key::Right) if self.menu.children[self.focus].is_subtree() => {
-                return match self.menu.children[self.focus] {
-                    menu::Item::Subtree { ref tree, .. } => self.make_subtree_cb(tree),
-                    _ => unreachable!("Child is a subtree"),
-                };
+            Event::Key(Key::Right) if self.menu.children[focus].is_subtree() => {
+                return self.submit(focus);
             }
-            Event::Key(Key::Enter) if self.menu.children[self.focus].is_enabled() => {
-                return self.submit();
-            }
+            Event::Key(Key::Enter) => return self.submit(focus),
             Event::Mouse {
                 event: MouseEvent::Press(_),
                 position,
@@ -288,7 +243,7 @@ impl MenuPopup {
                     // Now `position` is relative to the top-left of the content.
                     let focus = position.y;
                     if focus < self.menu.len() && self.menu.children[focus].is_enabled() {
-                        self.focus = focus;
+                        self.focus = Some(focus);
                     }
                 }
             }
@@ -296,13 +251,8 @@ impl MenuPopup {
                 event: MouseEvent::Release(MouseButton::Left),
                 position,
                 offset,
-            } if self.menu.children[self.focus].is_enabled()
-                && position
-                    .checked_sub(offset)
-                    .map(|position| position.y == self.focus)
-                    .unwrap_or(false) =>
-            {
-                return self.submit();
+            } if position.checked_sub(offset).is_some_and(|p| p.y == focus) => {
+                return self.submit(focus);
             }
             Event::Key(Key::Esc) => {
                 return self.dismiss();
@@ -330,11 +280,10 @@ impl MenuPopup {
     }
 
     fn inner_important_area(&self, size: Vec2) -> Rect {
-        if self.menu.is_empty() {
-            return Rect::from_size(Vec2::zero(), size);
+        match self.focus {
+            Some(focus) => Rect::from_size((0, focus), (size.x, 1)),
+            None => Rect::from_size(Vec2::zero(), size),
         }
-
-        Rect::from_size((0, self.focus), (size.x, 1))
     }
 }
 
@@ -375,7 +324,7 @@ impl View for MenuPopup {
             let enabled = printer.enabled && (item.is_enabled() || item.is_delimiter());
             let style = if !enabled {
                 PaletteStyle::Secondary
-            } else if i == s.focus {
+            } else if Some(i) == s.focus {
                 PaletteStyle::Highlight
             } else {
                 PaletteStyle::Primary
@@ -457,6 +406,7 @@ impl View for MenuPopup {
     }
 
     fn layout(&mut self, size: Vec2) {
+        let first_layout = self.scroll_core.needs_relayout();
         scroll::layout(
             self,
             size.saturating_sub((2, 2)),
@@ -464,6 +414,11 @@ impl View for MenuPopup {
             |_s, _size| (),
             Self::inner_required_size,
         );
+        // Leading disabled items may fill the viewport. Don't undo manual scrolling
+        // on subsequent layouts.
+        if first_layout && let Some(focus) = self.focus {
+            self.scroll_core.scroll_to_y(focus);
+        }
     }
 
     fn important_area(&self, size: Vec2) -> Rect {
@@ -567,6 +522,36 @@ mod tests {
             // The content is not affected.
             assert_ne!(cell_style(&buffer, 1, 1).color.front, border);
         }
+    }
+
+    #[test]
+    fn navigation_skips_disabled_items_and_delimiters() {
+        let disabled = menu::Item::leaf("off", |_| ()).disabled();
+        let tree = menu::Tree::new()
+            .item(disabled.clone())
+            .leaf("a", |_| ())
+            .delimiter()
+            .leaf("b", |_| ())
+            .item(disabled);
+        let mut popup = MenuPopup::new(Arc::new(tree));
+        popup.layout(Vec2::new(10, 7));
+        assert_eq!(popup.get_focus(), 1);
+
+        for (key, expected) in [
+            (Key::Up, 3),
+            (Key::Down, 1),
+            (Key::PageDown, 3),
+            (Key::PageUp, 1),
+            (Key::End, 3),
+            (Key::Home, 1),
+        ] {
+            popup.on_event(Event::Key(key));
+            assert_eq!(popup.get_focus(), expected, "{key:?}");
+        }
+        popup.set_focus(2);
+        assert_eq!(popup.get_focus(), 3);
+        popup.set_focus(usize::MAX);
+        assert_eq!(popup.get_focus(), 3);
     }
 
     #[test]
