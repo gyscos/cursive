@@ -70,7 +70,7 @@ pub enum BorderStyle {
 
 impl BorderStyle {
     /// The number of variants in this enum.
-    pub const LENGTH: usize = crate::style::enum_length::<Self>();
+    pub const LENGTH: usize = crate::style::enum_length!(Self);
 
     /// Returns the characters used for the top-left, top-right, bottom-left and bottom-right
     /// corners of a box, or `None` if no border should be drawn.

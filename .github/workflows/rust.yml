@@ -15,6 +15,10 @@ jobs:
 
     runs-on: ubuntu-latest
 
+    env:
+      # Test the latest dependencies, also the ones that need a newer Rust than our `rust-version`.
+      CARGO_RESOLVER_INCOMPATIBLE_RUST_VERSIONS: allow
+
     steps:
     - uses: actions/checkout@v7
     - name: Check
@@ -26,3 +30,20 @@ jobs:
       run: >
         cargo test --features "builder toml markdown ansi termion-backend crossterm-backend" --no-default-features --verbose &&
         cargo test --example select_test
+
+  # The oldest supported Rust version. Cargo then selects older dependencies.
+  msrv:
+
+    runs-on: ubuntu-latest
+
+    env:
+      RUSTUP_TOOLCHAIN: "1.88"
+
+    steps:
+    - uses: actions/checkout@v7
+    - name: Install Rust
+      run: rustup toolchain install 1.88 --profile minimal
+    - name: Check
+      run: cargo check --features "builder blt-backend ncurses-backend pancurses-backend termion-backend crossterm-backend markdown toml ansi"
+    - name: Run tests
+      run: cargo test --features "builder toml markdown ansi termion-backend crossterm-backend" --no-default-features
