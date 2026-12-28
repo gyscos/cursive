@@ -9,7 +9,7 @@ license = "MIT"
 name = "cursive-macros"
 readme = "Readme.md"
 repository = "https://github.com/gyscos/cursive"
-version = "0.1.0"
+version = "0.1.1"
 include = ["src/**/*", "/LICENSE"]
 
 [lib]
