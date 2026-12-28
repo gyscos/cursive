@@ -3,9 +3,9 @@
 //! It checks that the macros work outside of `cursive_core`.
 
 use cursive_core::{
-    View,
+    Cursive, View, immut1,
     view::ViewWrapper,
-    views::{BoxedView, TextView},
+    views::{BoxedView, Button, TextView},
 };
 
 /// Shows a view.
@@ -29,6 +29,31 @@ struct FrameBlueprint {
     #[blueprint(with = "frame")]
     view: BoxedView,
 }
+
+impl Frame<Button> {
+    /// Creates a button that calls `on_press`.
+    #[cursive_core::callback_helpers]
+    pub fn action<F>(on_press: F) -> Self
+    where
+        F: Fn(&mut Cursive) + Send + Sync + 'static,
+    {
+        Frame(Button::new("Action", on_press))
+    }
+
+    /// Creates a button that quits after `presses`.
+    pub fn quit_after(mut presses: usize) -> Self {
+        Self::action(immut1!(move |siv: &mut Cursive| {
+            presses = presses.saturating_sub(1);
+            if presses == 0 {
+                siv.quit();
+            }
+        }))
+    }
+}
+
+cursive_core::manual_blueprint!(Action, |config, context| {
+    Ok(Frame::action_with_cb(context.resolve(config)?))
+});
 
 cursive_core::manual_blueprint!(Title, |config, context| {
     let title: String = context.resolve(config)?;
@@ -54,12 +79,15 @@ mod tests {
 
     #[test]
     fn builds_the_views() {
-        let context = cursive::builder::Context::new();
+        let mut context = cursive::builder::Context::new();
+        context.store("quit", crate::Frame::action_cb(|siv| siv.quit()));
         for config in [
             json!({"Frame": {"view": {"Title": "a"}}}),
             json!({"Title": {"$ViewCrate.shout": "a"}}),
             json!({"TextView": {"content": "a", "with": ["frame", "framed_twice"]}}),
             json!({"Notice": "a"}),
+            json!({"Action": "$Cursive.quit"}),
+            json!({"Action": "$quit"}),
         ] {
             if let Err(error) = context.build(&config) {
                 panic!("{config}: {error}");
