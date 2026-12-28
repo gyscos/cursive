@@ -28,6 +28,17 @@ use std::{fmt, marker::PhantomData, ops::Deref};
 /// EditView::new().with_name(&STATUS);
 /// ```
 ///
+/// This does not compile either, because the closure takes another type of view:
+///
+/// ```rust,compile_fail,E0277
+/// # use cursive_core::{Cursive, view::ViewName, views::{EditView, TextView}};
+/// # static STATUS: ViewName<TextView> = ViewName::new("status");
+/// # let mut siv = Cursive::new();
+/// siv.call_on_name(&STATUS, |view: &mut EditView| view.disable());
+/// ```
+///
+/// For a name that is only known when the program runs, such as `format!("row-{i}")`, use a string.
+///
 /// [`Nameable::with_name`]: crate::view::Nameable::with_name
 /// [`Finder::call_on_name`]: crate::view::Finder::call_on_name
 pub struct ViewName<V> {
@@ -62,7 +73,7 @@ impl<V> fmt::Debug for ViewName<V> {
     }
 }
 
-/// So functions that take a `&str`, such as `Cursive::focus_name`, also accept a `&ViewName`.
+// So functions that take a `&str`, such as `Cursive::focus_name`, also accept a `&ViewName`.
 impl<V> Deref for ViewName<V> {
     type Target = str;
 
@@ -105,16 +116,9 @@ pub trait AsName<V> {
 }
 
 #[diagnostic::do_not_recommend]
-impl<V, S: AsRef<str> + ?Sized> AsName<V> for &S {
+impl<V, S: AsRef<str>> AsName<V> for S {
     fn as_name(&self) -> &str {
-        (**self).as_ref()
-    }
-}
-
-#[diagnostic::do_not_recommend]
-impl<V, S: AsRef<str> + ?Sized> AsName<V> for &mut S {
-    fn as_name(&self) -> &str {
-        (**self).as_ref()
+        self.as_ref()
     }
 }
 

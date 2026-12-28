@@ -74,8 +74,8 @@ impl<V> NamedView<V> {
     }
 
     /// Changes the name attached to this view.
-    pub fn set_name<S: Into<String>>(&mut self, name: S) {
-        self.name = name.into();
+    pub fn set_name<S: IntoName<V>>(&mut self, name: S) {
+        self.name = name.into_name();
     }
 }
 
