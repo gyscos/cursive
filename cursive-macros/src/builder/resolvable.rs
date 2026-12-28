@@ -25,6 +25,15 @@ fn expand(item: TokenStream) -> syn::Result<TokenStream> {
 
     let root = cursive_root();
     let loaders: Vec<_> = fields.iter().map(parse_field).collect::<Result<_, _>>()?;
+    for (index, (field, loader)) in fields.iter().zip(&loaders).enumerate() {
+        let is_same = |other: &Loader| other.config_name == loader.config_name;
+        if loaders[..index].iter().any(is_same) {
+            return Err(syn::Error::new_spanned(
+                &field.ident,
+                "another field already uses this key",
+            ));
+        }
+    }
     let keys = loaders.iter().map(|loader| &loader.config_name);
     let names = fields.iter().map(|field| &field.ident);
     let values = loaders.iter().map(|loader| loader.value(&root));
@@ -93,6 +102,11 @@ mod tests {
                 "struct A { #[resolvable(setter = b)] a: u8 }",
                 "setter",
                 "expected `config`, `config_name` or `default`",
+            ),
+            (
+                "struct A { a: u8, #[resolvable(config_name = \"a\")] b: u8 }",
+                "b",
+                "another field already uses this key",
             ),
         ] {
             diagnostic(expand(tokens(item))).check(code, message);

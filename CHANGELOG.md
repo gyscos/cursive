@@ -30,7 +30,8 @@
 - Add `#[derive(Resolvable)]`, for a struct that is a field of a blueprint, such as the items of a list.
 - `SelectView` accepts `on_submit` in a config. Store the callback with `SelectView::on_submit_cb`.
 - `title` is optional in the config of a `Dialog`, and can be a variable with a `StyledString`.
-- `padding` accepts only some sides in a config, such as `{left: 1}`. The other sides are 0.
+- `padding` accepts only some sides in a config, such as `{left: 1}`. The other sides are 0, and an
+  unknown side is now an error.
 - `#[blueprint(on_err = "message")]` on a field allows a setter that returns a `Result`.
 - Breaking change: the arguments of a template use the variables of the config that uses the template.
   A config in an argument, such as `{$concat: [$title]}`, used the other arguments of the template. If

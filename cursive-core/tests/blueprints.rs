@@ -908,6 +908,31 @@ fn scroll_uses_the_given_axes() {
 }
 
 #[test]
+fn a_dialog_title_can_be_a_styled_variable() {
+    use cursive_core::{style::Effect, utils::markup::StyledString, views::Dialog};
+
+    let title = StyledString::styled("abc", Effect::Bold);
+    let mut context = Context::new();
+    context.store("title", title.clone());
+    let config = json!({"Dialog": {"title": "$title"}});
+    let mut view = context.build(&config).unwrap();
+    assert_same(&mut view, &mut Dialog::new().title(title), "Dialog");
+}
+
+#[test]
+fn a_missing_padding_side_of_a_dialog_is_zero() {
+    let size = |padding: Config| {
+        let config = json!({"Dialog": {"content": {"TextView": "abc"}, "padding": padding}});
+        let mut view = Context::new().build(&config).unwrap();
+        view.required_size(Vec2::new(20, 20))
+    };
+    assert_eq!(size(json!({})), size(json!(0)));
+    assert_eq!(size(json!({"left": 2})), size(json!(0)) + (2, 0));
+    // The default is 1 on the left and on the right.
+    assert_eq!(size(json!(null)), size(json!(0)) + (2, 0));
+}
+
+#[test]
 fn a_dialog_does_not_need_a_title() {
     use cursive_core::views::Dialog;
 
@@ -962,7 +987,7 @@ struct Item<T: Resolvable + 'static> {
     token: Token,
 
     #[resolvable(config = false)]
-    optional_token: std::option::Option<Token>,
+    optional_token: Option<Token>,
 }
 
 #[test]

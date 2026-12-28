@@ -191,7 +191,8 @@ pub fn blueprint(attrs: TokenStream, item: TokenStream) -> TokenStream {
 ///
 /// # Attributes
 ///
-/// The key of an `Option` field can be missing. Other fields can use these attributes:
+/// The key of an `Option` field can be missing. Write `Option<T>`, not `std::option::Option<T>`. Other
+/// fields can use these attributes:
 ///
 /// ```rust,ignore
 /// #[derive(Resolvable)]
