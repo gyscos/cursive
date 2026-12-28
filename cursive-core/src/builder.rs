@@ -1067,7 +1067,17 @@ impl Context {
                 return Err(Error::NoSuchVariable(name));
             };
             let (new_name, new_scope) = match entry {
-                VarEntry::Maker(maker) => return self.on_maker(maker, &name, config),
+                // `config` comes from this context, and not from the scope of a proxy.
+                VarEntry::Maker(maker) if !config.is_null() => {
+                    return self.on_maker(maker, &name, config);
+                }
+                VarEntry::Maker(maker) => {
+                    let scope = Context {
+                        blueprints: Arc::clone(&self.blueprints),
+                        variables: Arc::clone(&variables),
+                    };
+                    return scope.on_maker(maker, &name, config);
+                }
                 VarEntry::Config(value) => {
                     let scope = Context {
                         blueprints: Arc::clone(&self.blueprints),
@@ -1079,7 +1089,7 @@ impl Context {
                     let Some(scope) = holder.proxy_scope() else {
                         return Err(Error::NoSuchVariable(new_name.to_string()));
                     };
-                    variables = variables.rebase(holder, scope);
+                    variables = variables.rebase(holder, holder.config_scope());
                     (new_name.to_string(), Arc::clone(scope))
                 }
             };
@@ -1218,21 +1228,20 @@ impl Context {
     ///
     /// A value in `config` can also use the variables that the views of the template add, such as
     /// `{$print: $content}` inside of `$EditView.with_content`. This does not include a value that is
-    /// only a variable, such as `$content`.
+    /// only a variable, such as `$content`. If this context has a variable with the same name, the one
+    /// from the view replaces it.
     pub fn build_template(&self, config: &Config, template: &Config) -> Result<BoxedView, Error> {
         let res = self
             .new_scope(true, |c| {
-                if let Some(config) = config.as_object() {
-                    for (key, value) in config.iter() {
-                        // If value is a variable, resolve it first.
-                        if let Some(var) = parse_var(value) {
-                            c.store_proxy(key, var);
-                        } else {
-                            c.store_config(key, value.clone());
-                        }
+                let mut store = |name: &str, value: &Config| match parse_var(value) {
+                    Some(var) => c.store_proxy(name, var),
+                    None => c.store_config(name, value.clone()),
+                };
+                match config {
+                    Config::Object(config) => {
+                        config.iter().for_each(|(name, value)| store(name, value));
                     }
-                } else {
-                    c.store_config(".", config.clone());
+                    _ => store(".", config),
                 }
             })
             .build(template)?;

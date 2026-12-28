@@ -205,6 +205,19 @@ fn a_proxy_ignores_inner_scopes() {
     assert_eq!(names, ["app!", "app"]);
 }
 
+/// A config uses the same variables, whether its name is `$greeting` or `$label`.
+#[test]
+fn a_proxy_to_a_config_keeps_the_variables_of_its_scope() {
+    let mut context = Context::new();
+    context.store_config("greeting", json!({"$concat": ["Hello ", "$name"]}));
+    let context = context.sub_context(|context| {
+        context.store("name", String::from("Ada"));
+        context.store_proxy("label", "greeting");
+    });
+    let texts: Vec<String> = context.resolve(&json!(["$greeting", "$label"])).unwrap();
+    assert_eq!(texts, ["Hello Ada", "Hello Ada"]);
+}
+
 /// Each template gives its argument to the next one.
 #[test]
 fn a_forwarded_argument_can_use_inner_scopes() {
@@ -232,13 +245,36 @@ fn a_forwarded_argument_can_use_inner_scopes() {
 fn a_variable_as_argument_is_the_one_of_the_caller() {
     let mut context = context_with_each();
     context.store("item", String::from("app"));
-    context.register_blueprint("Quoted", |config, context| {
-        let items = json!(["a", {"$concat": ["> ", "$text"]}]);
-        let row = json!({"TextView": {"$concat": ["$text", " ", "$item"]}});
-        context.build_template(config, &json!({"Each": {"items": items, "row": row}}))
+    for (name, argument) in [("Quoted", "$text"), ("QuotedDot", "$.")] {
+        let items = json!(["a", {"$concat": ["> ", argument]}]);
+        let row = json!({"TextView": {"$concat": [argument, " ", "$item"]}});
+        let template = json!({"Each": {"items": items, "row": row}});
+        context.register_blueprint(name, move |config, context| {
+            context.build_template(config, &template)
+        });
+    }
+    for config in [
+        json!({"Quoted": {"text": "$item"}}),
+        json!({"QuotedDot": "$item"}),
+    ] {
+        let mut view = context.build(&config).unwrap();
+        assert_eq!(rows(&mut view), ["app a", "app > app"], "{config}");
+    }
+}
+
+#[test]
+fn a_function_as_argument_uses_the_variables_of_the_caller() {
+    let mut context = context_with_templates();
+    context.store_with("greeting", |_, context| {
+        context.resolve::<String>(&json!({"$concat": ["hi ", "$title"]}))
     });
-    let mut view = context
-        .build(&json!({"Quoted": {"text": "$item"}}))
-        .unwrap();
-    assert_eq!(rows(&mut view), ["app a", "app > app"]);
+    for child in [json!("$greeting"), json!({"$concat": ["$greeting"]})] {
+        let config = json!({"Forward": {"title": "T", "text": child}});
+        context.register_blueprint("Forward", |config, context| {
+            let child = json!({"TextView": {"content": "$text", "with": [{"name": "child"}]}});
+            context.build_template(config, &child)
+        });
+        let mut view = context.build(&config).unwrap();
+        assert_eq!(text(&mut view, "child"), "hi app", "{config}");
+    }
 }
