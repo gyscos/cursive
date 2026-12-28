@@ -135,3 +135,74 @@ fn a_template_can_add_variables_for_its_arguments() {
     siv.on_event(Event::Key(Key::Enter));
     assert_eq!(calls.load(Ordering::Relaxed), 3);
 }
+
+/// Defines `Each`, that shows `$row` for each item, with the item in `$item`.
+fn context_with_each() -> Context {
+    let mut context = Context::new();
+    context.store("title", String::from("app"));
+    context.register_blueprint("Each", |config, context| {
+        let mut layout = LinearLayout::vertical();
+        for (i, item) in config["items"].as_array().unwrap().iter().enumerate() {
+            let context = context.sub_context(|context| {
+                match item.as_str().and_then(|item| item.strip_prefix('$')) {
+                    Some(name) => context.store_proxy("item", name),
+                    None => context.store_config("item", item.clone()),
+                }
+            });
+            let view: BoxedView = context.resolve(&config["row"])?;
+            layout.add_child(view.with_name(format!("row{i}")));
+        }
+        Ok(BoxedView::boxed(layout))
+    });
+    context
+}
+
+/// Returns the content of each row of an `Each` with 2 items.
+fn rows(view: &mut BoxedView) -> [String; 2] {
+    ["row0", "row1"].map(|name| {
+        view.call_on_name(name, |view: &mut BoxedView| {
+            let view = view.get_mut::<TextView>().unwrap();
+            view.get_content().source().to_string()
+        })
+        .unwrap()
+    })
+}
+
+/// The template writes the items, and the user of the template writes the row.
+#[test]
+fn inner_scopes_keep_the_variables_of_their_configs() {
+    let mut context = context_with_each();
+    context.register_blueprint("Menu", |config, context| {
+        let items = json!([{"$concat": ["1 ", "$title"]}, "$title"]);
+        let template = json!({"Each": {"items": items, "row": "$row"}});
+        context.build_template(config, &template)
+    });
+    for (row, expected) in [
+        (json!({"TextView": "$item"}), ["1 T", "T"]),
+        (
+            json!({"TextView": {"$concat": ["$title", " ", "$item"]}}),
+            ["app 1 T", "app T"],
+        ),
+    ] {
+        let config = json!({"Menu": {"title": "T", "row": row}});
+        assert_eq!(
+            rows(&mut context.build(&config).unwrap()),
+            expected,
+            "{row}"
+        );
+    }
+}
+
+/// An argument can be a variable that only exists inside of the template, or a config that uses it.
+#[test]
+fn a_variable_and_a_config_see_the_same_inner_scopes() {
+    let mut context = context_with_each();
+    context.register_blueprint("Twice", |config, context| {
+        let template = json!({"Each": {"items": ["a", "b"], "row": {"TextView": "$text"}}});
+        context.build_template(config, &template)
+    });
+    for text in [json!("$item"), json!({"$concat": ["$item"]})] {
+        let mut view = context.build(&json!({"Twice": {"text": text}})).unwrap();
+        assert_eq!(rows(&mut view), ["a", "b"], "{text}");
+    }
+}

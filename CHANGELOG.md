@@ -24,7 +24,7 @@
 - `#[blueprint(on_err = "message")]` on a field allows a setter that returns a `Result`.
 - Breaking change: the arguments of a template use the variables of the config that uses the template.
   They used the other arguments of the template, and an argument that used its own name was an
-  infinite loop.
+  infinite loop. A config from `Context::store_config` also cannot use the arguments of a template.
 - The wrappers `circular_focus` and `scroll` accept a variable, such as the parameter of a template.
   The key `tab` of `circular_focus` is optional.
 - `#[blueprint]` works on enums outside of `cursive_core`, and on fields with names such as `r#type`.
