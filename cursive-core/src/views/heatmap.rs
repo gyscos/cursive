@@ -332,42 +332,57 @@ impl crate::builder::Resolvable for RowConfig {
     }
 }
 
-crate::manual_blueprint!(Heatmap, |config, context| {
-    use crate::builder::{Error, check_keys};
+#[cfg(feature = "builder")]
+struct EmptyScale;
 
-    check_keys(config, &["rows", "range", "scale", "legend", "with"])?;
-
-    let mut heatmap = Heatmap::new();
-
-    for row in context.resolve_field::<Vec<RowConfig>>(config, "rows")? {
-        heatmap.add_row(row.label.unwrap_or_default(), row.series);
-    }
-
-    if let Some(range) = context.resolve_field::<Option<ValueRange>>(config, "range")? {
-        heatmap.set_range(range);
-    }
-
-    if let Some(stops) = context.resolve_field::<Option<Vec<ColorType>>>(config, "scale")? {
+#[cfg(feature = "builder")]
+impl Heatmap {
+    /// Like `set_scale`, but returns an error if there is no color.
+    fn set_scale_config(&mut self, stops: Vec<ColorType>) -> Result<(), EmptyScale> {
         if stops.is_empty() {
-            let error = Error::invalid_config("A scale needs at least one color", &config["scale"]);
-            return Err(error.in_field("scale"));
+            return Err(EmptyScale);
         }
-        heatmap.set_scale(stops);
+        self.set_scale(stops);
+        Ok(())
     }
+}
 
-    let legend = &config["legend"];
-    if !legend.is_null() {
-        check_keys(legend, &["low", "high"]).map_err(|error| error.in_field("legend"))?;
-        let end = |name| {
-            context
-                .resolve_field::<String>(legend, name)
-                .map_err(|error| error.in_field("legend"))
-        };
-        heatmap.set_legend(Some((end("low")?, end("high")?)));
+#[cfg(feature = "builder")]
+struct LegendConfig {
+    low: String,
+    high: String,
+}
+
+#[cfg(feature = "builder")]
+impl crate::builder::Resolvable for LegendConfig {
+    fn from_config(
+        config: &crate::builder::Config,
+        context: &crate::builder::Context,
+    ) -> Result<Self, crate::builder::Error> {
+        crate::builder::check_keys(config, &["low", "high"])?;
+        Ok(Self {
+            low: context.resolve_field(config, "low")?,
+            high: context.resolve_field(config, "high")?,
+        })
     }
+}
 
-    Ok(heatmap)
-});
+#[crate::blueprint(Heatmap::new())]
+struct Blueprint {
+    #[blueprint(foreach = add_row(rows.label.unwrap_or_default(), rows.series))]
+    rows: Vec<RowConfig>,
+
+    range: Option<ValueRange>,
+
+    #[blueprint(
+        setter = set_scale_config,
+        on_err = "A scale needs at least one color",
+    )]
+    scale: Option<Vec<ColorType>>,
+
+    #[blueprint(setter = set_legend(Some((legend.low, legend.high))))]
+    legend: Option<LegendConfig>,
+}
 
 #[cfg(test)]
 mod tests {

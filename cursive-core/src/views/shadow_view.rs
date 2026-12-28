@@ -123,10 +123,6 @@ impl<T: View> ViewWrapper for ShadowView<T> {
 
 #[crate::blueprint(ShadowView::new(view))]
 struct Blueprint {
+    #[blueprint(with = "shadow")]
     view: crate::views::BoxedView,
 }
-
-crate::manual_blueprint!(with shadow, |config, _| {
-    crate::builder::check_keys(config, &[])?;
-    Ok(ShadowView::new)
-});

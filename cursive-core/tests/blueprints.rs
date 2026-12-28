@@ -4,10 +4,23 @@
 #![deny(unused, nonstandard_style)]
 
 use cursive_core::{
-    Printer, View,
+    Printer, Vec2, View,
+    buffer::PrintBuffer,
     builder::{Config, Context, Error},
+    direction::Direction,
+    event::{Event, Key},
+    style::{Color, ColorType},
+    theme,
+    views::{BoxedView, ResizedView},
 };
 use serde_json::json;
+use std::{
+    cell::RefCell,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 /// Not `Resolvable`: it can only come from a variable.
 #[derive(Clone, Debug, PartialEq)]
@@ -35,6 +48,12 @@ impl TestView {
         view
     }
 
+    fn with_type(kind: Option<String>) -> Self {
+        let mut view = Self::new();
+        view.set_type(kind.unwrap_or_else(|| "none".into()));
+        view
+    }
+
     fn set_type(&mut self, kind: String) {
         self.kind = kind;
     }
@@ -49,6 +68,14 @@ impl TestView {
 
     fn set_theme(&mut self, theme: cursive_core::theme::Theme) {
         self.size = theme.shadow.into();
+    }
+
+    fn set_even_size(&mut self, size: u64) -> Result<(), std::fmt::Error> {
+        if size % 2 == 1 {
+            return Err(std::fmt::Error);
+        }
+        self.size = size;
+        Ok(())
     }
 
     fn set_token(&mut self, token: Token) {
@@ -354,4 +381,548 @@ fn a_view_that_is_one_value_can_have_wrappers() {
     ] {
         context.build(&config).unwrap();
     }
+}
+
+#[cursive_core::blueprint(TestView::new(), name = "Fallible")]
+struct FallibleBlueprint {
+    #[blueprint(setter = set_even_size, on_err = "Must be even", config_name = "even")]
+    size: Option<u64>,
+
+    #[blueprint(foreach = set_even_size(all), on_err = "All must be even")]
+    all: Option<Vec<u64>>,
+}
+
+#[cursive_core::blueprint(TestView::new(), name = "FallibleValue")]
+struct FallibleValueBlueprint(#[blueprint(setter = set_even_size, on_err = "Must be even")] u64);
+
+#[test]
+fn a_setter_can_fail() {
+    let context = Context::new();
+    assert_eq!(
+        build(&context, "Fallible", json!({"even": 2}))
+            .unwrap()
+            .size,
+        2
+    );
+    assert_eq!(build(&context, "FallibleValue", json!(4)).unwrap().size, 4);
+    for (name, config, expected) in [
+        (
+            "Fallible",
+            json!({"even": 1}),
+            "Fallible > even: Must be even, found `1`",
+        ),
+        (
+            "Fallible",
+            json!({"all": [2, 3]}),
+            "Fallible > all: All must be even, found `[2,3]`",
+        ),
+        (
+            "FallibleValue",
+            json!(3),
+            "FallibleValue: Must be even, found `3`",
+        ),
+    ] {
+        let error = build(&context, name, config).unwrap_err();
+        assert_eq!(error.to_string(), expected);
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Named {
+    text: String,
+    count: u64,
+}
+
+/// A wrapper that keeps the values that it gets.
+struct TestWrapper {
+    view: BoxedView,
+    named: Named,
+}
+
+impl View for TestWrapper {
+    fn draw(&self, printer: &Printer) {
+        self.view.draw(printer);
+    }
+}
+
+impl TestWrapper {
+    fn new(view: BoxedView) -> Self {
+        let named = Named {
+            text: String::new(),
+            count: 0,
+        };
+        Self { view, named }
+    }
+
+    fn with_text(view: BoxedView, text: String) -> Self {
+        let mut wrapper = Self::new(view);
+        wrapper.set_text(text);
+        wrapper
+    }
+
+    fn set_view(&mut self, view: BoxedView) {
+        self.view = view;
+    }
+
+    fn set_text(&mut self, text: String) {
+        self.named.text = text;
+    }
+
+    fn set_count(&mut self, count: u64) {
+        self.named.count = count;
+    }
+}
+
+#[cursive_core::blueprint(with = "no_option", TestWrapper::new)]
+struct NoOptionWrapper;
+
+#[cursive_core::blueprint(with = "one_value", |view| TestWrapper::new(view))]
+struct OneValueWrapper(#[blueprint(setter = set_text)] String);
+
+#[cursive_core::blueprint(with = "fields", TestWrapper::new)]
+struct FieldsWrapper {
+    #[blueprint(setter = set_text, config_name = "text")]
+    view: String,
+    count: Option<u64>,
+}
+
+#[cursive_core::blueprint(with = "variants", TestWrapper::new)]
+enum VariantsWrapper {
+    Empty,
+    Text(String),
+    Object { count: u64 },
+}
+
+#[cursive_core::blueprint(with = "constructor", |child| ResizedView::with_fixed_width(size.x, child))]
+struct Size(cursive_core::Vec2);
+
+#[cursive_core::blueprint(TestWrapper::new(child), name = "Both")]
+struct BothBlueprint {
+    #[blueprint(with = "both")]
+    child: BoxedView,
+    text: Option<String>,
+}
+
+/// The wrapped view can also use a setter.
+#[cursive_core::blueprint(
+    TestWrapper::new(BoxedView::boxed(TestView::new())),
+    name = "BothSetter"
+)]
+struct BothSetterBlueprint {
+    #[blueprint(with = "both_setter")]
+    view: BoxedView,
+}
+
+#[cursive_core::blueprint(TestView::with_type(kind), name = "OptionalArgument")]
+struct OptionalArgumentBlueprint {
+    kind: Option<String>,
+}
+
+#[test]
+fn a_constructor_argument_can_be_optional() {
+    let kind = |config| {
+        build(&Context::new(), "OptionalArgument", config)
+            .unwrap()
+            .kind
+    };
+    assert_eq!(kind(json!({})), "none");
+    assert_eq!(kind(json!({"kind": "a"})), "a");
+}
+
+#[test]
+fn one_struct_can_define_a_view_and_its_wrapper() {
+    let named = |view: BoxedView| {
+        let view = view.get::<TestWrapper>().unwrap();
+        assert!(view.view.is::<TestView>());
+        view.named.text.clone()
+    };
+    let build = |config| Context::new().build(&config).unwrap();
+
+    assert_eq!(
+        named(build(json!({"Both": {"child": "NoField", "text": "a"}}))),
+        "a"
+    );
+    assert_eq!(named(wrap(json!({"both": {"text": "a"}})).unwrap()), "a");
+    assert_eq!(named(wrap(json!("both")).unwrap()), "");
+    named(wrap(json!("both_setter")).unwrap());
+
+    assert_eq!(
+        wrap(json!({"both": {"child": "NoField"}}))
+            .err()
+            .unwrap()
+            .to_string(),
+        "NoField > with[0] > both: unknown key `child` (expected: `text`)",
+    );
+}
+
+#[cursive_core::blueprint(with = "formatted", |mut view| {
+    view.layout(Vec2::new(1, 1));
+    TestWrapper::with_text(view, format!("{prefix}-{}", suffix))
+})]
+struct FormattedWrapper {
+    prefix: String,
+    suffix: String,
+}
+
+#[test]
+fn a_closure_can_use_fields_in_any_expression() {
+    let view = wrap(json!({"formatted": {"prefix": "a", "suffix": "b"}})).unwrap();
+    assert_eq!(view.get::<TestWrapper>().unwrap().named.text, "a-b");
+}
+
+fn wrap(wrapper: Config) -> Result<BoxedView, Error> {
+    Context::new().build(&json!({"NoField": {"with": [wrapper]}}))
+}
+
+#[test]
+fn a_blueprint_can_define_a_wrapper() {
+    for (wrapper, text, count) in [
+        (json!("no_option"), "", 0),
+        (json!({"one_value": "a"}), "a", 0),
+        (json!({"fields": {"text": "a"}}), "a", 0),
+        (json!({"fields": {"text": "a", "count": 2}}), "a", 2),
+        (json!("variants"), "", 0),
+        (json!({"variants": "a"}), "a", 0),
+        (json!({"variants": {"count": 2}}), "", 2),
+    ] {
+        let view = wrap(wrapper.clone()).unwrap();
+        let view = view.get::<TestWrapper>().unwrap();
+        let text = text.to_string();
+        assert_eq!(view.named, Named { text, count }, "{wrapper}");
+        assert!(view.view.is::<TestView>(), "{wrapper}");
+    }
+
+    let view = wrap(json!({"constructor": [3, 4]})).unwrap();
+    assert!(view.is::<ResizedView<BoxedView>>());
+}
+
+#[test]
+fn a_wrapper_refuses_unknown_keys() {
+    for (wrapper, expected) in [
+        (
+            json!({"no_option": {"a": 1}}),
+            "NoField > with[0] > no_option: unknown key `a`",
+        ),
+        (
+            json!({"fields": {"text": "a", "with": []}}),
+            "NoField > with[0] > fields: unknown key `with` (expected: `text`, `count`)",
+        ),
+    ] {
+        assert_eq!(wrap(wrapper).err().unwrap().to_string(), expected);
+    }
+}
+
+#[test]
+fn a_wrapper_can_use_the_config_of_a_template() {
+    let template = json!({
+        "NoField": {"with": [{"circular_focus": "$focus"}, {"scroll": "$scroll"}]}
+    });
+    for config in [
+        json!({"focus": "tab", "scroll": "x"}),
+        json!({"focus": {"arrows": true}, "scroll": {"x": true}}),
+        json!({"focus": ["tab", "arrows"], "scroll": true}),
+    ] {
+        Context::new().build_template(&config, &template).unwrap();
+    }
+}
+
+fn draw(view: &mut dyn View, size: Vec2) -> PrintBuffer {
+    let mut buffer = PrintBuffer::new();
+    buffer.resize(size);
+    let buffer = RefCell::new(buffer);
+    view.layout(size);
+    view.draw(&Printer::new(size, &theme::load_default(), &buffer));
+    buffer.into_inner()
+}
+
+/// Checks that both views have the same size, and draw the same cells.
+fn assert_same(view: &mut dyn View, expected: &mut dyn View, message: &str) {
+    let size = Vec2::new(12, 6);
+    assert_eq!(
+        view.required_size(size),
+        expected.required_size(size),
+        "{message}"
+    );
+    let (cells, expected_cells) = (draw(view, size), draw(expected, size));
+    for (y, x) in (0..size.y).flat_map(|y| (0..size.x).map(move |x| (y, x))) {
+        let pos = Vec2::new(x, y);
+        assert_eq!(
+            cells.cell_text(pos),
+            expected_cells.cell_text(pos),
+            "{message} at {pos:?}"
+        );
+        assert_eq!(
+            cells.cell_style(pos),
+            expected_cells.cell_style(pos),
+            "{message} at {pos:?}"
+        );
+    }
+}
+
+#[test]
+fn wrappers_build_the_same_views_as_the_code() {
+    use cursive_core::{style::ColorStyle, view::Margins, views::*};
+
+    fn text() -> TextView {
+        TextView::new("abc def")
+    }
+
+    let red = ColorType::Color(Color::Rgb(255, 0, 0));
+    let mut red_layer = Layer::new(text());
+    red_layer.set_color(ColorStyle::new(red, red));
+    let mut theme = theme::Theme::default();
+    theme.palette[theme::PaletteColor::View] = Color::Rgb(255, 0, 0);
+
+    let cases: Vec<(Config, Box<dyn View>)> = vec![
+        (
+            json!("full_screen"),
+            Box::new(ResizedView::with_full_screen(text())),
+        ),
+        (
+            json!("full_width"),
+            Box::new(ResizedView::with_full_width(text())),
+        ),
+        (
+            json!("full_height"),
+            Box::new(ResizedView::with_full_height(text())),
+        ),
+        (
+            json!({"fixed_size": [5, 3]}),
+            Box::new(ResizedView::with_fixed_size((5, 3), text())),
+        ),
+        (
+            json!({"min_size": [9, 3]}),
+            Box::new(ResizedView::with_min_size((9, 3), text())),
+        ),
+        (
+            json!({"max_size": [5, 1]}),
+            Box::new(ResizedView::with_max_size((5, 1), text())),
+        ),
+        (
+            json!({"fixed_width": 5}),
+            Box::new(ResizedView::with_fixed_width(5, text())),
+        ),
+        (
+            json!({"min_width": 9}),
+            Box::new(ResizedView::with_min_width(9, text())),
+        ),
+        (
+            json!({"max_width": 5}),
+            Box::new(ResizedView::with_max_width(5, text())),
+        ),
+        (
+            json!({"fixed_height": 3}),
+            Box::new(ResizedView::with_fixed_height(3, text())),
+        ),
+        (
+            json!({"min_height": 3}),
+            Box::new(ResizedView::with_min_height(3, text())),
+        ),
+        (
+            json!({"max_height": 1}),
+            Box::new(ResizedView::with_max_height(1, text())),
+        ),
+        (
+            json!({"padding": {"left": 1, "right": 0, "top": 2, "bottom": 0}}),
+            Box::new(PaddedView::new(Margins::lrtb(1, 0, 2, 0), text())),
+        ),
+        (json!("shadow"), Box::new(ShadowView::new(text()))),
+        (json!("layer"), Box::new(Layer::new(text()))),
+        (
+            json!({"layer": {"front": "#ff0000", "back": "#ff0000"}}),
+            Box::new(red_layer),
+        ),
+        (
+            json!({"theme": {"palette": {"View": "#ff0000"}}}),
+            Box::new(ThemedView::new(theme, text())),
+        ),
+        (
+            json!({"hideable": {"visible": false}}),
+            Box::new(HideableView::new(text()).hidden()),
+        ),
+        (json!("hideable"), Box::new(text())),
+        (
+            json!({"enableable": {"enabled": false}}),
+            Box::new(EnableableView::new(text()).disabled()),
+        ),
+        (json!("enableable"), Box::new(text())),
+    ];
+    for (config, mut expected) in cases {
+        let message = config.to_string();
+        let config = json!({"TextView": {"content": "abc def", "with": [config]}});
+        let mut view = Context::new().build(&config).unwrap();
+        assert_same(&mut view, &mut *expected, &message);
+    }
+
+    // These do not change what the view draws.
+    assert!(
+        wrap(json!("tracked"))
+            .unwrap()
+            .is::<TrackedView<BoxedView>>()
+    );
+    assert!(
+        wrap(json!("last_size"))
+            .unwrap()
+            .is::<LastSizeView<BoxedView>>()
+    );
+    let named = wrap(json!({"name": "a"})).unwrap();
+    assert_eq!(named.get::<NamedView<BoxedView>>().unwrap().name(), "a");
+}
+
+#[test]
+fn wrappers_call_their_callbacks() {
+    use cursive_core::views::*;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut context = Context::new();
+    let counter = Arc::clone(&calls);
+    context.store(
+        "on_layout",
+        OnLayoutView::<BoxedView>::on_layout_cb(move |view, size| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            view.layout(size);
+        }),
+    );
+    for (name, amount) in [("on_focus", 10), ("on_focus_lost", 100)] {
+        let counter = Arc::clone(&calls);
+        let callback = move |_: &mut BoxedView| {
+            counter.fetch_add(amount, Ordering::Relaxed);
+            cursive_core::event::EventResult::Consumed(None)
+        };
+        if name == "on_focus" {
+            context.store(name, FocusTracker::<BoxedView>::on_focus_cb(callback));
+        } else {
+            context.store(name, FocusTracker::<BoxedView>::on_focus_lost_cb(callback));
+        }
+    }
+
+    let config = json!({"Checkbox": {"with": [
+        {"on_layout": "$on_layout"},
+        {"focus_tracker": {"on_focus": "$on_focus", "on_focus_lost": "$on_focus_lost"}},
+    ]}});
+    let mut view = context.build(&config).unwrap();
+    view.layout(Vec2::new(3, 1));
+    let _ = view.take_focus(Direction::none());
+    let _ = view.on_event(Event::FocusLost);
+    assert_eq!(calls.load(Ordering::Relaxed), 111);
+}
+
+#[test]
+fn views_use_their_fields() {
+    use cursive_core::views::*;
+
+    let build = |config| Context::new().build(&config).unwrap();
+
+    let view = build(json!({"LinearLayout": {
+        "children": [{"Checkbox": null}, {"Checkbox": null}], "focus": 1,
+    }}));
+    assert_eq!(view.get::<LinearLayout>().unwrap().get_focus_index(), 1);
+
+    let view = build(json!({"TabView": {
+        "tabs": [{"title": "a", "view": "DummyView"}, {"title": "b", "view": "DummyView"}],
+        "active": 1,
+    }}));
+    assert_eq!(view.get::<TabView>().unwrap().active(), Some(1));
+
+    let view = build(json!({"StackView": {"children": [{
+        "child": "DummyView",
+        "placement": "fullscreen",
+        "position": {"x": "center", "y": "center"},
+    }]}}));
+    assert_eq!(view.get::<StackView>().unwrap().len(), 1);
+
+    let mut view = build(json!({"Heatmap": {
+        "rows": [{"label": "a", "series": [1, 2]}],
+        "range": [0, 3],
+        "scale": ["#000000", "#ff0000"],
+        "legend": {"low": "l", "high": "h"},
+    }}));
+    let mut expected = Heatmap::new();
+    expected.add_row("a", vec![1.0, 2.0]);
+    expected.set_range(0.0..=3.0);
+    expected.set_scale([Color::Rgb(0, 0, 0), Color::Rgb(255, 0, 0)]);
+    expected.set_legend(Some(("l".into(), "h".into())));
+    assert_same(&mut view, &mut expected, "Heatmap");
+}
+
+/// Returns which keys the view uses, after it tries to take the focus.
+fn uses(view: &mut BoxedView, keys: [Key; 3]) -> [bool; 3] {
+    view.layout(Vec2::new(5, 5));
+    // A view that cannot scroll refuses the focus.
+    let _ = view.take_focus(Direction::none());
+    keys.map(|key| view.on_event(Event::Key(key)).is_consumed())
+}
+
+#[test]
+fn circular_focus_wraps_the_given_keys() {
+    for (config, [tab, up_down, left_right]) in [
+        (json!(null), [false, false, false]),
+        (json!("tab"), [true, false, false]),
+        (json!("up_down"), [false, true, false]),
+        (json!("left_right"), [false, false, true]),
+        (json!("arrows"), [false, true, true]),
+        (json!(["tab", "left_right"]), [true, false, true]),
+        (json!({"arrows": true}), [false, true, true]),
+        (json!({"up_down": true}), [false, true, false]),
+        (
+            json!({"tab": true, "arrows": false, "up_down": true}),
+            [true, false, false],
+        ),
+    ] {
+        let config = json!({"Checkbox": {"with": [{"circular_focus": config}]}});
+        let mut view = Context::new().build(&config).unwrap();
+        assert_eq!(
+            uses(&mut view, [Key::Tab, Key::Down, Key::Right]),
+            [tab, up_down, left_right],
+            "{config}"
+        );
+    }
+}
+
+#[test]
+fn scroll_uses_the_given_axes() {
+    for (config, [x, y]) in [
+        (json!(null), [false, true]),
+        (json!(false), [false, false]),
+        (json!("x"), [true, false]),
+        (json!("y"), [false, true]),
+        (json!(["x", "y"]), [true, true]),
+        (json!([true, false]), [true, false]),
+        (json!({"x": true}), [true, false]),
+    ] {
+        let config = json!({"DummyView": {"with": [{"fixed_size": [20, 20]}, {"scroll": config}]}});
+        let mut view = Context::new().build(&config).unwrap();
+        assert_eq!(
+            uses(&mut view, [Key::Right, Key::Down, Key::Tab]),
+            [x, y, false],
+            "{config}"
+        );
+    }
+}
+
+#[test]
+fn panel_accepts_a_title() {
+    for (config, title) in [
+        (json!(null), None),
+        (json!("abc"), Some("abc")),
+        (json!({"title": "abc"}), Some("abc")),
+    ] {
+        let config = json!({"DummyView": {"with": [{"panel": config}]}});
+        let mut view = Context::new().build(&config).unwrap();
+        let buffer = draw(&mut view, Vec2::new(12, 3));
+        let bar: String = (0..12)
+            .filter_map(|x| buffer.cell_text(Vec2::new(x, 0)))
+            .collect();
+        let bar = bar.trim_matches(|c: char| !c.is_alphanumeric());
+        assert_eq!(bar, title.unwrap_or_default(), "{config}");
+    }
+}
+
+#[test]
+fn a_heatmap_scale_is_read_once() {
+    let mut context = Context::new();
+    context.store_once("colors", vec![ColorType::Color(Color::Rgb(1, 2, 3))]);
+    context
+        .build(&json!({"Heatmap": {"scale": "$colors"}}))
+        .unwrap();
 }

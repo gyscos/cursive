@@ -58,18 +58,5 @@ struct Blueprint {
     color: Option<ColorStyle>,
 }
 
-crate::manual_blueprint!(with layer, |config, context| {
-    let color = match config {
-        crate::builder::Config::Null => None,
-        config => Some(context.resolve(config)?),
-    };
-    Ok(move |view| {
-        let mut layer = Layer::new(view);
-
-        if let Some(color) = color {
-            layer.set_color(color);
-        }
-
-        layer
-    })
-});
+#[crate::blueprint(with = "layer", Layer::new)]
+struct Color(Option<ColorStyle>);

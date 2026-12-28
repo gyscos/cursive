@@ -181,102 +181,80 @@ impl<T: View> ViewWrapper for CircularFocus<T> {
         }
     }
 }
-/*
 
-#[crate::blueprint(with = "circular_focus", CircularFocus::new)]
-enum Blueprint {
-    #[blueprint(
-        set_wrap(wrap_kind, true),
-        from=String,
-    )]
-    String(WrapKind),
+#[crate::blueprint(
+    with = "circular_focus",
+    |view| CircularFocus::new(view)
+        .with_wrap_tab(keys.tab)
+        .with_wrap_left_right(keys.left_right)
+        .with_wrap_up_down(keys.up_down)
+)]
+struct Keys(WrapKeys);
 
-    #[blueprint(
-        foreach=set_wrap(wrap_kind, true),
-        from=Array,
-    )]
-    Array(Vec<WrapKind>),
-
-    #[blueprint(
-        foreach=set_wrap,
-        from=Object
-    )]
-    Object(HashMap<WrapKind, bool>),
+/// The keys that wrap the focus around.
+#[cfg(feature = "builder")]
+#[derive(Default)]
+struct WrapKeys {
+    tab: bool,
+    left_right: bool,
+    up_down: bool,
 }
-*/
 
-crate::manual_blueprint!(with circular_focus, |config, context| {
-    use crate::builder::{Config, Error, check_keys};
-
-    // TODO: enable variable resolution across types
-    // (for example `circular_focus: $focus` where $focus is an array.)
-    // Especially for secondary template, where the variables are directly configs.
-    //
-    // Ex:
-    // # circular_focus.yaml
-    // View:
-    //      view: $child
-    //      with:
-    //          - name: $name
-    //          - circular_focus: $focus
-    //
-    // Maybe a method to "peek/resolve" a config value _as a config_? And then match that?
-    // (Would return an error if the variable cannot be config'ed)
-    // Or instead try resolving different types in the blueprint.
-    fn parse_keyword(word: &str) -> Result<(bool, bool, bool), Error> {
-        Ok(match word {
-            "tab" => (true, false, false),
-            "arrows" => (false, true, true),
-            "left_right" => (false, false, true),
-            "up_down" => (false, true, false),
+#[cfg(feature = "builder")]
+impl WrapKeys {
+    fn add_keyword(&mut self, word: &str) -> Result<(), crate::builder::Error> {
+        match word {
+            "tab" => self.tab = true,
+            "arrows" => {
+                self.left_right = true;
+                self.up_down = true;
+            }
+            "left_right" => self.left_right = true,
+            "up_down" => self.up_down = true,
             _ => {
-                return Err(Error::InvalidConfig {
-                    message: "Unrecognized circular focus style".into(),
-                    config: word.into(),
-                })
+                return Err(crate::builder::Error::invalid_config(
+                    "Unrecognized circular focus style",
+                    &word,
+                ));
             }
-        })
+        }
+        Ok(())
     }
+}
 
-    let (tab, up_down, left_right) = match config {
-        Config::String(config) => parse_keyword(config)?,
-        Config::Array(config) => {
-            // Array: combine everything.
-            let (mut tab, mut up_down, mut left_right) = (false, false, false);
+#[cfg(feature = "builder")]
+impl crate::builder::Resolvable for WrapKeys {
+    fn from_config(
+        config: &crate::builder::Config,
+        context: &crate::builder::Context,
+    ) -> Result<Self, crate::builder::Error> {
+        use crate::builder::Config;
 
-            for config in config {
-                let config: String = context.resolve(config)?;
-                let (t, u, l) = parse_keyword(&config)?;
-                tab |= t;
-                up_down |= u;
-                left_right |= l;
+        let mut keys = Self::default();
+        match config {
+            Config::String(word) => keys.add_keyword(word)?,
+            Config::Array(_) => {
+                for word in context.resolve::<Vec<String>>(config)? {
+                    keys.add_keyword(&word)?;
+                }
             }
-
-            (tab, up_down, left_right)
-        }
-        Config::Object(_) => {
-            check_keys(config, &["tab", "arrows", "left_right", "up_down"])?;
-            let tab = context.resolve_field(config, "tab")?;
-            let mut left_right = context.resolve_field_or(config, "left_right", false)?;
-            let mut up_down = context.resolve_field_or(config, "up_down", false)?;
-
-            if let Some(arrows) = context.resolve_field(config, "arrows")? {
-                left_right = arrows;
-                up_down = arrows;
+            Config::Object(_) => {
+                crate::builder::check_keys(config, &["tab", "arrows", "left_right", "up_down"])?;
+                let arrows = context.resolve_field::<Option<bool>>(config, "arrows")?;
+                let resolve = |name| context.resolve_field_or(config, name, false);
+                keys.tab = resolve("tab")?;
+                keys.left_right = resolve("left_right")?;
+                keys.up_down = resolve("up_down")?;
+                if let Some(arrows) = arrows {
+                    keys.left_right = arrows;
+                    keys.up_down = arrows;
+                }
             }
-
-            (tab, up_down, left_right)
+            _ => (),
         }
-        _ => (false, false, false),
-    };
-
-    Ok(move |view| {
-        CircularFocus::new(view)
-            .with_wrap_tab(tab)
-            .with_wrap_left_right(left_right)
-            .with_wrap_up_down(up_down)
-    })
-});
+        Ok(keys)
+    }
+}
 
 #[cfg(test)]
 mod tests {

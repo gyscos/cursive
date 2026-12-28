@@ -1400,11 +1400,10 @@ macro_rules! fn_blueprint {
 }
 
 // Simple blueprint allowing to use variables as views, and attach a `with` clause.
-manual_blueprint!(View, |config, context| {
-    check_keys(config, &["view", "with"])?;
-    let view: BoxedView = context.resolve_field(config, "view")?;
-    Ok(view)
-});
+#[crate::blueprint(view, name = "View")]
+struct ViewBlueprint {
+    view: BoxedView,
+}
 
 // TODO: A $format blueprint that parses a f-string and renders variables in there.
 // Will need to look for various "string-able" types as variables.

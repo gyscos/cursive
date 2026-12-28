@@ -35,10 +35,6 @@ impl<T: View> ViewWrapper for LastSizeView<T> {
 
 #[crate::blueprint(LastSizeView::new(view))]
 struct Blueprint {
+    #[blueprint(with = "last_size")]
     view: crate::views::BoxedView,
 }
-
-crate::manual_blueprint!(with last_size, |config, _| {
-    crate::builder::check_keys(config, &[])?;
-    Ok(LastSizeView::new)
-});

@@ -192,35 +192,16 @@ struct Blueprint {
     title_delimiters: Option<bool>,
 }
 
-// TODO: reduce code duplication between blueprints for the same view.
-crate::manual_blueprint!(with panel, |config, context| {
-    crate::builder::check_keys(config, &["title", "title_position", "title_delimiters"])?;
+#[crate::blueprint(with = "panel", Panel::new)]
+enum Wrapper {
+    Title(StyledString),
 
-    let title = match config {
-        crate::builder::Config::String(_) => context.resolve(config)?,
-        crate::builder::Config::Object(_) => {
-            context.resolve_field_or(config, "title", StyledString::new())?
-        }
-        _ => StyledString::new(),
-    };
-
-    let title_position = context.resolve_field(config, "title_position")?;
-    let title_delimiters: Option<bool> = context.resolve_field(config, "title_delimiters")?;
-
-    Ok(move |view| {
-        let mut panel = crate::views::Panel::new(view).title(title);
-
-        if let Some(title_position) = title_position {
-            panel.set_title_position(title_position);
-        }
-
-        if let Some(title_delimiters) = title_delimiters {
-            panel.set_title_delimiters(title_delimiters);
-        }
-
-        panel
-    })
-});
+    Object {
+        title: Option<StyledString>,
+        title_position: Option<HAlign>,
+        title_delimiters: Option<bool>,
+    },
+}
 
 #[cfg(test)]
 mod tests {

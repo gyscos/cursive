@@ -99,6 +99,52 @@ pub fn callback_helpers(_attrs: TokenStream, item: TokenStream) -> TokenStream {
 /// * Look for a `content` key in the given config.
 /// * Try to resolve the associated value to a `StyledString`.
 /// * Call `set_content` on the base with the resulting `StyledString`.
+///
+/// A field that the expression uses, such as `label` in `Button::new(label)`, does not call a setter.
+/// Do not give the name of another field to a local variable in the expression.
+///
+/// A struct with one unnamed field reads it from the entire config. The name of the field is then
+/// the name of the struct in lowercase: `struct Content(StyledString)` has the field `content`.
+///
+/// # Wrappers
+///
+/// The `with` list of a config wraps a view. To also use a view as a wrapper, add `with = "name"` to
+/// the field that gets the wrapped view:
+///
+/// ```rust,ignore
+/// // Defines the view `HideableView`, and the wrapper `hideable`.
+/// #[cursive::blueprint(HideableView::new(view))]
+/// struct BlueprintForHideable {
+///   #[blueprint(with = "hideable")]
+///   view: BoxedView,
+///   visible: Option<bool>,
+/// }
+/// ```
+///
+/// To only define a wrapper, use `with = "name"` as first argument, and a function that wraps a view:
+///
+/// ```rust,ignore
+/// #[cursive::blueprint(with = "full_screen", ResizedView::with_full_screen)]
+/// struct BlueprintForFullScreen;
+/// ```
+///
+/// A closure can also use the fields:
+///
+/// ```rust,ignore
+/// #[cursive::blueprint(with = "fixed_size", |view| ResizedView::with_fixed_size(size, view))]
+/// struct Size(Vec2);
+/// ```
+///
+/// # Setters that can fail
+///
+/// If a setter returns a `Result`, `on_err` gives the message to show for an error:
+///
+/// ```rust,ignore
+/// #[blueprint(on_err = "Must be smaller than the number of tabs")]
+/// active: Option<usize>,
+/// ```
+///
+/// A blueprint that defines a wrapper cannot use `on_err`.
 #[proc_macro_attribute]
 pub fn blueprint(attrs: TokenStream, item: TokenStream) -> TokenStream {
     builder::blueprint(attrs.into(), item.into()).into()

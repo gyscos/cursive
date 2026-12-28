@@ -41,10 +41,6 @@ impl<T: View> ViewWrapper for TrackedView<T> {
 
 #[crate::blueprint(TrackedView::new(view))]
 struct Blueprint {
+    #[blueprint(with = "tracked")]
     view: crate::views::BoxedView,
 }
-
-crate::manual_blueprint!(with tracked, |config, _| {
-    crate::builder::check_keys(config, &[])?;
-    Ok(TrackedView::new)
-});

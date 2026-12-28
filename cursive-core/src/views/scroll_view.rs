@@ -495,46 +495,68 @@ struct Blueprint {
 //         - name: text
 //         - scroll: true
 // ```
-crate::manual_blueprint!(with scroll, |config, context| {
-    use crate::builder::{Config, Error};
+#[crate::blueprint(
+    with = "scroll",
+    |view| ScrollView::new(view).scroll_x(axes.x).scroll_y(axes.y)
+)]
+struct Axes(ScrollAxes);
 
-    // Value could be:
-    // - Null (y-scroll)
-    // - Boolean (y-scroll?)
-    // - Array of strings [x y]
-    // - XY<bool>
-    //      - Array of booleans
-    //      - x: bool, y: bool
-    // TODO: Simplify? Re-use Resolvable for XY<bool>?
-    let (x, y) = match config {
-        Config::Null => (false, true),
-        Config::Bool(b) => (false, *b),
-        Config::String(s) if s == "x" => (true, false),
-        Config::String(s) if s == "y" => (false, true),
-        Config::Array(array) if array.len() <= 2 => {
-            let mut xy = [false, false];
+/// The axes that can scroll.
+#[cfg(feature = "builder")]
+struct ScrollAxes {
+    x: bool,
+    y: bool,
+}
 
-            // Sooo right now we allow `- scroll: [x, true]` and it'll return (true, true)
-            // Do we care enough to reject it?
-            for (i, value) in array.iter().enumerate() {
-                match value {
-                    Config::String(v) if v == "x" => xy[0] = true,
-                    Config::String(v) if v == "y" => xy[1] = true,
-                    // Anything else we try to resolve as bool. Maybe variable?
-                    other => xy[i] = context.resolve(other)?,
+#[cfg(feature = "builder")]
+impl crate::builder::Resolvable for ScrollAxes {
+    fn from_config(
+        config: &crate::builder::Config,
+        context: &crate::builder::Context,
+    ) -> Result<Self, crate::builder::Error> {
+        use crate::builder::{Config, Error};
+
+        // Value could be:
+        // - Null (y-scroll)
+        // - Boolean (y-scroll?)
+        // - Array of strings [x y]
+        // - XY<bool>
+        //      - Array of booleans
+        //      - x: bool, y: bool
+        // TODO: Simplify? Re-use Resolvable for XY<bool>?
+        let (x, y) = match config {
+            Config::Null => (false, true),
+            Config::Bool(b) => (false, *b),
+            Config::String(s) if s == "x" => (true, false),
+            Config::String(s) if s == "y" => (false, true),
+            Config::Array(array) if array.len() <= 2 => {
+                let mut xy = [false, false];
+
+                // Sooo right now we allow `- scroll: [x, true]` and it'll return (true, true)
+                // Do we care enough to reject it?
+                for (i, value) in array.iter().enumerate() {
+                    match value {
+                        Config::String(v) if v == "x" => xy[0] = true,
+                        Config::String(v) if v == "y" => xy[1] = true,
+                        // Anything else we try to resolve as bool. Maybe variable?
+                        other => {
+                            xy[i] = context.resolve(other).map_err(|error| error.in_item(i))?;
+                        }
+                    }
                 }
+
+                (xy[0], xy[1])
             }
+            Config::Object(_) => {
+                crate::builder::check_keys(config, &["x", "y"])?;
+                (
+                    context.resolve_field_or(config, "x", false)?,
+                    context.resolve_field_or(config, "y", false)?,
+                )
+            }
+            _ => return Err(Error::invalid_config("Expected differently", config)),
+        };
 
-            (xy[0], xy[1])
-        }
-        Config::Object(_) => {
-            crate::builder::check_keys(config, &["x", "y"])?;
-            let x = context.resolve_field_or(config, "x", false)?;
-            let y = context.resolve_field_or(config, "y", false)?;
-            (x, y)
-        }
-        _ => return Err(Error::invalid_config("Expected differently", config)),
-    };
-
-    Ok(move |view| ScrollView::new(view).scroll_x(x).scroll_y(y))
-});
+        Ok(Self { x, y })
+    }
+}

@@ -136,7 +136,5 @@ struct Blueprint {
     gradient: crate::style::gradient::Dynterpolator,
 }
 
-crate::manual_blueprint!(with gradient, |config, context| {
-    let gradient: crate::style::gradient::Dynterpolator = context.resolve(config)?;
-    Ok(move |view| GradientView::new(view, gradient))
-});
+#[crate::blueprint(with = "gradient", |view| GradientView::new(view, gradient))]
+struct Gradient(crate::style::gradient::Dynterpolator);
