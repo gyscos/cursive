@@ -280,7 +280,11 @@ impl VarEntry {
 }
 
 struct Variables {
-    variables: HashMap<String, VarEntry>,
+    // Shared with the copies that `scope_of` makes.
+    variables: Arc<HashMap<String, VarEntry>>,
+
+    // The variables are the arguments of a template.
+    is_template: bool,
 
     // If something is not found in this scope, try the next one!
     parent: Option<Arc<Variables>>,
@@ -749,7 +753,8 @@ impl Context {
         });
 
         let variables = Arc::new(Variables {
-            variables,
+            variables: Arc::new(variables),
+            is_template: false,
             parent: None,
         });
 
@@ -895,8 +900,10 @@ impl Context {
         // This will fail if there are any sub_context alive.
         // On the other hand, would anyone store variables after the fact?
         let name = name.into();
-        if let Some(variables) = Arc::get_mut(&mut self.variables) {
-            variables.store(name, entry);
+        let variables = Arc::get_mut(&mut self.variables)
+            .and_then(|variables| Arc::get_mut(&mut variables.variables));
+        if let Some(variables) = variables {
+            variables.insert(name, entry);
         } else {
             log::error!("Context was not available to store variable `{name}`.");
         }
@@ -1044,11 +1051,21 @@ impl Context {
     ///
     /// Note: `config` can be `&Config::Null` for loading simple variables.
     pub fn load<T: Resolvable + Any>(&self, name: &str, config: &Config) -> Result<T, Error> {
-        self.variables.call_on_any(
+        let FoundVariable {
+            value,
             name,
-            |maker| self.on_maker(maker, name, config),
-            |config| self.resolve(config),
-        )
+            holder,
+        } = self.variables.find(name)?;
+        match value {
+            Value::Maker(maker) => self.on_maker(maker, name, config),
+            Value::Config(value) => {
+                let scope = Context {
+                    blueprints: Arc::clone(&self.blueprints),
+                    variables: self.variables.scope_of(holder),
+                };
+                scope.resolve(value)
+            }
+        }
     }
 
     /// Build a wrapper with the given config
@@ -1146,8 +1163,13 @@ impl Context {
     where
         F: FnOnce(&mut Context),
     {
+        self.new_scope(false, f)
+    }
+
+    fn new_scope(&self, is_template: bool, f: impl FnOnce(&mut Context)) -> Context {
         let variables = Arc::new(Variables {
-            variables: HashMap::new(),
+            variables: Arc::default(),
+            is_template,
             parent: Some(Arc::clone(&self.variables)),
         });
 
@@ -1169,9 +1191,12 @@ impl Context {
     ///
     /// `template` should be a config describing a view, potentially using variables.
     /// Any value in `config` will be stored as a variable when rendering the template.
+    ///
+    /// The variables in `config` are the ones of this context, even if the template has an argument
+    /// with the same name.
     pub fn build_template(&self, config: &Config, template: &Config) -> Result<BoxedView, Error> {
         let res = self
-            .sub_context(|c| {
+            .new_scope(true, |c| {
                 if let Some(config) = config.as_object() {
                     for (key, value) in config.iter() {
                         // If value is a variable, resolve it first.
@@ -1205,50 +1230,79 @@ impl Variables {
             }))
     }
 
-    /// Store a new variable for interpolation.
+    /// Finds a variable in this scope, or in its parents.
+    fn find<'a>(&'a self, name: &'a str) -> Result<FoundVariable<'a>, Error> {
+        let mut name = name;
+        let mut holder = self;
+        loop {
+            let value = match holder.variables.get(name) {
+                Some(VarEntry::Maker(maker)) => Some(Value::Maker(maker)),
+                Some(VarEntry::Config(config)) => Some(Value::Config(config)),
+                Some(VarEntry::Proxy(proxy)) => {
+                    name = proxy;
+                    None
+                }
+                None => None,
+            };
+            if let Some(value) = value {
+                return Ok(FoundVariable {
+                    value,
+                    name,
+                    holder,
+                });
+            }
+            holder = holder
+                .parent
+                .as_deref()
+                .ok_or_else(|| Error::NoSuchVariable(name.into()))?;
+        }
+    }
+
+    /// Returns the variables that a config in `holder` can use.
     ///
-    /// Can be a callback, a usize, ...
-    fn store<S>(&mut self, name: S, value: VarEntry)
-    where
-        S: Into<String>,
-    {
-        let name = name.into();
-        // eprintln!(
-        //     "Storing {name} with type {} (ID {:?})",
-        //     std::any::type_name::<T>(),
-        //     std::any::TypeId::of::<T>(),
-        // );
-        self.variables.insert(name, value);
-    }
-
-    fn call_on_any<OnMaker, OnConfig, T>(
-        &self,
-        name: &str,
-        mut on_maker: OnMaker,
-        mut on_config: OnConfig,
-    ) -> Result<T, Error>
-    where
-        OnConfig: FnMut(&Config) -> Result<T, Error>,
-        OnMaker: FnMut(&AnyMaker) -> Result<T, Error>,
-        T: 'static,
-    {
-        let new_name = match self.variables.get(name) {
-            None => None,
-            Some(VarEntry::Proxy(proxy)) => Some(Arc::clone(proxy)),
-            Some(VarEntry::Maker(maker)) => return (on_maker)(maker),
-            Some(VarEntry::Config(config)) => return (on_config)(config),
+    /// `holder` must be `self`, or one of its parents.
+    ///
+    /// The config of an argument was written by the user of the template, so it cannot use the
+    /// arguments of this template, or of the templates inside of it. It can still use what other
+    /// inner scopes add, such as `$content` from `$EditView.with_content`.
+    fn scope_of(self: &Arc<Self>, holder: &Self) -> Arc<Self> {
+        let Some(parent) = &self.parent else {
+            return Arc::clone(self);
         };
-
-        let name = new_name
-            .as_ref()
-            .map(|s| s.as_ref().as_str())
-            .unwrap_or(name);
-
-        self.parent.as_ref().map_or_else(
-            || Err(Error::NoSuchVariable(name.into())),
-            |parent| parent.call_on_any(name, on_maker, on_config),
-        )
+        let is_holder = std::ptr::eq(Arc::as_ptr(self), holder);
+        let scope = if is_holder {
+            Arc::clone(parent)
+        } else {
+            parent.scope_of(holder)
+        };
+        if self.is_template {
+            scope
+        } else if Arc::ptr_eq(&scope, parent) {
+            Arc::clone(self)
+        } else {
+            Arc::new(Variables {
+                variables: Arc::clone(&self.variables),
+                is_template: false,
+                parent: Some(scope),
+            })
+        }
     }
+}
+
+/// The value of a variable.
+enum Value<'a> {
+    Maker(&'a AnyMaker),
+    Config(&'a Config),
+}
+
+struct FoundVariable<'a> {
+    value: Value<'a>,
+
+    /// The name of the variable in `holder`. A proxy can have another name.
+    name: &'a str,
+
+    /// The scope that has this variable.
+    holder: &'a Variables,
 }
 
 /// Describes how to build a callback.
