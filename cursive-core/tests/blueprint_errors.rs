@@ -144,7 +144,7 @@ fn wrong_shapes_are_errors() {
     check(&[
         (
             "TabView: {tabs: [foo]}",
-            r#"TabView > tabs[0]: Expected an object with the key `title`, found `"foo"`"#,
+            r#"TabView > tabs[0]: Expected an object (keys: `title`, `view`), found `"foo"`"#,
         ),
         (
             "TextView: {with: full_screen}",
@@ -153,6 +153,98 @@ fn wrong_shapes_are_errors() {
         (
             "Dialog: {title: a, buttons: [{Ok: $Cursive.quit, No: $Cursive.quit}]}",
             "Dialog > buttons[0]: Expected a single name, but got `No`, `Ok`",
+        ),
+        (
+            "LinearLayout: [DummyView]",
+            r#"LinearLayout: Expected an object (keys: `orientation`, `children`, `focus`, `with`), found `["DummyView"]`"#,
+        ),
+        (
+            "TextView: {with: [{hideable: false}]}",
+            "TextView > with[0] > hideable: Expected an object (keys: `visible`), found `false`",
+        ),
+        (
+            "TextView: {with: [{full_screen: false}]}",
+            "TextView > with[0] > full_screen: Expected no value, found `false`",
+        ),
+    ]);
+}
+
+#[test]
+fn texts_cannot_hide_a_wrong_variable() {
+    check(&[
+        ("TextView: $nmae", "TextView: no variable named `nmae`"),
+        (
+            "Button: {label: $nmae, callback: $Cursive.quit}",
+            "Button > label: no variable named `nmae`",
+        ),
+        (
+            "TextView: {$concat: [a, $nmae]}",
+            "TextView > $concat[1]: no variable named `nmae`",
+        ),
+        ("TextView: $$5.00", "no error"),
+    ]);
+}
+
+#[test]
+fn wrong_gradients_are_errors() {
+    let gradient = |gradient: &str| {
+        error(&format!(
+            "GradientView: {{view: DummyView, gradient: {{radial: {{center: [0, 0], gradient: {gradient}}}}}}}"
+        ))
+    };
+    for (config, expected) in [
+        ("[]", "Expected at least one color, found `[]`"),
+        (
+            "{points: []}",
+            "points: Expected at least one point, found `[]`",
+        ),
+        (
+            "{points: [[0.5]]}",
+            "points[0]: Expected array of size 2, found `[0.5]`",
+        ),
+        (
+            "{points: [[0.5, red, blue]]}",
+            r#"points[0]: Expected array of size 2, found `[0.5,"red","blue"]`"#,
+        ),
+    ] {
+        let error = gradient(config);
+        assert!(error.ends_with(expected), "{config}: {error}");
+    }
+}
+
+#[test]
+fn wrong_palette_colors_are_errors() {
+    for wrapper in ["theme", "theme_overlay"] {
+        for (palette, expected) in [
+            (
+                "{primary: rde}",
+                r#"primary: Could not parse color, found `"rde"`"#,
+            ),
+            (
+                "{charts: {axis: rde}}",
+                r#"charts.axis: Could not parse color, found `"rde"`"#,
+            ),
+            ("{primary: red, charts: {axis: blue}}", "no error"),
+        ] {
+            let error = error(&format!(
+                "TextView: {{with: [{{{wrapper}: {{palette: {palette}}}}}]}}"
+            ));
+            assert!(error.ends_with(expected), "{wrapper} {palette}: {error}");
+        }
+    }
+}
+
+#[test]
+fn the_callback_of_with_content_is_checked() {
+    check(&[
+        (
+            "Button: {label: a, callback: {$EditView.with_content: {name: a, calback: $b}}}",
+            "Button > callback > $EditView.with_content: unknown key `calback` \
+             (expected: `name`, `callback`)",
+        ),
+        (
+            "Button: {label: a, callback: {$EditView.with_content: {name: a}}}",
+            "Button > callback > $EditView.with_content > callback: missing value",
         ),
     ]);
 }
@@ -171,6 +263,9 @@ fn all_keys_of_a_view_are_valid() {
         "View: {view: DummyView, NOTHING}",
         "TextView: {$concat: [a], with: [full_width]}",
         "TextView: {with: [{panel: {title: a, title_position: center, title_delimiters: true}}]}",
+        "Button: {label: a, callback: {$EditView.with_content: {name: a, callback: $Cursive.quit}}}",
+        "TextView: {with: [{circular_focus: null}]}",
+        "TextView: {with: [{full_screen: true}, {theme: {palette: {primary: null, a: {b: red}}}}]}",
         "TextView: {with: [shadow, tracked, last_size, full_screen, full_width, full_height]}",
         "TextView: {with: [{scroll: {x: true, y: true}}, {enableable: {enabled: true}}]}",
         "TextView: {with: [{circular_focus: {tab: true, arrows: true}}, {hideable: {visible: true}}]}",
@@ -267,4 +362,45 @@ fn missing_and_duplicate_variables_have_a_message() {
         Context::new().validate(&config).unwrap_err().to_string(),
         "missing variables: `a`, `b`; variables used more than once: `b`"
     );
+}
+
+#[test]
+fn themes_and_wrappers_are_checked() {
+    for (wrapper, expected) in [
+        ("theme: dark", "Expected an object"),
+        ("theme: {pallete: {}}", "unknown key `pallete`"),
+        (
+            "circular_focus: 5",
+            "Expected a string, a list or an object",
+        ),
+        ("full_screen: false", "Expected no value"),
+        (
+            "theme: {palette: {primary: {$nope: red}}}",
+            "no variable named `nope`",
+        ),
+        (
+            "theme: {styles: {primary: {$nope: red}}}",
+            "no variable named `nope`",
+        ),
+        (
+            "theme_overlay: {palette: {primary: {parent: $nope}}}",
+            "no variable named `nope`",
+        ),
+        (
+            "theme: {styles: {a: {front: {custom: $nope}}}}",
+            "no variable named `nope`",
+        ),
+    ] {
+        let error = error(&format!("TextView: {{with: [{{{wrapper}}}]}}"));
+        assert!(error.contains(expected), "{wrapper}: {error}");
+    }
+}
+
+#[test]
+fn a_text_with_a_dollar_has_a_hint() {
+    for text in ["$5.00", "$", "$ ls"] {
+        let error = error(&format!("TextView: '{text}'"));
+        assert!(error.contains("write `$$`"), "{error}");
+    }
+    assert_eq!(error("TextView: $$5.00"), "no error");
 }

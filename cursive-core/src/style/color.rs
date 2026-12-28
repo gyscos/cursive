@@ -453,7 +453,7 @@ impl Color {
     ///
     /// Examples:
     /// * `"red"` becomes `Color::Dark(BaseColor::Red)`
-    /// * `"light green"` becomes `Color::Light(BaseColor::Green)`
+    /// * `"light green"` or `"light_green"` becomes `Color::Light(BaseColor::Green)`
     /// * `"default"` becomes `Color::TerminalDefault`
     /// * `"#123456"` becomes `Color::Rgb(0x12, 0x34, 0x56)`
     pub fn parse(value: &str) -> Option<Self> {
@@ -462,13 +462,14 @@ impl Color {
             return Some(Color::TerminalDefault);
         }
 
-        // "light " prefix?
-        if let Some(base) = value.strip_prefix("light ").and_then(BaseColor::parse) {
+        // "light " or "light_" prefix? (A name in cursup markup cannot have a space.)
+        let strip = |prefix: &str| value.strip_prefix(prefix)?.strip_prefix([' ', '_']);
+        if let Some(base) = strip("light").and_then(BaseColor::parse) {
             return Some(Color::Light(base));
         }
 
-        // "dark " prefix is optional.
-        if let Some(base) = BaseColor::parse(value.strip_prefix("dark ").unwrap_or(value)) {
+        // "dark " or "dark_" prefix is optional.
+        if let Some(base) = BaseColor::parse(strip("dark").unwrap_or(value)) {
             return Some(Color::Dark(base));
         }
 
@@ -525,8 +526,8 @@ fn parse_hex_color(value: &str) -> Option<Color> {
 
 /// This parses a purely hex string (either rrggbb or rgb) into a color.
 fn parse_hex(value: &str) -> Option<Rgb<u8>> {
-    // We slice by bytes below.
-    if !value.is_ascii() {
+    // `from_str_radix` also accepts a sign.
+    if !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return None;
     }
 
@@ -536,35 +537,12 @@ fn parse_hex(value: &str) -> Option<Rgb<u8>> {
         3 => (1, 17),
         _ => return None,
     };
-    let r = load_hex(&value[0..l]) * multiplier;
-    let g = load_hex(&value[l..2 * l]) * multiplier;
-    let b = load_hex(&value[2 * l..3 * l]) * multiplier;
+    let channel = |i: usize| {
+        let digits = &value[i * l..(i + 1) * l];
+        Some(u8::from_str_radix(digits, 16).ok()? * multiplier)
+    };
 
-    Some(Rgb::new(r as u8, g as u8, b as u8))
-}
-
-/// Loads a hexadecimal code
-fn load_hex(s: &str) -> u16 {
-    s.chars()
-        .rev()
-        .filter_map(|c| {
-            Some(match c {
-                '0'..='9' => c as u16 - '0' as u16,
-                'a'..='f' => c as u16 - 'a' as u16 + 10,
-                'A'..='F' => c as u16 - 'A' as u16 + 10,
-                other => {
-                    log::warn!(
-                        "Invalid character `{}` in hexadecimal value `{}`.",
-                        other,
-                        s
-                    );
-                    return None;
-                }
-            })
-        })
-        .enumerate()
-        .map(|(i, c)| c * 16u16.pow(i as u32))
-        .sum()
+    Some(Rgb::new(channel(0)?, channel(1)?, channel(2)?))
 }
 
 #[cfg(test)]
@@ -582,6 +560,21 @@ mod tests {
             Color::RgbLowRes(255, 0, 5).to_rgb(),
             Some(Rgb::new(255, 0, 255))
         );
+    }
+
+    #[test]
+    fn light_and_dark_prefixes() {
+        for (text, color) in [
+            ("light blue", Some(Color::Light(BaseColor::Blue))),
+            ("light_blue", Some(Color::Light(BaseColor::Blue))),
+            ("dark blue", Some(Color::Dark(BaseColor::Blue))),
+            ("dark_blue", Some(Color::Dark(BaseColor::Blue))),
+            ("blue", Some(Color::Dark(BaseColor::Blue))),
+            ("lightblue", None),
+            ("light_", None),
+        ] {
+            assert_eq!(Color::parse(text), color, "{text}");
+        }
     }
 
     #[test]
@@ -634,9 +627,9 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_non_ascii() {
+    fn test_parse_invalid_hex() {
         // These are 3 or 6 bytes long, but are not hexadecimal codes.
-        for value in ["né", "€", "红色", "ab€d", "жжж"] {
+        for value in ["italic", "simple", "+1f", "né", "€", "红色", "ab€d", "жжж"] {
             for prefix in ["", "#", "0x"] {
                 let value = format!("{prefix}{value}");
                 assert_eq!(Color::parse(&value), None, "{value}");

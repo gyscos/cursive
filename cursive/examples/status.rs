@@ -1,7 +1,7 @@
 //! This example creates a status bar at the bottom of the screen.
 
 use cursive::{
-    style::BaseColor,
+    cursup,
     traits::{Nameable as _, Resizable as _},
     utils::markup::StyledString,
     view::View as _,
@@ -52,13 +52,9 @@ fn main() {
 
 /// Prepare a colorful message based on the status.
 fn make_message(nominal: bool) -> StyledString {
-    let mut status = StyledString::plain("Status: ");
-
     if nominal {
-        status.append_styled("nominal", BaseColor::Green.dark());
+        cursup!("Status: /green{nominal}")
     } else {
-        status.append_styled("error", BaseColor::Red.dark());
+        cursup!("Status: /red{error}")
     }
-
-    status
 }

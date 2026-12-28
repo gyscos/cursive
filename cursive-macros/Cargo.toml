@@ -21,11 +21,12 @@ proc-macro = true
 [dependencies]
 proc-macro-crate = { optional = true, version = "3.5.0" }
 proc-macro2 = "1.0.47"
-quote = {version = "1.0.21", optional = true }
-syn = { version = "3", features = ["full", "visit"], optional = true }
+quote = "1.0.21"
+# This is the minimum for `cursup!`. The `builder` feature needs more.
+syn = { version = "3", default-features = false, features = ["parsing", "printing", "proc-macro"] }
 
 [dev-dependencies]
 proc-macro2 = { version = "1.0.47", features = ["span-locations"] }
 
 [features]
-builder = ["proc-macro-crate", "syn", "quote"]
+builder = ["proc-macro-crate", "syn/default", "syn/full", "syn/visit"]

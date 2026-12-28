@@ -1,0 +1,15 @@
+[package]
+name = "view-crate"
+description = "Checks that a separate crate can define views and blueprints."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+# A crate of views usually depends on `cursive_core`, and only uses `cursive` in its examples.
+# Do not add more dependencies: the macros must not need them.
+[dependencies]
+cursive_core = { path = "../../cursive-core", features = ["builder"] }
+
+[dev-dependencies]
+cursive = { path = "../../cursive", default-features = false }

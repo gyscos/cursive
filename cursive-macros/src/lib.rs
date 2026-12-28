@@ -1,8 +1,18 @@
 use proc_macro::TokenStream;
 
 mod builder;
+mod cursup;
+
+/// Implements `cursive_core::cursup!`, which adds the path of `cursive_core` to the input.
+#[doc(hidden)]
+#[proc_macro]
+pub fn __cursup(input: TokenStream) -> TokenStream {
+    cursup::cursup(input.into()).into()
+}
 
 /// Generate two helper functions to help working with cursive blueprints.
+///
+/// Without the `builder` feature of cursive, this only keeps the original function.
 ///
 /// # Problem to solve
 ///
@@ -62,11 +72,8 @@ mod builder;
 ///     }
 /// }
 ///
-/// cursive::blueprint!(Foo, |config, context| {
-///     let foo =
-///         Foo::new_with_cb(context.resolve(config["callback"])?);
-///
-///     Ok(foo)
+/// cursive::manual_blueprint!(Foo, |config, context| {
+///     Ok(Foo::new_with_cb(context.resolve_field(config, "callback")?))
 /// });
 ///
 /// // Elsewhere
@@ -83,7 +90,13 @@ pub fn callback_helpers(_attrs: TokenStream, item: TokenStream) -> TokenStream {
 
 /// Defines a blueprint for creating a view from config.
 ///
-/// It should be added to a type which defines how to build the view.
+/// It should be added to a type which defines how to build the view. The macro removes this type.
+///
+/// Without the `builder` feature of cursive, this only removes the type, and does not check anything.
+///
+/// The macro uses `cursive_core` if it is in the `Cargo.toml` of the crate, and `cursive` otherwise.
+/// This must be a normal dependency: a dev-dependency, or an optional one that is not enabled, does not
+/// work.
 ///
 /// # Examples
 ///

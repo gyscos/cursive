@@ -566,10 +566,16 @@ fn read_toml_color<'a>(name: &str, value: &'a toml::Value) -> TomlEntry<'a, Colo
         toml::Value::String(color) => Color::parse(color),
         other => {
             warn!("Found unexpected value in theme: {} = {:?}", name, other);
-            None
+            return TomlEntry::Skip;
         }
     };
-    color.map_or(TomlEntry::Skip, TomlEntry::Node)
+    color.map_or_else(
+        || {
+            warn!("Could not parse color `{name}`: `{value}`.");
+            TomlEntry::Skip
+        },
+        TomlEntry::Node,
+    )
 }
 
 /// Reads an entry of the `[styles]` section: a style, or a namespace.

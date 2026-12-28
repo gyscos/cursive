@@ -51,6 +51,18 @@
 //! (`#[blueprint]`). When a `Context` is created, they are automatically gathered from all
 //! dependencies - so third party crates can define blueprints too.
 //!
+//! ## Variables
+//!
+//! A text that starts with `$` is the name of a variable, such as `$left_label`. It is an error if
+//! the `Context` does not have this variable. For a text that starts with a literal `$`, write `$$`:
+//! `$$5.00` shows `$5.00`.
+//!
+//! An object with a single key that starts with `$` calls a function, such as
+//! `{$concat: ["Hello ", $name]}`.
+//!
+//! Other keys do not use variables, and `$$` has no special meaning there. The labels in the `buttons`
+//! of a `Dialog` are such keys.
+//!
 //! ## Resolving things
 //!
 //! Blueprints will need to parse various types from the config to build their views - strings,
@@ -451,7 +463,14 @@ impl Error {
             Error::InvalidConfig { message, config } => {
                 write!(f, "{}{}", message.trim_end_matches('.'), Found(config))
             }
-            Error::NoSuchVariable(name) => write!(f, "no variable named `{name}`"),
+            Error::NoSuchVariable(name) => {
+                write!(f, "no variable named `{name}`")?;
+                if !name.starts_with(|c: char| c.is_alphabetic() || "._".contains(c)) {
+                    // This is probably a text, such as `$5.00`.
+                    write!(f, " (write `$$` for a text that starts with `$`)")?;
+                }
+                Ok(())
+            }
             Error::IncorrectVariableType {
                 name,
                 expected_type,
@@ -515,6 +534,16 @@ struct LikelyVariant<'a> {
 /// Returns the error of the variant that the user most likely wants, if one is more likely than all
 /// others.
 fn likely_variant<'a>(config: &Config, errors: &'a [Error]) -> Option<LikelyVariant<'a>> {
+    // No variant can use a variable that does not exist.
+    if parse_var(config).is_some() {
+        return errors
+            .iter()
+            .find(|error| matches!(error.useful_side(), Error::NoSuchVariable(_)))
+            .map(|error| LikelyVariant {
+                error,
+                relevance: Relevance::Specific,
+            });
+    }
     if !config.is_object() && !config.is_array() {
         return None;
     }
@@ -616,11 +645,25 @@ fn quoted(names: impl IntoIterator<Item: fmt::Display>) -> String {
 
 /// Checks that a config object only has the given keys.
 ///
-/// This prevents that a misspelled key is silently ignored. It accepts any config that is not an
-/// object.
+/// This prevents that a misspelled key, or a config with the wrong shape, is silently ignored. It
+/// accepts a missing (null) config, but no other config that is not an object. Without `keys`, it also
+/// accepts `true`, such as in `full_screen: true`.
 ///
 /// The config of a view can also have the key `with`: include it in `keys`.
 pub fn check_keys(config: &Config, keys: &[&str]) -> Result<(), Error> {
+    if keys.is_empty() && matches!(config, Config::Bool(true)) {
+        return Ok(());
+    }
+
+    if !config.is_object() && !config.is_null() {
+        let message = if keys.is_empty() {
+            "Expected no value".to_string()
+        } else {
+            format!("Expected an object (keys: {})", quoted(keys))
+        };
+        return Err(Error::invalid_config(message, config));
+    }
+
     let mut found = config.as_object().into_iter().flat_map(Object::keys);
     match found.find(|key| !keys.contains(&key.as_str())) {
         None => Ok(()),
@@ -696,8 +739,8 @@ impl ConfigError {
 // Parse the given config, and yields all the variable names found.
 fn inspect_variables<F: FnMut(&str)>(config: &Config, on_var: &mut F) {
     match config {
-        Config::String(name) => {
-            if let Some(name) = name.strip_prefix('$') {
+        Config::String(_) => {
+            if let Some(name) = parse_var(config) {
                 on_var(name);
             }
         }
@@ -1250,8 +1293,12 @@ impl Context {
     }
 }
 
+/// Returns the name of a variable, such as `foo` for `$foo`.
+///
+/// `$$` is a literal `$`, and does not start a variable.
 fn parse_var(value: &Config) -> Option<&str> {
-    value.as_str().and_then(|s| s.strip_prefix('$'))
+    let name = value.as_str()?.strip_prefix('$')?;
+    (!name.starts_with('$')).then_some(name)
 }
 
 impl Variables {
@@ -1462,7 +1509,7 @@ macro_rules! fn_blueprint {
             $crate::builder::CallbackBlueprint {
                 name: $name,
                 builder: |config, context| {
-                    let builder: fn(&::serde_json::Value, &$crate::builder::Context) -> Result<_, $crate::builder::Error> = $builder;
+                    let builder: fn(&$crate::reexports::serde_json::Value, &$crate::builder::Context) -> Result<_, $crate::builder::Error> = $builder;
                     Ok(Box::new((builder)(config, context)?))
                 },
             }
