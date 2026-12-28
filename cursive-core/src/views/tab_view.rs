@@ -2197,23 +2197,10 @@ impl View for TabView {
 }
 
 #[cfg(feature = "builder")]
+#[derive(crate::builder::Resolvable)]
 struct TabItem {
     title: StyledString,
     view: BoxedView,
-}
-
-#[cfg(feature = "builder")]
-impl crate::builder::Resolvable for TabItem {
-    fn from_config(
-        config: &crate::builder::Config,
-        context: &crate::builder::Context,
-    ) -> Result<Self, crate::builder::Error> {
-        crate::builder::check_keys(config, &["title", "view"])?;
-        Ok(TabItem {
-            title: context.resolve_field(config, "title")?,
-            view: context.resolve_field(config, "view")?,
-        })
-    }
 }
 
 #[crate::blueprint(TabView::new())]

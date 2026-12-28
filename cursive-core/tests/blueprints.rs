@@ -6,7 +6,7 @@
 use cursive_core::{
     Cursive, Printer, Vec2, View,
     buffer::PrintBuffer,
-    builder::{Config, Context, Error},
+    builder::{Config, Context, Error, Resolvable},
     direction::Direction,
     event::{Event, Key},
     style::{Color, ColorType},
@@ -729,6 +729,10 @@ fn wrappers_build_the_same_views_as_the_code() {
             json!({"padding": {"left": 1, "right": 0, "top": 2, "bottom": 0}}),
             Box::new(PaddedView::new(Margins::lrtb(1, 0, 2, 0), text())),
         ),
+        (
+            json!({"padding": {"top": 2}}),
+            Box::new(PaddedView::new(Margins::lrtb(0, 0, 2, 0), text())),
+        ),
         (json!("shadow"), Box::new(ShadowView::new(text()))),
         (json!("layer"), Box::new(Layer::new(text()))),
         (
@@ -900,6 +904,107 @@ fn scroll_uses_the_given_axes() {
             [x, y, false],
             "{config}"
         );
+    }
+}
+
+#[test]
+fn a_dialog_does_not_need_a_title() {
+    use cursive_core::views::Dialog;
+
+    let config = json!({"Dialog": {"content": {"TextView": "abc"}, "buttons": []}});
+    let mut view = Context::new().build(&config).unwrap();
+    let mut expected = Dialog::around(TextView::new("abc"));
+    assert_same(&mut view, &mut expected, "Dialog");
+}
+
+#[test]
+fn a_select_view_calls_its_callbacks() {
+    use cursive_core::views::SelectView;
+
+    type Strings = SelectView<String>;
+
+    let mut context = Context::new();
+    context.store(
+        "select",
+        Strings::on_select_cb(|siv, item| siv.set_user_data(format!("select {item}"))),
+    );
+    context.store(
+        "submit",
+        Strings::on_submit_cb(|siv, item| siv.set_user_data(format!("submit {item}"))),
+    );
+    let config = json!({"SelectView": {
+        "items": ["a", "b"], "on_select": "$select", "on_submit": "$submit",
+    }});
+    let mut view = context.build(&config).unwrap();
+    view.layout(Vec2::new(5, 2));
+
+    let mut siv = Cursive::new();
+    for (key, expected) in [(Key::Down, "select b"), (Key::Enter, "submit b")] {
+        view.on_event(Event::Key(key)).process(&mut siv);
+        assert_eq!(siv.take_user_data::<String>().as_deref(), Some(expected));
+    }
+}
+
+#[derive(Debug, PartialEq, Resolvable)]
+struct Item<T: Resolvable + 'static> {
+    label: String,
+    value: Option<T>,
+
+    #[resolvable(default = 3)]
+    size: usize,
+
+    r#type: Option<String>,
+
+    #[resolvable(config_name = "other")]
+    renamed: Option<bool>,
+
+    #[resolvable(config = false, default = Token(7))]
+    token: Token,
+}
+
+#[test]
+fn a_struct_can_derive_resolvable() {
+    let item = |label: &str| Item {
+        label: label.to_string(),
+        value: None,
+        size: 3,
+        r#type: None,
+        renamed: None,
+        token: Token(7),
+    };
+    let mut context = Context::new();
+    context.store("token", Token(1));
+
+    for (config, expected) in [
+        (json!([]), Ok(vec![])),
+        (
+            json!([
+                {"label": "a"},
+                {"label": "b", "value": 1, "size": 2, "type": "c", "other": true, "token": "$token"},
+            ]),
+            Ok(vec![
+                item("a"),
+                Item {
+                    value: Some(1),
+                    size: 2,
+                    r#type: Some("c".to_string()),
+                    renamed: Some(true),
+                    token: Token(1),
+                    ..item("b")
+                },
+            ]),
+        ),
+        (json!([{}]), Err("[0] > label: missing value")),
+        (
+            json!([{"label": "a", "renamed": true}]),
+            Err("[0]: unknown key `renamed` \
+                 (expected: `label`, `value`, `size`, `type`, `other`, `token`)"),
+        ),
+    ] {
+        let items = context
+            .resolve::<Vec<Item<u64>>>(&config)
+            .map_err(|error| error.to_string());
+        assert_eq!(items, expected.map_err(str::to_string), "{config}");
     }
 }
 

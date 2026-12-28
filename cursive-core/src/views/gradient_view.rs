@@ -62,6 +62,7 @@ impl<T, I> GradientView<T, I> {
     /// The gradient will be calculated based on the relative position within the view.
     ///
     /// Chainable variant.
+    #[must_use]
     pub fn local(self) -> Self {
         self.with(Self::set_local)
     }
@@ -71,6 +72,7 @@ impl<T, I> GradientView<T, I> {
     /// The gradient will be calculated based on the absolute position in the full window.
     ///
     /// Chainable variant.
+    #[must_use]
     pub fn global(self) -> Self {
         self.with(Self::set_global)
     }

@@ -207,9 +207,65 @@ macro_rules! wrap_layout_key_passthrough {
 /// # fn main() { }
 /// ```
 ///
+/// If the wrapper is an enum, use a `match` that gives the inner view of each variant. These views can
+/// have different types:
+///
+/// ```rust
+/// # use cursive_core::view::{View,ViewWrapper};
+/// # use cursive_core::views::Panel;
+/// enum MaybePanel<T: View> {
+///     Panel(Panel<T>),
+///     Plain(T),
+/// }
+///
+/// impl<T: View> ViewWrapper for MaybePanel<T> {
+///     cursive_core::wrap_impl!(match self {
+///         Self::Panel(panel) => panel,
+///         Self::Plain(view) => view,
+///     });
+/// }
+/// # fn main() { }
+/// ```
+///
+/// [`ViewWrapper::V`] is then `dyn View`, so [`ViewWrapper::into_inner`] always fails.
+///
 /// [`View::layout_key`]: crate::view::View::layout_key
+/// [`ViewWrapper::V`]: crate::view::ViewWrapper::V
+/// [`ViewWrapper::into_inner`]: crate::view::ViewWrapper::into_inner
 #[macro_export]
 macro_rules! wrap_impl {
+    (match self { $($variant:pat => $view:expr),+ $(,)? }; same_size) => {
+        $crate::wrap_impl!(match self { $($variant => $view),+ });
+
+        fn wrap_layout_key(&self) -> u64 {
+            match self {
+                $($variant => $crate::view::View::layout_key($view)),+
+            }
+        }
+    };
+    (match self { $($variant:pat => $view:expr),+ $(,)? }) => {
+        type V = dyn $crate::view::View;
+
+        fn with_view<F, R>(&self, f: F) -> ::std::option::Option<R>
+        where
+            F: ::std::ops::FnOnce(&Self::V) -> R,
+        {
+            let view: &Self::V = match self {
+                $($variant => $view),+
+            };
+            ::std::option::Option::Some(f(view))
+        }
+
+        fn with_view_mut<F, R>(&mut self, f: F) -> ::std::option::Option<R>
+        where
+            F: ::std::ops::FnOnce(&mut Self::V) -> R,
+        {
+            let view: &mut Self::V = match self {
+                $($variant => $view),+
+            };
+            ::std::option::Option::Some(f(view))
+        }
+    };
     (self.$v:tt: $t:ty; same_size) => {
         $crate::wrap_impl!(self.$v: $t);
 

@@ -27,6 +27,10 @@
 - `#[blueprint]` can define wrappers for the `with` list of a config: `#[blueprint(with = "name")]` on
   the field for the wrapped view, or `#[blueprint(with = "name", Wrapper::new)]` for only a wrapper.
 - An optional field of a blueprint can be an argument of the constructor, for all types.
+- Add `#[derive(Resolvable)]`, for a struct that is a field of a blueprint, such as the items of a list.
+- `SelectView` accepts `on_submit` in a config. Store the callback with `SelectView::on_submit_cb`.
+- `title` is optional in the config of a `Dialog`, and can be a variable with a `StyledString`.
+- `padding` accepts only some sides in a config, such as `{left: 1}`. The other sides are 0.
 - `#[blueprint(on_err = "message")]` on a field allows a setter that returns a `Result`.
 - Breaking change: the arguments of a template use the variables of the config that uses the template.
   A config in an argument, such as `{$concat: [$title]}`, used the other arguments of the template. If
@@ -39,6 +43,9 @@
   `cursive`, and `cursive_core` as a dev-dependency or an optional dependency, `cursive_core` must now
   be a normal dependency.
 - `fn_blueprint!` does not need `serde_json` in the crate that uses it.
+- `wrap_impl!` supports enums, with a `match` that gives the inner view of each variant.
+- `GradientView::local`, `GradientView::global` and `SelectView::with_inactive_highlight` are now
+  `#[must_use]`.
 - `inner_getters!` supports tuple structs, like `wrap_impl!`.
 - Callbacks from `immut1!`, `immut2!` and `immut3!` run again after a panic in the callback.
 - `#[callback_helpers]` works on functions with `impl Fn()` callbacks, and with `mut` arguments.

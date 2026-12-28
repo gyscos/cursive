@@ -248,80 +248,12 @@ impl<T: View> ChildWrapper<T> {
     }
 }
 
-// TODO: use macros to make this less ugly?
-impl<T: View> View for ChildWrapper<T> {
-    fn layout_key(&self) -> u64 {
-        match self {
-            ChildWrapper::Shadow(v) => crate::view::combine_layout_key(
-                crate::view::layout_key_seed::<Self>(),
-                &(0u8, v.layout_key()),
-            ),
-            ChildWrapper::Backfilled(v) => crate::view::combine_layout_key(
-                crate::view::layout_key_seed::<Self>(),
-                &(1u8, v.layout_key()),
-            ),
-            ChildWrapper::Plain(v) => crate::view::combine_layout_key(
-                crate::view::layout_key_seed::<Self>(),
-                &(2u8, v.layout_key()),
-            ),
-        }
-    }
-
-    fn draw(&self, printer: &Printer) {
-        match *self {
-            ChildWrapper::Shadow(ref v) => v.draw(printer),
-            ChildWrapper::Backfilled(ref v) => v.draw(printer),
-            ChildWrapper::Plain(ref v) => v.draw(printer),
-        }
-    }
-
-    fn on_event(&mut self, event: Event) -> EventResult {
-        match *self {
-            ChildWrapper::Shadow(ref mut v) => v.on_event(event),
-            ChildWrapper::Backfilled(ref mut v) => v.on_event(event),
-            ChildWrapper::Plain(ref mut v) => v.on_event(event),
-        }
-    }
-
-    fn layout(&mut self, size: Vec2) {
-        match *self {
-            ChildWrapper::Shadow(ref mut v) => v.layout(size),
-            ChildWrapper::Backfilled(ref mut v) => v.layout(size),
-            ChildWrapper::Plain(ref mut v) => v.layout(size),
-        }
-    }
-
-    fn required_size(&mut self, size: Vec2) -> Vec2 {
-        match *self {
-            ChildWrapper::Shadow(ref mut v) => v.required_size(size),
-            ChildWrapper::Backfilled(ref mut v) => v.required_size(size),
-            ChildWrapper::Plain(ref mut v) => v.required_size(size),
-        }
-    }
-
-    fn take_focus(&mut self, source: Direction) -> Result<EventResult, CannotFocus> {
-        match *self {
-            ChildWrapper::Shadow(ref mut v) => v.take_focus(source),
-            ChildWrapper::Backfilled(ref mut v) => v.take_focus(source),
-            ChildWrapper::Plain(ref mut v) => v.take_focus(source),
-        }
-    }
-
-    fn call_on_any(&mut self, selector: &Selector, callback: AnyCb) {
-        match *self {
-            ChildWrapper::Shadow(ref mut v) => v.call_on_any(selector, callback),
-            ChildWrapper::Backfilled(ref mut v) => v.call_on_any(selector, callback),
-            ChildWrapper::Plain(ref mut v) => v.call_on_any(selector, callback),
-        }
-    }
-
-    fn focus_view(&mut self, selector: &Selector) -> Result<EventResult, ViewNotFound> {
-        match *self {
-            ChildWrapper::Shadow(ref mut v) => v.focus_view(selector),
-            ChildWrapper::Backfilled(ref mut v) => v.focus_view(selector),
-            ChildWrapper::Plain(ref mut v) => v.focus_view(selector),
-        }
-    }
+impl<T: View> ViewWrapper for ChildWrapper<T> {
+    wrap_impl!(match self {
+        ChildWrapper::Shadow(view) => view,
+        ChildWrapper::Backfilled(view) => view,
+        ChildWrapper::Plain(view) => view,
+    }; same_size);
 }
 
 struct Child {

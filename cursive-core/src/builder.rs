@@ -68,7 +68,8 @@
 //! Blueprints will need to parse various types from the config to build their views - strings,
 //! integers, callbacks, ...
 //!
-//! To do this, they will rely on the `Resolvable` trait.
+//! To do this, they will rely on the [`Resolvable`](trait@Resolvable) trait. For a struct, such as an
+//! item of a list, use [`#[derive(Resolvable)]`](derive@Resolvable).
 //!
 //! ## Errors
 //!
@@ -92,6 +93,7 @@
 pub(crate) mod resolvable;
 
 pub use self::resolvable::{NoConfig, Resolvable};
+pub use cursive_macros::Resolvable;
 
 use crate::views::BoxedView;
 

@@ -155,6 +155,7 @@ impl<T: 'static + Send + Sync> SelectView<T> {
     /// * If false, the selected row will be printed like the others if inactive.
     ///
     /// Chainable variant.
+    #[must_use]
     pub fn with_inactive_highlight(self, inactive_highlight: bool) -> Self {
         self.with(|s| s.set_inactive_highlight(inactive_highlight))
     }
@@ -263,6 +264,28 @@ impl<T: 'static + Send + Sync> SelectView<T> {
         self.on_submit = Some(Arc::new(move |s, t| {
             cb(s, t.borrow());
         }));
+    }
+
+    // `#[callback_helpers]` would add the type `V` to these helpers. The callback in a variable must
+    // have the exact type that the blueprint reads, so they only use `T`.
+
+    /// Helper method to store a callback of the correct type for [`Self::set_on_submit`].
+    ///
+    /// This is mostly useful when using this view in a template.
+    #[cfg(feature = "builder")]
+    pub fn on_submit_cb<F>(cb: F) -> Arc<SelectCallback<T>>
+    where
+        F: Fn(&mut Cursive, &T) + 'static + Send + Sync,
+    {
+        Arc::new(cb)
+    }
+
+    /// Helper method to call [`Self::set_on_submit`] with a variable from a config.
+    ///
+    /// This is mostly useful when writing blueprints.
+    #[cfg(feature = "builder")]
+    pub fn set_on_submit_cb(&mut self, cb: Arc<SelectCallback<T>>) {
+        self.on_submit = Some(cb);
     }
 
     /// Sets a callback to be used when `<Enter>` is pressed.
@@ -1176,6 +1199,7 @@ struct Blueprint {
     popup: Option<bool>,
 
     on_select: Option<_>,
+    on_submit: Option<_>,
 
     #[blueprint(foreach = add_item_str)]
     items: Vec<String>,

@@ -9,3 +9,8 @@ pub fn blueprint(_: TokenStream, _: TokenStream) -> TokenStream {
 pub fn callback_helpers(item: TokenStream) -> TokenStream {
     item
 }
+
+// The trait is only useful with the feature.
+pub fn derive_resolvable(_: TokenStream) -> TokenStream {
+    TokenStream::new()
+}
