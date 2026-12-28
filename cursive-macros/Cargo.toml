@@ -21,8 +21,10 @@ proc-macro = true
 proc-macro-crate = { optional = true, version = "3.5.0" }
 proc-macro2 = "1.0.47"
 quote = {version = "1.0.21", optional = true }
-syn = { version = "3", features = ["full", "extra-traits"], optional = true }
+syn = { version = "3", features = ["full"], optional = true }
 
+[dev-dependencies]
+proc-macro2 = { version = "1.0.47", features = ["span-locations"] }
 
 [features]
 builder = ["proc-macro-crate", "syn", "quote"]

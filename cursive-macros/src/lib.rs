@@ -76,7 +76,7 @@ mod builder;
 /// ```
 #[proc_macro_attribute]
 pub fn callback_helpers(_attrs: TokenStream, item: TokenStream) -> TokenStream {
-    builder::callback_helpers(item)
+    builder::callback_helpers(item.into()).into()
 }
 
 /// Defines a blueprint for creating a view from config.
@@ -99,5 +99,5 @@ pub fn callback_helpers(_attrs: TokenStream, item: TokenStream) -> TokenStream {
 /// * Call `set_content` on the base with the resulting `StyledString`.
 #[proc_macro_attribute]
 pub fn blueprint(attrs: TokenStream, item: TokenStream) -> TokenStream {
-    builder::blueprint(attrs, item)
+    builder::blueprint(attrs.into(), item.into()).into()
 }
