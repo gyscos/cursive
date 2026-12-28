@@ -86,6 +86,9 @@ pub fn callback_helpers(_attrs: TokenStream, item: TokenStream) -> TokenStream {
 ///
 /// Without the `builder` feature of cursive, this only removes the type, and does not check anything.
 ///
+/// The crate that uses this macro must have `cursive_core` or `cursive` as a normal dependency. If it
+/// also uses `cursive_core` in its tests or examples, `cursive_core` must be a normal dependency.
+///
 /// # Examples
 ///
 /// ```rust,ignore

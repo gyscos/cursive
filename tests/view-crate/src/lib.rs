@@ -35,6 +35,14 @@ cursive_core::manual_blueprint!(Title, |config, context| {
     Ok(TextView::new(title))
 });
 
+cursive_core::manual_blueprint!(Notice from {
+    cursive_core::reexports::serde_json::json!({"Frame": {"view": {"Title": "$."}}})
+});
+
+cursive_core::manual_blueprint!(with framed_twice, |_config, _context| {
+    Ok(|view| Frame::new(Frame::new(view)))
+});
+
 cursive_core::fn_blueprint!("ViewCrate.shout", |config, context| {
     let text: String = context.resolve(config)?;
     Ok(text.to_uppercase())
@@ -42,7 +50,6 @@ cursive_core::fn_blueprint!("ViewCrate.shout", |config, context| {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use cursive::reexports::serde_json::json;
 
     #[test]
@@ -51,7 +58,8 @@ mod tests {
         for config in [
             json!({"Frame": {"view": {"Title": "a"}}}),
             json!({"Title": {"$ViewCrate.shout": "a"}}),
-            json!({"TextView": {"content": "a", "with": ["frame"]}}),
+            json!({"TextView": {"content": "a", "with": ["frame", "framed_twice"]}}),
+            json!({"Notice": "a"}),
         ] {
             if let Err(error) = context.build(&config) {
                 panic!("{config}: {error}");
