@@ -16,6 +16,12 @@
   - Unknown keys in a view, a wrapper, or an item of a list, tab, stack or heatmap view.
   - An object with more than one view, wrapper or dialog button.
   - A `with` that is not a list.
+  - A variable that does not exist, in a text. Write `$$` for a text that starts with `$`.
+  - Any other value for a view or a wrapper that needs an object, such as `Checkbox: true`.
+  - A color that cannot be read in the palette of a theme.
+  - Unknown keys in `$EditView.with_content`. It no longer panics when its `EditView` does not exist.
+- Fix panics for gradients without colors, and for gradient points without a color, in a config.
+- A text in a config can use a variable that holds a number, a boolean or a `char`.
 - Add `Context::resolve_field`, `Context::resolve_field_or` and `builder::check_keys`, to get the same
   errors in manual blueprints.
 - `#[blueprint]` can define wrappers for the `with` list of a config: `#[blueprint(with = "name")]` on

@@ -267,7 +267,13 @@ pub(crate) fn resolve_palette_colors(
     config: &Config,
     context: &Context,
 ) -> Result<Vec<(String, crate::style::Color)>, Error> {
-    resolve_palette_entries(config, |value| Ok(context.resolve(value).ok()))
+    resolve_palette_entries(config, |value| {
+        // An object can also be a namespace.
+        if value.is_object() {
+            return Ok(context.resolve(value).ok());
+        }
+        context.resolve(value).map(Some)
+    })
 }
 
 /// A value in the palette of a `theme_overlay`.
@@ -288,22 +294,29 @@ pub(crate) fn resolve_overlay_colors(
     config: &Config,
     context: &Context,
 ) -> Result<Vec<(String, OverlayColor)>, Error> {
-    resolve_palette_entries(config, |value| Ok(read_overlay_color(value, context)))
+    resolve_palette_entries(config, |value| read_overlay_color(value, context))
 }
 
 /// Reads a color of an overlay: a concrete color, or `{parent: name}`.
-fn read_overlay_color(value: &Config, context: &Context) -> Option<OverlayColor> {
+///
+/// Any other object is `None`: it can be a namespace.
+fn read_overlay_color(value: &Config, context: &Context) -> Result<Option<OverlayColor>, Error> {
     let parent = value
         .as_object()
         .filter(|object| object.len() == 1)
         .and_then(|object| object.get("parent"));
     if let Some(parent) = parent {
         // `{parent: name}`: any other value is not a valid name.
-        return parent
+        return Ok(parent
             .as_str()
-            .map(|name| OverlayColor::Parent(name.into()));
+            .map(|name| OverlayColor::Parent(name.into())));
     }
-    context.resolve(value).ok().map(OverlayColor::Color)
+    if value.is_object() {
+        return Ok(context.resolve(value).ok().map(OverlayColor::Color));
+    }
+    context
+        .resolve(value)
+        .map(|color| Some(OverlayColor::Color(color)))
 }
 
 /// Reads a list of named palette entries from a config, with nested objects as namespaces.
@@ -913,6 +926,9 @@ impl Resolvable for crate::style::gradient::Linear {
         // - An object with start, end, and optionally middle, with a list of (f32, Rgb)
         // - Some presets strings? Rainbow?
         match config {
+            Config::Array(colors) if colors.is_empty() => {
+                return Err(Error::invalid_config("Expected at least one color", config));
+            }
             Config::Array(_) => {
                 let mut errors = Vec::new();
 
@@ -940,7 +956,13 @@ impl Resolvable for crate::style::gradient::Linear {
                 }
 
                 if object.contains_key("points") {
-                    return Ok(Self::new(context.resolve_field(config, "points")?));
+                    let points: Vec<_> = context.resolve_field(config, "points")?;
+                    if points.is_empty() {
+                        let error =
+                            Error::invalid_config("Expected at least one point", &config["points"]);
+                        return Err(error.in_field("points"));
+                    }
+                    return Ok(Self::new(points));
                 }
             }
             Config::String(string) => match string.as_str() {
@@ -1475,10 +1497,31 @@ impl Resolvable for crate::views::LayerPosition {
     }
 }
 
+/// Formats a variable of a type that a config can also use as text.
+fn display_any(any: &dyn Any) -> Option<String> {
+    macro_rules! try_types {
+        ($($ty:ty),*) => {
+            None$(.or_else(|| any.downcast_ref::<$ty>().map(ToString::to_string)))*
+        };
+    }
+    try_types!(
+        bool, char, u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64
+    )
+}
+
 impl Resolvable for String {
     fn from_config(config: &Config, _context: &Context) -> Result<Self, Error> {
         match config {
-            Config::String(config) => Ok(config.into()),
+            Config::String(text) => match text.strip_prefix('$') {
+                None => Ok(text.into()),
+                // `$$` is a literal `$`.
+                Some(rest) if rest.starts_with('$') => Ok(rest.into()),
+                // The caller already tried to read it as a variable.
+                Some(_) => Err(Error::invalid_config(
+                    "Expected a variable (or `$$` for a text that starts with `$`)",
+                    config,
+                )),
+            },
             Config::Bool(config) => Ok(format!("{config}")),
             Config::Number(n) => Ok(format!("{n}")),
             _ => Err(Error::invalid_config("Cannot resolve as string", config)),
@@ -1493,8 +1536,20 @@ impl Resolvable for String {
         any.downcast()
             .map(|b| *b)
             .or_else(|any| any.downcast::<&'static str>().map(|str| String::from(*str)))
+            // Like for configs, a number or a boolean is also a text.
+            .or_else(|any| display_any(any.as_ref()).ok_or(any))
             .ok()
     }
+}
+
+/// Reads an array with exactly `N` items.
+fn expect_items<const N: usize>(config: &Config) -> Result<&[Config; N], Error> {
+    config
+        .as_array()
+        .ok_or_else(|| Error::invalid_config("Expected array", config))?
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::invalid_config(format!("Expected array of size {N}"), config))
 }
 
 impl<A, B> Resolvable for (A, B)
@@ -1506,11 +1561,8 @@ where
     where
         Self: Sized,
     {
-        let config = config
-            .as_array()
-            .ok_or_else(|| Error::invalid_config("Expected array", config))?;
-
-        Ok((context.resolve(&config[0])?, context.resolve(&config[1])?))
+        let [a, b] = expect_items(config)?;
+        Ok((context.resolve(a)?, context.resolve(b)?))
     }
 }
 
@@ -1524,14 +1576,11 @@ where
     where
         Self: Sized,
     {
-        let config = config
-            .as_array()
-            .ok_or_else(|| Error::invalid_config("Expected array", config))?;
-
+        let [a, b, c] = expect_items(config)?;
         Ok((
-            context.resolve(&config[0])?,
-            context.resolve(&config[1])?,
-            context.resolve(&config[2])?,
+            context.resolve(a)?,
+            context.resolve(b)?,
+            context.resolve(c)?,
         ))
     }
 }
@@ -1554,7 +1603,7 @@ impl Resolvable for crate::utils::markup::StyledString {
             Err(any) => any,
         };
 
-        any.downcast::<String>().map(|b| Self::plain(*b)).ok()
+        String::from_any(any).map(Self::plain)
     }
 }
 

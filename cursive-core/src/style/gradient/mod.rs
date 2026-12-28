@@ -118,7 +118,8 @@ impl Linear {
     /// * Returns a constant "gradient" (same start and end) if `colors.len() == 1`.
     /// * Returns a piecewise gradient between all colors otherwise.
     pub fn evenly_spaced<R: Copy + Into<Rgb<f32>>>(colors: &[R]) -> Self {
-        let step = 1f32 / (colors.len() - 1) as f32;
+        let steps = colors.len().saturating_sub(1).max(1);
+        let step = 1f32 / steps as f32;
         let colors = colors.iter().copied().map(Into::into).enumerate();
         let points = colors.map(|(i, color)| (step * i as f32, color)).collect();
         Self { points }
@@ -339,5 +340,23 @@ impl Interpolator for Bilinear {
         let bottom = Rgb::zip(self.bottom_left, self.bottom_right).interpolate(pos.x);
 
         Rgb::zip(top, bottom).interpolate(pos.y)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn evenly_spaced_accepts_any_number_of_colors() {
+        let red = Rgb::<u8>::red().as_f32();
+        let blue = Rgb::<u8>::blue().as_f32();
+        for (colors, middle) in [
+            (vec![], Rgb::black().as_f32()),
+            (vec![red], red),
+            (vec![red, blue, red], blue),
+        ] {
+            assert_eq!(Linear::evenly_spaced(&colors).interpolate(0.5), middle);
+        }
     }
 }
