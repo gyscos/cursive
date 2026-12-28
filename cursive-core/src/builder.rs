@@ -423,10 +423,13 @@ impl Error {
 
     /// Tells if a field is missing, and nothing else is wrong.
     fn is_missing_field(&self) -> bool {
-        matches!(
-            self.relevant(),
-            Error::FieldFailed { error, .. } if matches!(**error, Error::MissingValue)
-        )
+        match self.relevant() {
+            Error::FieldFailed { error, .. } => matches!(**error, Error::MissingValue),
+            Error::AllVariantsFailed { config, errors } => {
+                Self::likely_variant(config, errors).is_some_and(Self::is_missing_field)
+            }
+            _ => false,
+        }
     }
 
     /// Returns the error of the variant that the user most likely wants.
@@ -458,6 +461,9 @@ impl Error {
             }
             // `{$foo: ...}` is a variable, not an object with an unknown key.
             Error::UnknownKey { key, .. } => !key.starts_with('$'),
+            Error::AllVariantsFailed { config, errors } => {
+                Self::likely_variant(config, errors).is_some()
+            }
             _ => false,
         }
     }
@@ -819,7 +825,8 @@ impl Context {
             Err(err) => err,
         });
 
-        let config_failure = Box::new(match self.resolve_as_config(config) {
+        // Not `resolve_as_config`: it would load the same variable again.
+        let config_failure = Box::new(match T::from_config(config, self) {
             Ok(value) => return Ok(value),
             Err(err) => err,
         });

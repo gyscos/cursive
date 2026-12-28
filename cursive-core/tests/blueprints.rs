@@ -43,6 +43,14 @@ impl TestView {
         self.size = size;
     }
 
+    fn set_dimensions(&mut self, size: cursive_core::Vec2) {
+        self.size = (size.x * size.y) as u64;
+    }
+
+    fn set_theme(&mut self, theme: cursive_core::theme::Theme) {
+        self.size = theme.shadow.into();
+    }
+
     fn set_token(&mut self, token: Token) {
         self.token = Some(token);
     }
@@ -328,4 +336,22 @@ fn callback_helpers_keep_the_bounds_of_the_callback() {
 
     let is_one = Callbacks::type_cb(|item: u64, side: u32| item == 1 && side == 1);
     assert!(Callbacks::type_with_cb::<_, u64>(1, is_one));
+}
+
+/// Reads its entire config as one value.
+#[cursive_core::blueprint(TestView::new(), name = "Whole")]
+struct WholeBlueprint(#[blueprint(setter = set_dimensions)] cursive_core::Vec2);
+
+#[cursive_core::blueprint(TestView::new(), name = "Themed")]
+struct ThemedBlueprint(#[blueprint(setter = set_theme)] cursive_core::theme::Theme);
+
+#[test]
+fn a_view_that_is_one_value_can_have_wrappers() {
+    let context = Context::new();
+    for config in [
+        json!({"Whole": {"x": 1, "y": 2, "with": ["full_screen"]}}),
+        json!({"Themed": {"shadow": false, "with": ["full_screen"]}}),
+    ] {
+        context.build(&config).unwrap();
+    }
 }

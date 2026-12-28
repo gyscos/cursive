@@ -1,8 +1,15 @@
 //! Checks the messages for mistakes in the config of a view.
 #![cfg(feature = "builder")]
 
-use cursive_core::builder::{Config, Context};
+use cursive_core::{
+    builder::{Config, Context, Error},
+    views::BoxedView,
+};
 use serde_json::json;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 /// Builds a view from yaml, and returns the error message.
 fn error(yaml: &str) -> String {
@@ -84,10 +91,36 @@ fn errors_are_about_the_most_likely_variant() {
             r#"TextView > with[0] > layer > color: Could not parse color, found `"rde"`"#,
         ),
         (
+            "TextView: {with: [{theme: {styles: {highlight: {front: rde, back: red}}}}]}",
+            r#"TextView > with[0] > theme > styles > highlight > front: Unrecognized color type, found `"rde"`"#,
+        ),
+        (
+            "TextView: {with: [{layer: {rgb: [1, 2]}}]}",
+            "TextView > with[0] > layer > rgb: Expected array of size 3, found `[1,2]`",
+        ),
+        (
             "TextView: {with: [{layer: {front: red}}]}",
             "TextView > with[0] > layer > back: missing value",
         ),
     ]);
+}
+
+/// Without this, the time to report an error doubles with each level of nested variables.
+#[test]
+fn a_failed_variable_is_read_once() {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&reads);
+    let mut context = Context::new();
+    context.store_with("children", move |_, _| -> Result<Vec<BoxedView>, _> {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Err(Error::MakerFailed("not today".into()))
+    });
+    let config = json!({"LinearLayout": {"children": "$children"}});
+    assert_eq!(
+        context.build(&config).err().unwrap().to_string(),
+        "LinearLayout > children: not today"
+    );
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
 }
 
 #[test]

@@ -12,8 +12,10 @@
 - Errors from `builder::Context` show where the problem is, such as
   `LinearLayout > children[1] > Button > label: missing value`. `builder::Error` and
   `builder::ConfigError` implement `Display` and `std::error::Error`.
-- Breaking change: views from a config refuse unknown keys, objects with more than one view, and a
-  `with` that is not a list. They were silently ignored.
+- Breaking change: these mistakes in the config of a view are now errors. They were silently ignored.
+  - Unknown keys in a view, a wrapper, a theme, or an item of a list, tab, stack or heatmap view.
+  - An object with more than one view, wrapper or dialog button.
+  - A `with` that is not a list.
 - Add `Context::resolve_field`, `Context::resolve_field_or` and `builder::check_keys`, to get the same
   errors in manual blueprints.
 - `#[blueprint]` works on enums outside of `cursive_core`, and on fields with names such as `r#type`.

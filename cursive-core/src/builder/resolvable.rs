@@ -560,9 +560,10 @@ impl Resolvable for crate::style::Style {
 
 impl Resolvable for crate::theme::Theme {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
+        // A blueprint can read its entire config as a theme. This config can have the key `with`.
         check_keys(
             config,
-            &["shadow", "borders", "glyphs", "palette", "styles"],
+            &["shadow", "borders", "glyphs", "palette", "styles", "with"],
         )?;
 
         let mut theme = Self::default();
@@ -702,7 +703,7 @@ where
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
         let vec = Vec::<T>::from_config(config, context)?;
         vec.try_into()
-            .map_err(|_| Error::invalid_config("Expected array of size {N}", config))
+            .map_err(|_| Error::invalid_config(format!("Expected array of size {N}"), config))
     }
 }
 
@@ -998,7 +999,7 @@ impl Resolvable for crate::style::Color {
                 let key = object
                     .keys()
                     .next()
-                    .ok_or_else(|| Error::invalid_config("", config))?;
+                    .ok_or_else(|| Error::invalid_config("Expected non-empty object", config))?;
                 match key.as_str() {
                     "light" => Self::Light(context.resolve_field(config, key)?),
                     "dark" => Self::Dark(context.resolve_field(config, key)?),
@@ -1703,7 +1704,6 @@ impl<T: Resolvable + 'static> Resolvable for crate::XY<T> {
                 crate::XY::new(x, y)
             }
             Config::Object(_) => {
-                check_keys(config, &["x", "y"])?;
                 let x = context.resolve_field(config, "x")?;
                 let y = context.resolve_field(config, "y")?;
                 crate::XY::new(x, y)
@@ -1791,15 +1791,12 @@ impl Resolvable for crate::direction::Absolute {
 impl Resolvable for crate::view::Margins {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
         Ok(match config {
-            Config::Object(_) => {
-                check_keys(config, &["left", "right", "top", "bottom"])?;
-                Self::lrtb(
-                    context.resolve_field(config, "left")?,
-                    context.resolve_field(config, "right")?,
-                    context.resolve_field(config, "top")?,
-                    context.resolve_field(config, "bottom")?,
-                )
-            }
+            Config::Object(_) => Self::lrtb(
+                context.resolve_field(config, "left")?,
+                context.resolve_field(config, "right")?,
+                context.resolve_field(config, "top")?,
+                context.resolve_field(config, "bottom")?,
+            ),
             Config::Number(_) => {
                 let n = context.resolve(config)?;
                 Self::lrtb(n, n, n, n)
