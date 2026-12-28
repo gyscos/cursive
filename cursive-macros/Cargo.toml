@@ -22,7 +22,7 @@ proc-macro = true
 proc-macro-crate = { optional = true, version = "3.5.0" }
 proc-macro2 = "1.0.47"
 quote = {version = "1.0.21", optional = true }
-syn = { version = "3", features = ["full"], optional = true }
+syn = { version = "3", features = ["full", "visit"], optional = true }
 
 [dev-dependencies]
 proc-macro2 = { version = "1.0.47", features = ["span-locations"] }

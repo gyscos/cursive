@@ -361,6 +361,7 @@ struct Blueprint {
     height: Option<SizeConstraint>,
 }
 
+// The macro removes these structs, so several of them can have the same name.
 #[crate::blueprint(with = "full_screen", ResizedView::with_full_screen)]
 struct Wrapper;
 

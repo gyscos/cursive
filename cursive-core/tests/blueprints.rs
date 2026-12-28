@@ -10,9 +10,17 @@ use cursive_core::{
     direction::Direction,
     event::{Event, Key},
     style::{Color, ColorType},
+    theme,
     views::{BoxedView, ResizedView},
 };
 use serde_json::json;
+use std::{
+    cell::RefCell,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 /// Not `Resolvable`: it can only come from a variable.
 #[derive(Clone, Debug, PartialEq)]
@@ -618,6 +626,225 @@ fn a_wrapper_can_use_the_config_of_a_template() {
     }
 }
 
+fn draw(view: &mut dyn View, size: Vec2) -> PrintBuffer {
+    let mut buffer = PrintBuffer::new();
+    buffer.resize(size);
+    let buffer = RefCell::new(buffer);
+    view.layout(size);
+    view.draw(&Printer::new(size, &theme::load_default(), &buffer));
+    buffer.into_inner()
+}
+
+/// Checks that both views have the same size, and draw the same cells.
+fn assert_same(view: &mut dyn View, expected: &mut dyn View, message: &str) {
+    let size = Vec2::new(12, 6);
+    assert_eq!(
+        view.required_size(size),
+        expected.required_size(size),
+        "{message}"
+    );
+    let (cells, expected_cells) = (draw(view, size), draw(expected, size));
+    for (y, x) in (0..size.y).flat_map(|y| (0..size.x).map(move |x| (y, x))) {
+        let pos = Vec2::new(x, y);
+        assert_eq!(
+            cells.cell_text(pos),
+            expected_cells.cell_text(pos),
+            "{message} at {pos:?}"
+        );
+        assert_eq!(
+            cells.cell_style(pos),
+            expected_cells.cell_style(pos),
+            "{message} at {pos:?}"
+        );
+    }
+}
+
+#[test]
+fn wrappers_build_the_same_views_as_the_code() {
+    use cursive_core::{style::ColorStyle, view::Margins, views::*};
+
+    fn text() -> TextView {
+        TextView::new("abc def")
+    }
+
+    let red = ColorType::Color(Color::Rgb(255, 0, 0));
+    let mut red_layer = Layer::new(text());
+    red_layer.set_color(ColorStyle::new(red, red));
+    let mut theme = theme::Theme::default();
+    theme.palette[theme::PaletteColor::View] = Color::Rgb(255, 0, 0);
+
+    let cases: Vec<(Config, Box<dyn View>)> = vec![
+        (
+            json!("full_screen"),
+            Box::new(ResizedView::with_full_screen(text())),
+        ),
+        (
+            json!("full_width"),
+            Box::new(ResizedView::with_full_width(text())),
+        ),
+        (
+            json!("full_height"),
+            Box::new(ResizedView::with_full_height(text())),
+        ),
+        (
+            json!({"fixed_size": [5, 3]}),
+            Box::new(ResizedView::with_fixed_size((5, 3), text())),
+        ),
+        (
+            json!({"min_size": [9, 3]}),
+            Box::new(ResizedView::with_min_size((9, 3), text())),
+        ),
+        (
+            json!({"max_size": [5, 1]}),
+            Box::new(ResizedView::with_max_size((5, 1), text())),
+        ),
+        (
+            json!({"fixed_width": 5}),
+            Box::new(ResizedView::with_fixed_width(5, text())),
+        ),
+        (
+            json!({"min_width": 9}),
+            Box::new(ResizedView::with_min_width(9, text())),
+        ),
+        (
+            json!({"max_width": 5}),
+            Box::new(ResizedView::with_max_width(5, text())),
+        ),
+        (
+            json!({"fixed_height": 3}),
+            Box::new(ResizedView::with_fixed_height(3, text())),
+        ),
+        (
+            json!({"min_height": 3}),
+            Box::new(ResizedView::with_min_height(3, text())),
+        ),
+        (
+            json!({"max_height": 1}),
+            Box::new(ResizedView::with_max_height(1, text())),
+        ),
+        (
+            json!({"padding": {"left": 1, "right": 0, "top": 2, "bottom": 0}}),
+            Box::new(PaddedView::new(Margins::lrtb(1, 0, 2, 0), text())),
+        ),
+        (json!("shadow"), Box::new(ShadowView::new(text()))),
+        (json!("layer"), Box::new(Layer::new(text()))),
+        (
+            json!({"layer": {"front": "#ff0000", "back": "#ff0000"}}),
+            Box::new(red_layer),
+        ),
+        (
+            json!({"theme": {"palette": {"View": "#ff0000"}}}),
+            Box::new(ThemedView::new(theme, text())),
+        ),
+        (
+            json!({"hideable": {"visible": false}}),
+            Box::new(HideableView::new(text()).hidden()),
+        ),
+        (json!("hideable"), Box::new(text())),
+        (
+            json!({"enableable": {"enabled": false}}),
+            Box::new(EnableableView::new(text()).disabled()),
+        ),
+        (json!("enableable"), Box::new(text())),
+    ];
+    for (config, mut expected) in cases {
+        let message = config.to_string();
+        let config = json!({"TextView": {"content": "abc def", "with": [config]}});
+        let mut view = Context::new().build(&config).unwrap();
+        assert_same(&mut view, &mut *expected, &message);
+    }
+
+    // These do not change what the view draws.
+    assert!(
+        wrap(json!("tracked"))
+            .unwrap()
+            .is::<TrackedView<BoxedView>>()
+    );
+    assert!(
+        wrap(json!("last_size"))
+            .unwrap()
+            .is::<LastSizeView<BoxedView>>()
+    );
+    let named = wrap(json!({"name": "a"})).unwrap();
+    assert_eq!(&*named.get::<NamedView<BoxedView>>().unwrap().name(), "a");
+}
+
+#[test]
+fn wrappers_call_their_callbacks() {
+    use cursive_core::views::*;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut context = Context::new();
+    let counter = Arc::clone(&calls);
+    context.store(
+        "on_layout",
+        OnLayoutView::<BoxedView>::on_layout_cb(move |view, size| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            view.layout(size);
+        }),
+    );
+    for (name, amount) in [("on_focus", 10), ("on_focus_lost", 100)] {
+        let counter = Arc::clone(&calls);
+        let callback = move |_: &mut BoxedView| {
+            counter.fetch_add(amount, Ordering::Relaxed);
+            cursive_core::event::EventResult::Consumed(None)
+        };
+        if name == "on_focus" {
+            context.store(name, FocusTracker::<BoxedView>::on_focus_cb(callback));
+        } else {
+            context.store(name, FocusTracker::<BoxedView>::on_focus_lost_cb(callback));
+        }
+    }
+
+    let config = json!({"Checkbox": {"with": [
+        {"on_layout": "$on_layout"},
+        {"focus_tracker": {"on_focus": "$on_focus", "on_focus_lost": "$on_focus_lost"}},
+    ]}});
+    let mut view = context.build(&config).unwrap();
+    view.layout(Vec2::new(3, 1));
+    let _ = view.take_focus(Direction::none());
+    let _ = view.on_event(Event::FocusLost);
+    assert_eq!(calls.load(Ordering::Relaxed), 111);
+}
+
+#[test]
+fn views_use_their_fields() {
+    use cursive_core::views::*;
+
+    let build = |config| Context::new().build(&config).unwrap();
+
+    let view = build(json!({"LinearLayout": {
+        "children": [{"Checkbox": null}, {"Checkbox": null}], "focus": 1,
+    }}));
+    assert_eq!(view.get::<LinearLayout>().unwrap().get_focus_index(), 1);
+
+    let view = build(json!({"TabView": {
+        "tabs": [{"title": "a", "view": "DummyView"}, {"title": "b", "view": "DummyView"}],
+        "active": 1,
+    }}));
+    assert_eq!(view.get::<TabView>().unwrap().active(), Some(1));
+
+    let view = build(json!({"StackView": {"children": [{
+        "child": "DummyView",
+        "placement": "fullscreen",
+        "position": {"x": "center", "y": "center"},
+    }]}}));
+    assert_eq!(view.get::<StackView>().unwrap().len(), 1);
+
+    let mut view = build(json!({"Heatmap": {
+        "rows": [{"label": "a", "series": [1, 2]}],
+        "range": [0, 3],
+        "scale": ["#000000", "#ff0000"],
+        "legend": {"low": "l", "high": "h"},
+    }}));
+    let mut expected = Heatmap::new();
+    expected.add_row("a", vec![1.0, 2.0]);
+    expected.set_range(0.0..=3.0);
+    expected.set_scale([Color::Rgb(0, 0, 0), Color::Rgb(255, 0, 0)]);
+    expected.set_legend(Some(("l".into(), "h".into())));
+    assert_same(&mut view, &mut expected, "Heatmap");
+}
+
 /// Returns which keys the view uses, after it tries to take the focus.
 fn uses(view: &mut BoxedView, keys: [Key; 3]) -> [bool; 3] {
     view.layout(Vec2::new(5, 5));
@@ -682,16 +909,8 @@ fn panel_accepts_a_title() {
     ] {
         let config = json!({"DummyView": {"with": [{"panel": config}]}});
         let mut view = Context::new().build(&config).unwrap();
-        let size = Vec2::new(12, 3);
-        let mut buffer = PrintBuffer::new();
-        buffer.resize(size);
-        let buffer = std::cell::RefCell::new(buffer);
-        view.layout(size);
-        let theme = cursive_core::theme::load_default();
-        view.draw(&Printer::new(size, &theme, &buffer));
-
-        let buffer = buffer.borrow();
-        let bar: String = (0..size.x)
+        let buffer = draw(&mut view, Vec2::new(12, 3));
+        let bar: String = (0..12)
             .filter_map(|x| buffer.cell_text(Vec2::new(x, 0)))
             .collect();
         let bar = bar.trim_matches(|c: char| !c.is_alphanumeric());

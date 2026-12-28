@@ -1,7 +1,8 @@
-use proc_macro2::{Delimiter, Span, TokenStream, TokenTree};
+use proc_macro2::{Span, TokenStream};
 use quote::{quote, quote_spanned};
 use syn::ext::IdentExt;
 use syn::spanned::Spanned;
+use syn::visit::Visit;
 
 use std::collections::HashSet;
 
@@ -703,64 +704,103 @@ struct BlueprintAttributes {
     target: Target,
 }
 
-/// Adds the names of the variables that this code uses.
+/// Finds the names of the variables that an expression uses.
 ///
-/// This skips the names of functions, methods, macros, modules and members. The result can also have
-/// keywords and types, which do not matter: they are not the name of a field.
-fn find_variables(code: TokenStream, variables: &mut HashSet<String>) {
-    let tokens: Vec<_> = code.into_iter().collect();
-    let is_punct = |index: Option<usize>, expected: char| {
-        let token = index.and_then(|index| tokens.get(index));
-        matches!(token, Some(TokenTree::Punct(punct)) if punct.as_char() == expected)
-    };
-    let is_group = |index: usize| matches!(tokens.get(index), Some(TokenTree::Group(_)));
+/// This does not know about local variables (`let`), and only reads the macros whose arguments are
+/// expressions.
+#[derive(Default)]
+struct Variables {
+    names: HashSet<String>,
+}
 
-    for (i, token) in tokens.iter().enumerate() {
-        let (before, second_before) = (i.checked_sub(1), i.checked_sub(2));
-        match token {
-            TokenTree::Group(group) => {
-                let is_macro = is_punct(before, '!')
-                    && second_before
-                        .is_some_and(|index| matches!(tokens[index], TokenTree::Ident(_)));
-                if is_macro {
-                    find_format_arguments(group.stream(), variables);
-                }
-                find_variables(group.stream(), variables);
+impl Variables {
+    /// Adds the variables in a format string, such as `name` and `width` in `"{name:>width$}"`.
+    fn add_format_string(&mut self, format: &str) {
+        let is_name = |c: char| c.is_alphanumeric() || c == '_';
+        for argument in format.replace("{{", "").split('{').skip(1) {
+            let argument = argument.split('}').next().unwrap_or_default();
+            let (name, spec) = argument.split_once(':').unwrap_or((argument, ""));
+            self.names.insert(name.trim().to_string());
+
+            let mut parameters: Vec<_> = spec.split('$').collect();
+            // There is no `$` after the last part.
+            parameters.pop();
+            for parameter in parameters {
+                let name = parameter.rsplit(|c| !is_name(c)).next();
+                self.names.extend(name.map(str::to_string));
             }
-            TokenTree::Ident(ident) => {
-                // `value.name`, but not `start..name`
-                let is_member = is_punct(before, '.') && !is_punct(second_before, '.');
-                let is_in_path = is_punct(before, ':') && is_punct(second_before, ':');
-                // `name::function`, or `name: value`
-                let is_prefix = is_punct(Some(i + 1), ':');
-                let is_macro = is_punct(Some(i + 1), '!') && is_group(i + 2);
-                let is_function = matches!(
-                    tokens.get(i + 1),
-                    Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Parenthesis
-                );
-                if !(is_member || is_in_path || is_prefix || is_macro || is_function) {
-                    variables.insert(ident.unraw().to_string());
-                }
-            }
-            _ => (),
         }
     }
 }
 
-/// Adds the variables inside of the strings of a macro, such as `name` in `"{name:?}"`.
-fn find_format_arguments(arguments: TokenStream, variables: &mut HashSet<String>) {
-    for token in arguments {
-        let TokenTree::Literal(literal) = token else {
-            continue;
-        };
-        let Ok(text) = syn::parse2::<syn::LitStr>(TokenTree::from(literal).into()) else {
-            continue;
-        };
-        let text = text.value().replace("{{", "");
-        for argument in text.split('{').skip(1) {
-            let end = argument.find([':', '}']).unwrap_or(argument.len());
-            variables.insert(argument[..end].trim().to_string());
+impl<'ast> Visit<'ast> for Variables {
+    fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
+        if let Some(name) = expr.path.get_ident() {
+            self.names.insert(name.unraw().to_string());
         }
+    }
+
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        // `make(value)` calls a function, not a variable.
+        if !matches!(*call.func, syn::Expr::Path(_)) {
+            self.visit_expr(&call.func);
+        }
+        for arg in &call.args {
+            self.visit_expr(arg);
+        }
+    }
+
+    fn visit_expr_closure(&mut self, closure: &'ast syn::ExprClosure) {
+        let mut arguments = PatternNames::default();
+        for input in &closure.inputs {
+            arguments.visit_pat(input);
+        }
+        let mut body = Variables::default();
+        body.visit_expr(&closure.body);
+        self.names
+            .extend(body.names.difference(&arguments.names).cloned());
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        // Reads both `a, b` and `a; b`.
+        let tokens = &mac.tokens;
+        let Ok(arguments) = syn::parse2::<syn::Expr>(quote! { [#tokens] }) else {
+            return;
+        };
+        let syn::Expr::Array(arguments) = arguments else {
+            Variables::visit_expr(self, &arguments);
+            return;
+        };
+
+        let is_format = mac.path.segments.last().is_some_and(|segment| {
+            segment.ident == "format" || segment.ident == "format_args"
+        });
+        if is_format
+            && let Some(syn::Expr::Lit(literal)) = arguments.elems.first()
+            && let syn::Lit::Str(format) = &literal.lit
+        {
+            self.add_format_string(&format.value());
+        }
+        for argument in &arguments.elems {
+            match argument {
+                // `format!("{x}", x = value)`
+                syn::Expr::Assign(assign) => Variables::visit_expr(self, &assign.right),
+                argument => Variables::visit_expr(self, argument),
+            }
+        }
+    }
+}
+
+/// Finds the names that a pattern defines.
+#[derive(Default)]
+struct PatternNames {
+    names: HashSet<String>,
+}
+
+impl<'ast> Visit<'ast> for PatternNames {
+    fn visit_pat_ident(&mut self, pattern: &'ast syn::PatIdent) {
+        self.names.insert(pattern.ident.unraw().to_string());
+        syn::visit::visit_pat_ident(self, pattern);
     }
 }
 
@@ -814,8 +854,9 @@ impl syn::parse::Parse for BlueprintAttributes {
             None => (input.parse()?, Target::View),
         };
 
-        let mut base_parameters = HashSet::new();
-        find_variables(quote! { #base }, &mut base_parameters);
+        let mut variables = Variables::default();
+        variables.visit_expr(&base);
+        let base_parameters = variables.names;
 
         // Compute name and parameters from the expression.
         let mut name = base_default_name(&base);
@@ -1046,10 +1087,10 @@ fn register(
 
 #[cfg(test)]
 mod tests {
-    use super::{expand, find_variables};
+    use super::{Variables, expand};
     use crate::builder::testing::{Diagnostic, diagnostic, tokens};
     use proc_macro2::{Span, TokenStream, TokenTree};
-    use std::collections::HashSet;
+    use syn::visit::Visit;
 
     fn error(attrs: &str, item: &str) -> Diagnostic {
         diagnostic(expand(tokens(attrs), tokens(item)))
@@ -1089,16 +1130,22 @@ mod tests {
         for (code, expected) in [
             ("V::new(a, &b, [c], d.e, f.g(h))", "a b c d f h"),
             ("V::new(1..a).with(..b).c(d + e)", "a b d e"),
-            ("{ let a = b as u8; V { c: d, e }.f(!g) }", "V a as b d e g let u8"),
-            ("V::new((a, b[c]), if d { e } else { f })", "a b c d e else f if"),
-            ("V::new(format!(\"{a} {b:?} {{c}} {}\", d), \"{e}\")", " a b d"),
+            ("{ a as u8; V { b: c, d }.e(!f); }", "a c d f"),
+            ("V::new((a, b[c]), if d { e } else { f })", "a b c d e f"),
             ("make(a::B, c::d(r#type), e != f)", "e f type"),
+            // The arguments of a closure are not fields.
+            ("V::new(a).with(move |b, (c, _)| b.d = c + e)", "a e"),
+            ("V::new(vec![a; b], vec![c, d])", "a b c d"),
+            // Only a format string can contain names.
+            ("V::new(\"{a}\", vec![\"{b}\"], format!(\"\", \"{c}\"))", ""),
+            ("format!(\"{a} {b:?} {{c}} {d:>e$.f$}\", x = g)", "a b d e f g"),
         ] {
-            let mut variables = HashSet::new();
-            find_variables(tokens(code), &mut variables);
-            let mut variables: Vec<_> = variables.into_iter().collect();
-            variables.sort();
-            assert_eq!(variables.join(" "), expected, "{code}");
+            let expr = syn::parse_str(code).unwrap();
+            let mut variables = Variables::default();
+            variables.visit_expr(&expr);
+            let mut names: Vec<_> = variables.names.into_iter().collect();
+            names.sort();
+            assert_eq!(names.join(" "), expected, "{code}");
         }
     }
 

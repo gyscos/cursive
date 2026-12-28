@@ -100,6 +100,9 @@ pub fn callback_helpers(_attrs: TokenStream, item: TokenStream) -> TokenStream {
 /// * Try to resolve the associated value to a `StyledString`.
 /// * Call `set_content` on the base with the resulting `StyledString`.
 ///
+/// A field that the expression uses, such as `label` in `Button::new(label)`, does not call a setter.
+/// Do not give the name of another field to a local variable in the expression.
+///
 /// A struct with one unnamed field reads it from the entire config. The name of the field is then
 /// the name of the struct in lowercase: `struct Content(StyledString)` has the field `content`.
 ///
