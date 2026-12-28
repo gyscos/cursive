@@ -1,4 +1,4 @@
-use crate::view::{View, ViewWrapper};
+use crate::view::{AsName, View, ViewWrapper};
 use crate::views::{BoxedView, NamedView, ViewRef};
 
 /// Provides `call_on<V: View>` to views.
@@ -37,22 +37,24 @@ pub trait Finder {
         F: FnMut(&mut V);
 
     /// Convenient method to use `call_on` with a `view::Selector::Name`.
-    fn call_on_name<V, F, R>(&mut self, name: &str, callback: F) -> Option<R>
+    ///
+    /// The name can be a string, or a [`ViewName`](crate::view::ViewName).
+    fn call_on_name<V, F, R>(&mut self, name: impl AsName<V>, callback: F) -> Option<R>
     where
         V: View,
         F: FnOnce(&mut V) -> R,
     {
-        self.call_on(&Selector::Name(name), callback)
+        self.call_on(&Selector::Name(name.as_name()), callback)
     }
 
     /// Convenient method to find a view wrapped in an [`NamedView`].
     ///
     /// Returns `None` if no `NamedView<V>` has this name, or if a [`ViewRef`] to it is still alive.
-    fn find_name<V>(&mut self, name: &str) -> Option<ViewRef<V>>
+    fn find_name<V>(&mut self, name: impl AsName<V>) -> Option<ViewRef<V>>
     where
         V: View,
     {
-        self.call_on_name(name, NamedView::<V>::try_get_mut)
+        self.call_on_name(name.as_name(), NamedView::<V>::try_get_mut)
             .flatten()
     }
 }
