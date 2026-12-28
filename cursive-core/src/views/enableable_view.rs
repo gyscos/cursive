@@ -28,6 +28,10 @@ use crate::view::{View, ViewWrapper};
 ///         })),
 /// );
 /// ```
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`enableable`](crate::blueprints::wrappers::enableable)"
+)]
 pub struct EnableableView<V> {
     view: V,
     enabled: bool,

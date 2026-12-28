@@ -216,3 +216,53 @@ pub fn blueprint(attrs: TokenStream, item: TokenStream) -> TokenStream {
 pub fn derive_resolvable(item: TokenStream) -> TokenStream {
     builder::derive_resolvable(item.into()).into()
 }
+
+/// Writes the documentation of all blueprints in this crate.
+///
+/// Use it in a public module, once per crate:
+///
+/// ```rust,ignore
+/// /// How to use the views of this crate in a config.
+/// pub mod blueprints {
+///     cursive_core::document_blueprints!(crate::views);
+/// }
+/// ```
+///
+/// This adds the modules `views`, `wrappers` and `functions`, with one page for each name that a config
+/// can use. The arguments are the modules that export the views, for the links to these views. Without
+/// arguments, the pages have no links.
+///
+/// Without the `builder` feature of cursive, this does not do anything.
+///
+/// # Contents
+///
+/// The macro reads the source files of the crate. Blueprints can be in any file. It uses these doc
+/// comments:
+///
+/// * For a blueprint: the ones on the type with `#[blueprint]`, or else on its view. In
+///   `manual_blueprint!` and `fn_blueprint!`, write them before the name.
+/// * For a key: the ones on the field, or else on the setter.
+/// * For the values of a key: the ones on `impl Resolvable`, for a type of this crate. This is not
+///   necessary for a type with `#[derive(Resolvable)]`.
+///
+/// ```rust,ignore
+/// /// `left`, `center` or `right`.
+/// impl Resolvable for Side {
+///     // ...
+/// }
+///
+/// cursive_core::fn_blueprint!(
+///     /// Closes the current file.
+///     "Editor.close",
+///     |config, context| {
+///         // ...
+///     }
+/// );
+/// ```
+///
+/// The macro does not see a blueprint that another macro defines. If links appear in these doc
+/// comments, the pages only contain their text.
+#[proc_macro]
+pub fn document_blueprints(input: TokenStream) -> TokenStream {
+    builder::document_blueprints(input.into()).into()
+}

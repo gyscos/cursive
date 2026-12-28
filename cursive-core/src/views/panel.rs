@@ -9,6 +9,10 @@ use crate::utils::markup::StyledString;
 use crate::view::{View, ViewWrapper};
 
 /// Draws a border around a wrapped view.
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`Panel`](crate::blueprints::views::Panel)"
+)]
 #[derive(Debug)]
 pub struct Panel<V> {
     // Inner view
@@ -44,7 +48,7 @@ impl<V> Panel<V> {
         }
     }
 
-    /// Sets the title of the dialog.
+    /// Sets the title of the panel.
     ///
     /// If not empty, it will be visible at the top.
     #[must_use]
@@ -52,21 +56,21 @@ impl<V> Panel<V> {
         self.with(|s| s.set_title(label))
     }
 
-    /// Sets the title of the dialog.
+    /// Sets the title of the panel.
     pub fn set_title<S: Into<StyledString>>(&mut self, label: S) {
         self.title = label.into();
         self.invalidate();
     }
 
-    /// Sets the horizontal position of the title in the dialog.
-    /// The default position is `HAlign::Center`
+    /// Sets the horizontal position of the title in the panel.
+    /// The default position is `HAlign::Center`.
     #[must_use]
     pub fn title_position(self, align: HAlign) -> Self {
         self.with(|s| s.set_title_position(align))
     }
 
-    /// Sets the horizontal position of the title in the dialog.
-    /// The default position is `HAlign::Center`
+    /// Sets the horizontal position of the title in the panel.
+    /// The default position is `HAlign::Center`.
     pub fn set_title_position(&mut self, align: HAlign) {
         self.title_position = align;
     }

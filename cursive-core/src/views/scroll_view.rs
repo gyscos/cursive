@@ -12,6 +12,10 @@ type InnerScrollCallback<V> = dyn Fn(&mut ScrollView<V>, Rect) -> EventResult + 
 type ScrollCallback = dyn Fn(&mut Cursive, Rect) + Send + Sync;
 
 /// Wraps a view in a scrollable area.
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`ScrollView`](crate::blueprints::views::ScrollView)"
+)]
 pub struct ScrollView<V> {
     /// The wrapped view.
     inner: V,
@@ -508,6 +512,7 @@ struct ScrollAxes {
     y: bool,
 }
 
+/// `x`, `y`, `[x, y]` or `{x: true, y: true}`. Without a value, it only scrolls vertically.
 #[cfg(feature = "builder")]
 impl crate::builder::Resolvable for ScrollAxes {
     fn from_config(

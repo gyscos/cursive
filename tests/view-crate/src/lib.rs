@@ -10,6 +10,11 @@ use cursive_core::{
     views::{BoxedView, Button, LinearLayout, TextView},
 };
 
+/// The blueprints of this crate.
+pub mod blueprints {
+    cursive_core::document_blueprints!(crate);
+}
+
 /// Shows a view.
 pub struct Frame<T>(T);
 
@@ -70,10 +75,14 @@ cursive_core::manual_blueprint!(with framed_twice, |_config, _context| {
     Ok(|view| Frame::new(Frame::new(view)))
 });
 
-cursive_core::fn_blueprint!("ViewCrate.shout", |config, context| {
-    let text: String = context.resolve(config)?;
-    Ok(text.to_uppercase())
-});
+cursive_core::fn_blueprint!(
+    /// Changes a text to upper case.
+    "ViewCrate.shout",
+    |config, context| {
+        let text: String = context.resolve(config)?;
+        Ok(text.to_uppercase())
+    }
+);
 
 #[derive(Resolvable)]
 struct Line {
@@ -107,5 +116,16 @@ mod tests {
                 panic!("{config}: {error}");
             }
         }
+    }
+
+    #[test]
+    fn each_blueprint_has_a_page() {
+        // This only has to compile.
+        #[allow(unused_imports)]
+        use crate::blueprints::{
+            functions::ViewCrate_shout,
+            views::{Action, Frame, Lines, Notice, Title},
+            wrappers::{frame, framed_twice},
+        };
     }
 }

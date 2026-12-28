@@ -147,6 +147,10 @@ impl<T: 'static + Hash + Eq> MultiChoiceGroup<T> {
 ///
 /// let checkbox = Checkbox::new().checked().with_name("check");
 /// ```
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`Checkbox`](crate::blueprints::views::Checkbox)"
+)]
 pub struct Checkbox {
     checked: bool,
     enabled: bool,

@@ -42,14 +42,14 @@ fn is_option(path: &syn::Path) -> Option<&syn::Type> {
     is_single_generic(path, "Option")
 }
 
-fn is_option_type(ty: &syn::Type) -> Option<&syn::Type> {
+pub(super) fn is_option_type(ty: &syn::Type) -> Option<&syn::Type> {
     match ty {
         syn::Type::Path(syn::TypePath { path, .. }) => is_option(path),
         _ => None,
     }
 }
 
-fn looks_inferred(ty: &syn::Type) -> bool {
+pub(super) fn looks_inferred(ty: &syn::Type) -> bool {
     match ty {
         syn::Type::Infer(_) => true,
         syn::Type::Path(syn::TypePath { path, .. }) => {
@@ -64,7 +64,7 @@ fn looks_inferred(ty: &syn::Type) -> bool {
 }
 
 /// What a blueprint makes.
-enum Target {
+pub(super) enum Target {
     View,
     /// A function that wraps a view, for the `with` list of a config.
     Wrapper {
@@ -171,22 +171,22 @@ struct VariableSpecs {
     with: Option<syn::Ident>,
 }
 
-struct Variable {
+pub(super) struct Variable {
     // How to load the variable from a config.
-    loader: Loader,
+    pub(super) loader: Loader,
 
     // How to call the variable between loading and consuming.
     // Mostly irrelevant, except for constructor.
     ident: syn::Ident,
 
     // How to consume the data (set some fields?)
-    consumer: Consumer,
+    pub(super) consumer: Consumer,
 
     // Message to show when the setter returns an error.
     on_err: Option<syn::LitStr>,
 
     // In a wrapper, this variable is the wrapped view, and is not loaded.
-    is_wrapped: bool,
+    pub(super) is_wrapped: bool,
 }
 
 pub(super) struct Loader {
@@ -311,7 +311,7 @@ impl VariableSpecs {
 }
 
 /// Returns an identifier for a variable. It is always raw, because the name can be a keyword.
-fn local_ident(name: &str, span: Span) -> syn::Ident {
+pub(super) fn local_ident(name: &str, span: Span) -> syn::Ident {
     match name {
         // These cannot be raw identifiers.
         "self" | "super" | "crate" => syn::Ident::new(&format!("{name}_"), span),
@@ -356,7 +356,7 @@ impl Variable {
         quote_spanned! {span=> .map_err(|_| #error)? }
     }
 
-    fn parse(
+    pub(super) fn parse(
         field: &syn::Field,
         struct_name: &syn::Ident,
         attributes: &BlueprintAttributes,
@@ -453,7 +453,7 @@ impl Variable {
     }
 }
 
-enum Setter {
+pub(super) enum Setter {
     /// A method call, implicitly applied to the target object.
     Call(syn::ExprCall),
     /// An ident, the name of the method to call, with a single arg.
@@ -506,7 +506,7 @@ impl Setter {
 /// Defines how to consume/use a variable.
 ///
 /// For example: just include it in the constructor, or run a method on the item, ...
-enum Consumer {
+pub(super) enum Consumer {
     // Not individually consumed.
     //
     // Most likely, the value is used in the constructor, no need to set it here.
@@ -694,19 +694,19 @@ fn parse_struct(
 }
 
 // Direct parsing (with minimal processing) of the attributes from a blueprint.
-struct BlueprintAttributes {
+pub(super) struct BlueprintAttributes {
     // Base expression to build. Ex: `TextView::new()`.
     // Might rely on variables in base_parameters.
-    base: syn::Expr,
+    pub(super) base: syn::Expr,
 
     // Set of parameter names we need for the constructor.
     // These might not need to be set separately.
     base_parameters: HashSet<String>,
 
     // Name for the blueprint.
-    name: syn::Ident,
+    pub(super) name: syn::Ident,
 
-    target: Target,
+    pub(super) target: Target,
 }
 
 /// Finds the names of the variables that an expression uses.
@@ -936,7 +936,7 @@ fn parse_wrapper(input: syn::parse::ParseStream<'_>) -> syn::Result<(syn::Expr, 
 /// Returns the name of the wrapped view when the user does not give one.
 ///
 /// It must not be the name of a field.
-fn wrapped_view(span: Span) -> syn::PatIdent {
+pub(super) fn wrapped_view(span: Span) -> syn::PatIdent {
     syn::PatIdent {
         attrs: Vec::new(),
         by_ref: None,
@@ -947,7 +947,7 @@ fn wrapped_view(span: Span) -> syn::PatIdent {
 }
 
 /// Returns the name in the `with = "name"` of a field, if any.
-fn field_wrapper(fields: &syn::Fields) -> syn::Result<Option<syn::Ident>> {
+pub(super) fn field_wrapper(fields: &syn::Fields) -> syn::Result<Option<syn::Ident>> {
     let mut wrapper = None;
     for field in fields {
         if let Some(name) = VariableSpecs::parse(field)?.with

@@ -7,6 +7,10 @@ use crate::view::{View, ViewWrapper};
 /// This is mostly used as layer in the [`StackView`].
 ///
 /// [`StackView`]: crate::views::StackView
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`Layer`](crate::blueprints::views::Layer)"
+)]
 #[derive(Debug)]
 pub struct Layer<T> {
     view: T,
@@ -16,7 +20,7 @@ pub struct Layer<T> {
 new_default!(Layer<T: Default>);
 
 impl<T> Layer<T> {
-    /// Wraps the given view.
+    /// Wraps the given view, and fills its background.
     pub fn new(view: T) -> Self {
         Self::with_color(view, ColorStyle::view())
     }

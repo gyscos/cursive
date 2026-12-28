@@ -3,6 +3,10 @@ use crate::view::View;
 use crate::view::ViewWrapper;
 
 /// Wrapper around a view that remembers its size.
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`LastSizeView`](crate::blueprints::views::LastSizeView)"
+)]
 pub struct LastSizeView<T> {
     /// Wrapped view.
     pub view: T,
@@ -13,7 +17,7 @@ pub struct LastSizeView<T> {
 new_default!(LastSizeView<V: Default>);
 
 impl<T> LastSizeView<T> {
-    /// Wraps the given view.
+    /// Wraps the given view, and remembers its size.
     pub fn new(view: T) -> Self {
         LastSizeView {
             view,

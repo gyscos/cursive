@@ -425,18 +425,21 @@ fn resolve_custom_key<F: Resolvable + 'static>(
     }
 }
 
+/// `simple`, `rounded`, `outset` or `none`.
 impl Resolvable for crate::style::BorderStyle {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
         resolve_from_str(config, context, |_| "Expected valid border style")
     }
 }
 
+/// `unicode` or `ascii`.
 impl Resolvable for crate::style::GlyphSet {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
         resolve_from_str(config, context, |_| "Expected valid glyph set")
     }
 }
 
+/// `top`, `bottom`, `left` or `right`.
 impl Resolvable for crate::views::TabPlacement {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
         resolve_from_str(
@@ -447,6 +450,7 @@ impl Resolvable for crate::views::TabPlacement {
     }
 }
 
+/// `solid`, `line` or `block`.
 impl Resolvable for crate::views::BarStyle {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
         resolve_from_str(
@@ -457,6 +461,7 @@ impl Resolvable for crate::views::BarStyle {
     }
 }
 
+/// `inside`, `right` or `hidden`.
 impl Resolvable for crate::views::LabelPosition {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
         resolve_from_str(
@@ -564,6 +569,7 @@ impl Resolvable for crate::style::Style {
     }
 }
 
+/// an object with the optional keys `shadow`, `borders`, `glyphs`, `palette` and `styles`.
 impl Resolvable for crate::theme::Theme {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
         // The config of a view can be a theme, and also have wrappers.
@@ -821,6 +827,12 @@ impl Resolvable for crate::style::Rgb<u8> {
     }
 }
 
+/// an object with one of these keys:
+/// * `radial`: `{center, gradient}`
+/// * `angled`: `{angle_deg, gradient}` or `{angle_rad, gradient}`
+/// * `bilinear`: `{top_left, top_right, bottom_left, bottom_right}`, with a color for each corner
+///
+/// A `gradient` is a list of colors, `{start: "#000000", end: "#ffffff"}`, `rainbow` or `black_to_white`.
 impl Resolvable for crate::style::gradient::Dynterpolator {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error>
     where
@@ -1158,6 +1170,7 @@ impl Resolvable for crate::style::PaletteColor {
     }
 }
 
+/// a list of numbers.
 impl Resolvable for crate::views::Series {
     fn from_config(config: &Config, _context: &Context) -> Result<Self, Error> {
         // To share a series with the application, store it in a variable instead.
@@ -1176,6 +1189,7 @@ impl Resolvable for crate::views::Series {
     }
 }
 
+/// an object with the points in `line` or `area`, and the optional keys `fill` and `label`.
 impl Resolvable for crate::views::Plot {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
         use crate::views::{Plot, Series};
@@ -1211,6 +1225,8 @@ impl Resolvable for crate::views::Plot {
     }
 }
 
+/// `auto`, `[min, max]`, or an object with the optional keys `min`, `max`, `include`, `cover`, `step`
+/// and `margin`.
 impl Resolvable for crate::views::ValueRange {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
         use crate::views::ValueRange;
@@ -1261,6 +1277,9 @@ impl Resolvable for crate::views::ValueRange {
     }
 }
 
+/// a color, or an object with one of these keys:
+/// * `vertical`, `horizontal` or `by_value`: a list of colors
+/// * `steps`: a list of `[value, color]`
 impl Resolvable for crate::style::chart::Fill {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
         use crate::style::ColorType;
@@ -1322,6 +1341,7 @@ impl Resolvable for crate::style::chart::Fill {
     }
 }
 
+/// a color such as `red`, `light blue` or `"#12ab00"`, or a name from the palette, such as `highlight`.
 impl Resolvable for crate::style::ColorType {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
         let color_error = match context.resolve(config) {
@@ -1364,6 +1384,7 @@ impl Resolvable for crate::style::ColorType {
     }
 }
 
+/// a color for the text, or `{front: white, back: blue}`.
 impl Resolvable for crate::style::ColorStyle {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
         try_all(
@@ -1388,6 +1409,7 @@ impl Resolvable for crate::style::ColorStyle {
     }
 }
 
+/// `keep_row`, `stick_to_top` or `stick_to_bottom`.
 impl Resolvable for crate::view::ScrollStrategy {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error>
     where
@@ -1425,6 +1447,7 @@ impl Resolvable for crate::view::Offset {
     }
 }
 
+/// `free`, `full`, `{fixed: 10}`, `{at_most: 10}` or `{at_least: 10}`.
 impl Resolvable for crate::view::SizeConstraint {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error>
     where
@@ -1787,6 +1810,7 @@ impl Resolvable for crate::Rect {
     }
 }
 
+/// `horizontal` or `vertical`.
 impl Resolvable for crate::direction::Orientation {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
         resolve_from_str(config, context, |_| "Expected horizontal or vertical")
@@ -1814,6 +1838,7 @@ impl Resolvable for crate::direction::Absolute {
     }
 }
 
+/// a number for all sides, or an object with some of `left`, `right`, `top` and `bottom`.
 impl Resolvable for crate::view::Margins {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
         Ok(match config {
@@ -1855,6 +1880,7 @@ impl Resolvable for crate::align::VAlign {
     }
 }
 
+/// `left`, `center` or `right`.
 impl Resolvable for crate::align::HAlign {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
         resolve_from_str(config, context, |_| "Expected left, center or right")

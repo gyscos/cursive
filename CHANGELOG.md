@@ -28,6 +28,8 @@
   the field for the wrapped view, or `#[blueprint(with = "name", Wrapper::new)]` for only a wrapper.
 - An optional field of a blueprint can be an argument of the constructor, for all types.
 - Add `#[derive(Resolvable)]`, for a struct that is a field of a blueprint, such as the items of a list.
+- The docs have a page for each view, wrapper and function that a config can use, in the module
+  `blueprints`. Use `document_blueprints!` to add the same module to another crate.
 - `SelectView` accepts `on_submit` in a config. Store the callback with `SelectView::on_submit_cb`.
 - `title` is optional in the config of a `Dialog`, and can be a variable with a `StyledString`.
 - `padding` accepts only some sides in a config, such as `{left: 1}`. The other sides are 0, and an

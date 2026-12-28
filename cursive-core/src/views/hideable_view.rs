@@ -12,6 +12,10 @@ use crate::view::{Selector, View, ViewWrapper};
 /// receives [`Event::FocusLost`].
 ///
 /// It can be made visible again with `HideableView::unhide()`.
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`HideableView`](crate::blueprints::views::HideableView)"
+)]
 pub struct HideableView<V> {
     view: V,
     visible: bool,

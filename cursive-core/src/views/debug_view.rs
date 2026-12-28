@@ -7,6 +7,10 @@ use crate::view::View;
 use unicode_width::UnicodeWidthStr;
 
 /// View used for debugging, showing logs.
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`DebugView`](crate::blueprints::views::DebugView)"
+)]
 pub struct DebugView {
     // TODO: wrap log lines if needed, and save the line splits here.
 }

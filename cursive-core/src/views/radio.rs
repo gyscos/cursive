@@ -166,6 +166,10 @@ impl RadioButton<String> {
 ///
 /// `RadioButton`s are not created directly, but through
 /// [`RadioGroup::button`].
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`RadioButton`](crate::blueprints::views::RadioButton)"
+)]
 pub struct RadioButton<T> {
     state: Arc<Mutex<SharedState<T>>>,
     id: usize,
@@ -299,6 +303,7 @@ impl<T: 'static + Send + Sync> View for RadioButton<T> {
     }
 }
 
+/// the name of the group.
 impl Resolvable for RadioGroup<String> {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
         let name: String = context.resolve(config)?;

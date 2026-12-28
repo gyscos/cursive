@@ -23,6 +23,10 @@ use crate::view::{SizeConstraint, View, ViewWrapper};
 /// ```
 ///
 /// See also [`Resizable`](crate::view::Resizable) for an easy way to wrap any view.
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`ResizedView`](crate::blueprints::views::ResizedView)"
+)]
 pub struct ResizedView<T> {
     /// Constraint on each axis
     size: XY<SizeConstraint>,

@@ -56,6 +56,10 @@ const LEGEND_MIN_RUN: usize = 4;
 /// cpu1.push(0.9);
 /// assert_eq!(heatmap.len(), 2);
 /// ```
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`Heatmap`](crate::blueprints::views::Heatmap)"
+)]
 pub struct Heatmap {
     rows: Vec<(String, Series)>,
     range: ValueRange,

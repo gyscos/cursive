@@ -63,6 +63,12 @@
 //! Other keys do not use variables, and `$$` has no special meaning there. The labels in the `buttons`
 //! of a `Dialog` are such keys.
 //!
+//! ## Documentation
+//!
+//! The `blueprints` module lists all views, wrappers and functions of this crate,
+//! with their keys. Use [`document_blueprints!`](crate::document_blueprints) to write the same pages for
+//! the blueprints of another crate.
+//!
 //! ## Resolving things
 //!
 //! Blueprints will need to parse various types from the config to build their views - strings,
@@ -1447,9 +1453,9 @@ inventory::collect!(WrapperBlueprint);
 #[macro_export]
 /// Define a blueprint to build this view from a config file.
 macro_rules! manual_blueprint {
-    ($name:ident from $config_builder:expr) => {};
-    (with $name:ident, $builder:expr) => {};
-    ($name:ident, $builder:expr) => {};
+    ($(#[$docs:meta])* $name:ident from $config_builder:expr) => {};
+    ($(#[$docs:meta])* with $name:ident, $builder:expr) => {};
+    ($(#[$docs:meta])* $name:ident, $builder:expr) => {};
 }
 
 #[cfg(feature = "builder")]
@@ -1469,9 +1475,11 @@ macro_rules! manual_blueprint {
 ///   config using [`Context::build_template`].
 /// * `manual_blueprint`(with Identifier, |config, context| Ok(|view| wrap_the_view(view, ...)))`
 ///   This register a "with" blueprint under `Identifier`, which will prepare a view wrapper.
+///
+/// Doc comments before the name are for [`document_blueprints!`](crate::document_blueprints).
 macro_rules! manual_blueprint {
     // Remember to keep the inactive version above in sync
-    ($name:ident from $config_builder:expr) => {
+    ($(#[$docs:meta])* $name:ident from $config_builder:expr) => {
         $crate::submit! {
             $crate::builder::Blueprint {
                 name: stringify!($name),
@@ -1482,7 +1490,7 @@ macro_rules! manual_blueprint {
             }
         }
     };
-    (with $name:ident, $builder:expr) => {
+    ($(#[$docs:meta])* with $name:ident, $builder:expr) => {
         $crate::submit! {
             $crate::builder::WrapperBlueprint {
                 name: stringify!($name),
@@ -1498,7 +1506,7 @@ macro_rules! manual_blueprint {
             }
         }
     };
-    ($name:ident, $builder:expr) => {
+    ($(#[$docs:meta])* $name:ident, $builder:expr) => {
         $crate::submit! {
             $crate::builder::Blueprint {
                 name: stringify!($name),
@@ -1515,14 +1523,32 @@ macro_rules! manual_blueprint {
 #[macro_export]
 /// Define a macro for a variable builder.
 macro_rules! fn_blueprint {
+    ($(#[$docs:meta])+ $name:literal, $builder:expr) => {};
     ($name: expr, $builder:expr) => {};
 }
 
 #[cfg(feature = "builder")]
 #[macro_export]
 /// Define a macro for a variable builder.
+///
+/// Doc comments before the name are for [`document_blueprints!`](crate::document_blueprints):
+///
+/// ```rust
+/// cursive_core::fn_blueprint!(
+///     /// Changes a text to upper case.
+///     "shout",
+///     |config, context| {
+///         let text: String = context.resolve(config)?;
+///         Ok(text.to_uppercase())
+///     }
+/// );
+/// # fn main() {}
+/// ```
 macro_rules! fn_blueprint {
     // Remember to keep the inactive version above in sync
+    ($(#[$docs:meta])+ $name:literal, $builder:expr) => {
+        $crate::fn_blueprint!($name, $builder);
+    };
     ($name: expr, $builder:expr) => {
         $crate::submit! {
             $crate::builder::CallbackBlueprint {
@@ -1536,7 +1562,7 @@ macro_rules! fn_blueprint {
     };
 }
 
-// Simple blueprint allowing to use variables as views, and attach a `with` clause.
+/// Shows another view, such as a variable. This adds a `with` list to a view that is a variable.
 #[crate::blueprint(view, name = "View")]
 struct ViewBlueprint {
     view: BoxedView,
@@ -1547,27 +1573,45 @@ struct ViewBlueprint {
 // (String mostly, maybe integers)
 // Probably needs regex crate to parse the template.
 
-fn_blueprint!("concat", |config, context| {
-    let values = config
-        .as_array()
-        .ok_or_else(|| Error::invalid_config("Expected array", config))?;
+fn_blueprint!(
+    /// Joins a list of texts into one text.
+    ///
+    /// ```yaml
+    /// TextView:
+    ///   $concat: ["Hello ", $name]
+    /// ```
+    "concat",
+    |config, context| {
+        let values = config
+            .as_array()
+            .ok_or_else(|| Error::invalid_config("Expected array", config))?;
 
-    values
-        .iter()
-        .enumerate()
-        .map(|(i, value)| {
-            context
-                .resolve::<String>(value)
-                .map_err(|error| error.in_item(i))
-        })
-        .collect::<Result<String, _>>()
-});
+        values
+            .iter()
+            .enumerate()
+            .map(|(i, value)| {
+                context
+                    .resolve::<String>(value)
+                    .map_err(|error| error.in_item(i))
+            })
+            .collect::<Result<String, _>>()
+    }
+);
 
-fn_blueprint!("cursup", |config, context| {
-    let text: String = context.resolve(config)?;
+fn_blueprint!(
+    /// Reads a text with styles, in the [cursup](crate::utils::markup::cursup) format.
+    ///
+    /// ```yaml
+    /// TextView:
+    ///   $cursup: "Press /bold{Enter}"
+    /// ```
+    "cursup",
+    |config, context| {
+        let text: String = context.resolve(config)?;
 
-    Ok(crate::utils::markup::cursup::parse(text))
-});
+        Ok(crate::utils::markup::cursup::parse(text))
+    }
+);
 
 #[cfg(feature = "builder")]
 #[cfg(test)]

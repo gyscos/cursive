@@ -1104,10 +1104,21 @@ impl Cursive {
 }
 
 // Callback blueprint
-crate::fn_blueprint!("Cursive.quit", |_config, _context| {
-    let cb: std::sync::Arc<dyn Fn(&mut Cursive) + Send + Sync> = std::sync::Arc::new(|s| s.quit());
-    Ok(cb)
-});
+crate::fn_blueprint!(
+    /// A callback that quits the application.
+    ///
+    /// ```yaml
+    /// Button:
+    ///   label: Quit
+    ///   callback: $Cursive.quit
+    /// ```
+    "Cursive.quit",
+    |_config, _context| {
+        let cb: std::sync::Arc<dyn Fn(&mut Cursive) + Send + Sync> =
+            std::sync::Arc::new(|s| s.quit());
+        Ok(cb)
+    }
+);
 
 #[cfg(test)]
 mod test_play_events {

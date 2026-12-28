@@ -53,7 +53,7 @@ pub mod reexports {
 
 #[doc(hidden)]
 pub use cursive_macros::__cursup;
-pub use cursive_macros::{blueprint, callback_helpers};
+pub use cursive_macros::{blueprint, callback_helpers, document_blueprints};
 
 #[macro_use]
 pub mod utils;
@@ -78,6 +78,8 @@ pub use inventory::submit;
 
 #[macro_use]
 pub mod builder;
+#[cfg(feature = "builder")]
+pub mod blueprints;
 
 pub mod buffer;
 mod cursive_root;

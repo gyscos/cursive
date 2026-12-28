@@ -19,6 +19,10 @@ use crate::view::{Margins, View, ViewWrapper};
 /// // lrtb = Left, Right, Top, Bottom
 /// let view = PaddedView::lrtb(2, 2, 0, 0, TextView::new("Padded text"));
 /// ```
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`PaddedView`](crate::blueprints::views::PaddedView)"
+)]
 pub struct PaddedView<V> {
     view: V,
     margins: Margins,

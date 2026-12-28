@@ -26,6 +26,10 @@ use std::ops::Deref;
 ///
 /// [`Cursive`](crate::Cursive) runs the callbacks of these focus changes after the draw. In a
 /// `StackView` that is inside of another view, they wait for the next event that it uses.
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`StackView`](crate::blueprints::views::StackView)"
+)]
 pub struct StackView {
     // Store layers from back to front.
     layers: Vec<Child>,
@@ -1039,6 +1043,7 @@ impl StackView {
     }
 }
 
+/// `fullscreen`, or the same values as for `position`.
 #[cfg(feature = "builder")]
 impl crate::builder::Resolvable for Placement {
     fn from_config(
@@ -1052,6 +1057,11 @@ impl crate::builder::Resolvable for Placement {
     }
 }
 
+/// an object with these keys:
+/// * `child` (**required**): a view.
+/// * `modal` (optional): `true` or `false`. The default is `true`.
+/// * `placement` (**required**): `fullscreen`, or a position.
+/// * `position` (**required**): `[x, y]`, where each is `center`, `{absolute: 3}` or `{parent: 3}`.
 #[cfg(feature = "builder")]
 impl crate::builder::Resolvable for Child {
     fn from_config(

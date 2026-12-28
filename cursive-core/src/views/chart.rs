@@ -186,6 +186,10 @@ type LabelFormatter = Arc<dyn Fn(f64) -> String + Send + Sync>;
 /// errors.push(7.0);
 /// # let _ = chart;
 /// ```
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`Chart`](crate::blueprints::views::Chart)"
+)]
 pub struct Chart {
     plots: Vec<Plot>,
     range: ValueRange,

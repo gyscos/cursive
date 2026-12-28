@@ -57,6 +57,10 @@ use unicode_width::UnicodeWidthStr;
 ///     (0.8, BaseColor::Red.dark()),
 /// ]));
 /// ```
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`ProgressBar`](crate::blueprints::views::ProgressBar)"
+)]
 pub struct ProgressBar {
     min: usize,
     max: usize,

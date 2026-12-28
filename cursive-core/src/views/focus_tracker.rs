@@ -6,6 +6,10 @@ use crate::{
 };
 
 /// Detects focus events for a view.
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`FocusTracker`](crate::blueprints::views::FocusTracker)"
+)]
 pub struct FocusTracker<T> {
     view: T,
     on_focus_lost: Box<dyn FnMut(&mut T) -> EventResult + Send + Sync>,

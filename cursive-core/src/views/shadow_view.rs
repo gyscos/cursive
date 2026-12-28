@@ -8,6 +8,10 @@ use crate::view::{View, ViewWrapper};
 /// Wrapper view that adds a shadow.
 ///
 /// It reserves a 1 pixel border on each side.
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`ShadowView`](crate::blueprints::views::ShadowView)"
+)]
 pub struct ShadowView<T> {
     view: T,
     top_padding: bool,
@@ -18,7 +22,7 @@ pub struct ShadowView<T> {
 new_default!(ShadowView<T: Default>);
 
 impl<T> ShadowView<T> {
-    /// Wraps the given view.
+    /// Wraps the given view, and adds a shadow.
     pub fn new(view: T) -> Self {
         ShadowView {
             view,
