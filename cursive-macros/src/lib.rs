@@ -1,6 +1,14 @@
 use proc_macro::TokenStream;
 
 mod builder;
+mod cursup;
+
+/// Implements `cursive_core::cursup!`, which adds the path of `cursive_core` to the input.
+#[doc(hidden)]
+#[proc_macro]
+pub fn __cursup(input: TokenStream) -> TokenStream {
+    cursup::cursup(input.into()).into()
+}
 
 /// Generate two helper functions to help working with cursive blueprints.
 ///

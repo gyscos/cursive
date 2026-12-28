@@ -38,6 +38,10 @@
   a blank line, the output no longer starts or ends with blank lines, and lines in a paragraph are
   joined like in Markdown. Fix a panic on some indented HTML and code blocks. Add a `markdown`
   example.
+- Add the `cursup!` macro, to create a `StyledString` with styles and values, such as
+  `cursup!("/bold{{name}}: /red{{errors} errors}")`. It checks the markup at compile time, and never
+  parses the values as markup.
+- Colors accept `light_red` and `dark_red`, so cursup markup can use light colors.
 - Add `IndexedCow::try_from_str`.
 - Fix Esc not closing an empty `MenuPopup`, such as the popup of an empty menubar subtree.
 - `MenuPopup` skips disabled items and delimiters when opening and navigating. Right no longer
@@ -54,6 +58,8 @@
 - Support tuple structs in `wrap_impl!`.
 - `Cursive::cb_sink` now returns a `CbSink` instead of a reference to one.
 - Fix `ProgressBar` to inherit the background color instead of hard-coding it.
+- Fix the style `italic` in cursup markup, configs and themes: it was read as a hexadecimal color. A
+  hexadecimal color with other characters, such as `#12345z`, is now an error.
 - Fix a panic when parsing some non-ASCII strings as a color, for example in a theme.
 - Replace the generic `From<S>` impl for `BorderStyle` with `FromStr`.
 - Bump MSRV requirements: all crates need Rust 1.88. The latest versions of `parking_lot` and `enum-map`
