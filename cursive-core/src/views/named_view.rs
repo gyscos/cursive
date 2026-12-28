@@ -1,7 +1,7 @@
 use crate::{
     direction::Direction,
     event::{AnyCb, EventResult},
-    view::{Selector, View, ViewNotFound, ViewWrapper},
+    view::{IntoName, Selector, View, ViewNotFound, ViewWrapper},
 };
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -40,10 +40,10 @@ impl<V> std::ops::DerefMut for ViewRef<V> {
 
 impl<V> NamedView<V> {
     /// Wraps `view` in a new `NamedView`.
-    pub fn new<S: Into<String>>(name: S, view: V) -> Self {
+    pub fn new<S: IntoName<V>>(name: S, view: V) -> Self {
         NamedView {
             view: Arc::new(Mutex::new(view)),
-            name: name.into(),
+            name: name.into_name(),
         }
     }
 
@@ -74,8 +74,8 @@ impl<V> NamedView<V> {
     }
 
     /// Changes the name attached to this view.
-    pub fn set_name<S: Into<String>>(&mut self, name: S) {
-        self.name = name.into();
+    pub fn set_name<S: IntoName<V>>(&mut self, name: S) {
+        self.name = name.into_name();
     }
 }
 

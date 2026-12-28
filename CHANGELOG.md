@@ -65,6 +65,11 @@
   stops form controls such as `Checkbox` and `EditView` from taking focus and
   swallowing the scroll. A wheel over the menubar row no longer selects the menubar,
   and a wheel over an empty part of a layout no longer reaches its focused child.
+- Add `view::ViewName`, a name that knows the type of its view. `with_name`, `call_on_name`,
+  `call_on_all_named` and `find_name` accept it, and still accept strings. Two kinds of names now need
+  `.as_str()` or `&*name` in the last three functions: a reference to a type that is not
+  `AsRef<str>`, such as `&LazyLock<String>`, and a conversion that needs the type, such as
+  `name.as_ref()`.
 - Add `MouseEvent::is_wheel`.
 - Add `TextArea::set_style` and `TextArea::style` to customize the text style.
 - Support tuple structs in `wrap_impl!`.

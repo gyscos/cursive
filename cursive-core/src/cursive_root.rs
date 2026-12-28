@@ -617,6 +617,8 @@ impl Cursive {
     ///
     /// Convenient method to use `call_on` with a [`view::Selector::Name`].
     ///
+    /// The name can be a string, or a [`view::ViewName`].
+    ///
     /// # Examples
     ///
     /// ```rust
@@ -632,21 +634,22 @@ impl Cursive {
     ///     });
     /// });
     /// ```
-    pub fn call_on_name<V, F, R>(&mut self, name: &str, callback: F) -> Option<R>
+    pub fn call_on_name<V, F, R>(&mut self, name: impl view::AsName<V>, callback: F) -> Option<R>
     where
         V: View,
         F: FnOnce(&mut V) -> R,
     {
-        self.call_on(&view::Selector::Name(name), callback)
+        self.call_on(&view::Selector::Name(name.as_name()), callback)
     }
 
     /// Call the given closure on all views with the given name and the correct type.
-    pub fn call_on_all_named<V, F>(&mut self, name: &str, callback: F)
+    pub fn call_on_all_named<V, F>(&mut self, name: impl view::AsName<V>, callback: F)
     where
         V: View,
         F: FnMut(&mut V),
     {
-        self.root.call_on_all(&view::Selector::Name(name), callback);
+        self.root
+            .call_on_all(&view::Selector::Name(name.as_name()), callback);
     }
 
     /// Convenient method to find a view wrapped in [`NamedView`].
@@ -718,11 +721,11 @@ impl Cursive {
     ///
     /// [`NamedView`]: views::NamedView
     /// [`ViewRef`]: views::ViewRef
-    pub fn find_name<V>(&mut self, id: &str) -> Option<views::ViewRef<V>>
+    pub fn find_name<V>(&mut self, id: impl view::AsName<V>) -> Option<views::ViewRef<V>>
     where
         V: View,
     {
-        self.call_on_name(id, views::NamedView::<V>::try_get_mut)
+        self.call_on_name(id.as_name(), views::NamedView::<V>::try_get_mut)
             .flatten()
     }
 
