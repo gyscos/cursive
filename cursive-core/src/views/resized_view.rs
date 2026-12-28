@@ -361,15 +361,18 @@ struct Blueprint {
     height: Option<SizeConstraint>,
 }
 
-crate::manual_blueprint!(with full_screen, |_config, _context| {
+crate::manual_blueprint!(with full_screen, |config, _context| {
+    crate::builder::check_keys(config, &[])?;
     Ok(crate::views::ResizedView::with_full_screen)
 });
 
-crate::manual_blueprint!(with full_width, |_config, _context| {
+crate::manual_blueprint!(with full_width, |config, _context| {
+    crate::builder::check_keys(config, &[])?;
     Ok(crate::views::ResizedView::with_full_width)
 });
 
-crate::manual_blueprint!(with full_height, |_config, _context| {
+crate::manual_blueprint!(with full_height, |config, _context| {
+    crate::builder::check_keys(config, &[])?;
     Ok(crate::views::ResizedView::with_full_height)
 });
 

@@ -421,50 +421,20 @@ impl Error {
         }
     }
 
-    /// Tells if a field is missing, and nothing else is wrong.
-    fn is_missing_field(&self) -> bool {
+    fn relevance(&self) -> Relevance {
         match self.relevant() {
-            Error::FieldFailed { error, .. } => matches!(**error, Error::MissingValue),
-            Error::AllVariantsFailed { config, errors } => {
-                Self::likely_variant(config, errors).is_some_and(Self::is_missing_field)
+            Error::FieldFailed { error, .. } if matches!(**error, Error::MissingValue) => {
+                Relevance::MissingField
             }
-            _ => false,
-        }
-    }
-
-    /// Returns the error of the variant that the user most likely wants.
-    ///
-    /// This is the only one that failed inside of the config. A missing field is weaker: it can also
-    /// mean that the config is for another variant.
-    fn likely_variant<'a>(config: &Config, errors: &'a [Error]) -> Option<&'a Error> {
-        if !config.is_object() && !config.is_array() {
-            return None;
-        }
-        let specific = || errors.iter().filter(|error| error.is_specific());
-        let mut candidates: Vec<_> = specific()
-            .filter(|error| !error.is_missing_field())
-            .collect();
-        if candidates.is_empty() {
-            candidates.extend(specific());
-        }
-        match candidates[..] {
-            [error] => Some(error),
-            _ => None,
-        }
-    }
-
-    /// Tells if this error is about one part of the config, rather than all of it.
-    fn is_specific(&self) -> bool {
-        match self.relevant() {
             Error::FieldFailed { .. } | Error::ItemFailed { .. } | Error::BlueprintFailed(..) => {
-                true
+                Relevance::Specific
             }
             // `{$foo: ...}` is a variable, not an object with an unknown key.
-            Error::UnknownKey { key, .. } => !key.starts_with('$'),
+            Error::UnknownKey { key, .. } if !key.starts_with('$') => Relevance::Specific,
             Error::AllVariantsFailed { config, errors } => {
-                Self::likely_variant(config, errors).is_some()
+                likely_variant(config, errors).map_or(Relevance::General, |likely| likely.relevance)
             }
-            _ => false,
+            _ => Relevance::General,
         }
     }
 
@@ -502,7 +472,11 @@ impl Error {
             Error::BlueprintNotFound(name) => write!(f, "no blueprint named `{name}`"),
             Error::MissingValue => write!(f, "missing value"),
             Error::UnknownKey { key, expected } => {
-                write!(f, "unknown key `{key}` (expected: {})", quoted(expected))
+                write!(f, "unknown key `{key}`")?;
+                if expected.is_empty() {
+                    return Ok(());
+                }
+                write!(f, " (expected: {})", quoted(expected))
             }
             Error::NotAVariable(config) => write!(f, "expected a variable{}", Found(config)),
             Error::MakerFailed(message) => write!(f, "{message}"),
@@ -513,6 +487,43 @@ impl Error {
             Error::ResolveFailed { .. } => self.relevant().fmt_cause(f),
         }
     }
+}
+
+/// How likely it is that the user wants the variant with this error.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Relevance {
+    /// The error is about the entire config.
+    General,
+    /// A field is missing. This can also mean that the config is for another variant.
+    MissingField,
+    /// The error is about one part of the config.
+    Specific,
+}
+
+struct LikelyVariant<'a> {
+    error: &'a Error,
+    relevance: Relevance,
+}
+
+/// Returns the error of the variant that the user most likely wants, if one is more likely than all
+/// others.
+fn likely_variant<'a>(config: &Config, errors: &'a [Error]) -> Option<LikelyVariant<'a>> {
+    if !config.is_object() && !config.is_array() {
+        return None;
+    }
+    let mut variants: Vec<_> = errors
+        .iter()
+        .map(|error| LikelyVariant {
+            error,
+            relevance: error.relevance(),
+        })
+        .collect();
+    let best = variants.iter().map(|variant| variant.relevance).max()?;
+    variants.retain(|variant| variant.relevance == best);
+    if best == Relevance::General || variants.len() > 1 {
+        return None;
+    }
+    variants.pop()
 }
 
 /// Shows the location and the cause, such as `LinearLayout > children[1] > Button > label: missing
@@ -536,10 +547,10 @@ impl fmt::Display for Error {
                     error
                 }
                 Error::AllVariantsFailed { config, errors } => {
-                    let Some(variant) = Self::likely_variant(config, errors) else {
+                    let Some(likely) = likely_variant(config, errors) else {
                         break;
                     };
-                    error = variant;
+                    error = likely.error;
                     continue;
                 }
                 _ => break,

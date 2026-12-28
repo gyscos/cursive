@@ -560,12 +560,6 @@ impl Resolvable for crate::style::Style {
 
 impl Resolvable for crate::theme::Theme {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
-        // A blueprint can read its entire config as a theme. This config can have the key `with`.
-        check_keys(
-            config,
-            &["shadow", "borders", "glyphs", "palette", "styles", "with"],
-        )?;
-
         let mut theme = Self::default();
 
         if let Some(shadow) = context.resolve_field(config, "shadow")? {
@@ -646,13 +640,16 @@ where
         config
             .iter()
             .map(|(k, v)| {
-                context.resolve(v).and_then(|v| {
-                    Ok((
-                        k.parse::<K>()
-                            .map_err(|_| Error::invalid_config("Error parsing key", config))?,
-                        v,
-                    ))
-                })
+                context
+                    .resolve(v)
+                    .map_err(|error| error.in_field(k))
+                    .and_then(|v| {
+                        Ok((
+                            k.parse::<K>()
+                                .map_err(|_| Error::invalid_config("Error parsing key", config))?,
+                            v,
+                        ))
+                    })
             })
             .collect()
     }
@@ -943,10 +940,10 @@ impl Resolvable for crate::style::gradient::Linear {
                 });
             }
             Config::Object(object) => {
-                if let (Some(start), Some(end)) = (object.get("start"), object.get("end")) {
+                if object.contains_key("start") && object.contains_key("end") {
                     return Ok(Self::simple(
-                        context.resolve::<Rgb<f32>>(start)?,
-                        context.resolve::<Rgb<f32>>(end)?,
+                        context.resolve_field::<Rgb<f32>>(config, "start")?,
+                        context.resolve_field::<Rgb<f32>>(config, "end")?,
                     ));
                 }
 
@@ -1307,7 +1304,7 @@ impl Resolvable for crate::style::chart::Fill {
             return Ok(Fill::steps(steps));
         }
 
-        let stops: Vec<ColorType> = context.resolve(stops)?;
+        let stops: Vec<ColorType> = context.resolve_field(config, key)?;
         if stops.is_empty() {
             return Err(invalid());
         }
@@ -1406,18 +1403,16 @@ impl Resolvable for crate::view::Offset {
             return Ok(Self::Center);
         }
 
-        let config = config
+        let key = config
             .as_object()
-            .ok_or_else(|| Error::invalid_config("Expected `center` or an object.", config))?;
-
-        let (key, value) = config
-            .iter()
+            .ok_or_else(|| Error::invalid_config("Expected `center` or an object.", config))?
+            .keys()
             .next()
             .ok_or_else(|| Error::invalid_config("Expected non-empty object.", config))?;
 
         match key.as_str() {
-            "Absolute" | "absolute" => Ok(Self::Absolute(context.resolve(value)?)),
-            "Parent" | "parent" => Ok(Self::Parent(context.resolve(value)?)),
+            "Absolute" | "absolute" => Ok(Self::Absolute(context.resolve_field(config, key)?)),
+            "Parent" | "parent" => Ok(Self::Parent(context.resolve_field(config, key)?)),
             _ => Err(Error::invalid_config(
                 format!("Unexpected key `{key}`."),
                 config,
@@ -1450,8 +1445,8 @@ impl Resolvable for crate::view::SizeConstraint {
                     ));
                 }
 
-                let (key, value) = config_obj.iter().next().unwrap();
-                let value = context.resolve(value)?;
+                let key = config_obj.keys().next().unwrap();
+                let value = context.resolve_field(config, key)?;
 
                 match key.as_str() {
                     "fixed" => Self::Fixed(value),

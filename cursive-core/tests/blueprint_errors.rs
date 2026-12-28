@@ -47,6 +47,14 @@ fn errors_show_their_location() {
             "TabView > tabs[0] > view: missing value",
         ),
         (
+            "Chart: {plots: [{line: [1], fill: {vertical: [rde]}}]}",
+            r#"Chart > plots[0] > fill > vertical[0]: Unrecognized color type, found `"rde"`"#,
+        ),
+        (
+            "ResizedView: {view: DummyView, width: {fixed: abc}}",
+            r#"ResizedView > width > fixed: Expected unsigned <= 18446744073709551615, found `"abc"`"#,
+        ),
+        (
             "Heatmap: {rows: [{series: a}]}",
             r#"Heatmap > rows[0] > series: Expected a list of numbers, found `"a"`"#,
         ),
@@ -155,6 +163,7 @@ fn all_keys_of_a_view_are_valid() {
         "View: {view: DummyView, NOTHING}",
         "TextView: {$concat: [a], with: [full_width]}",
         "TextView: {with: [{panel: {title: a, title_position: center, title_delimiters: true}}]}",
+        "TextView: {with: [shadow, tracked, last_size, full_screen, full_width, full_height]}",
         "TextView: {with: [{scroll: {x: true, y: true}}, {enableable: {enabled: true}}]}",
         "TextView: {with: [{circular_focus: {tab: true, arrows: true}}, {hideable: {visible: true}}]}",
         "TextView: {with: [{circular_focus: {tab: true, left_right: true, up_down: true}}]}",
@@ -184,6 +193,10 @@ fn unknown_names_are_errors() {
             "TextView: {with: [{panel: {titel: a}}]}",
             "TextView > with[0] > panel: unknown key `titel` \
              (expected: `title`, `title_position`, `title_delimiters`)",
+        ),
+        (
+            "TextView: {with: [{shadow: {top_padding: false}}]}",
+            "TextView > with[0] > shadow: unknown key `top_padding`",
         ),
         (
             "LinearLayout: {children: [TextVeiw: abc]}",
