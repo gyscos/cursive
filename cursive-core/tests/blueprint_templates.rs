@@ -268,12 +268,13 @@ fn a_function_as_argument_uses_the_variables_of_the_caller() {
     context.store_with("greeting", |_, context| {
         context.resolve::<String>(&json!({"$concat": ["hi ", "$title"]}))
     });
-    for child in [json!("$greeting"), json!({"$concat": ["$greeting"]})] {
-        let config = json!({"Forward": {"title": "T", "text": child}});
-        context.register_blueprint("Forward", |config, context| {
-            let child = json!({"TextView": {"content": "$text", "with": [{"name": "child"}]}});
-            context.build_template(config, &child)
-        });
+    context.register_blueprint("Forward", |config, context| {
+        let child = json!({"TextView": {"content": "$text", "with": [{"name": "child"}]}});
+        context.build_template(config, &child)
+    });
+    for text_config in [json!("$greeting"), json!({"$concat": ["$greeting"]})] {
+        // The function must not use this title.
+        let config = json!({"Forward": {"title": "T", "text": text_config}});
         let mut view = context.build(&config).unwrap();
         assert_eq!(text(&mut view, "child"), "hi app", "{config}");
     }

@@ -291,18 +291,36 @@ impl VarEntry {
     }
 }
 
+/// A scope: some variables, and the scope around them.
+///
+/// A stored entry can use these variables:
+///
+/// * A config: the ones of the scope that stores it. For an argument of a template, this is the scope
+///   of the user of the template, without the other arguments. It can also use the ones of the scopes
+///   inside of this one, except the arguments of templates.
+/// * A proxy: the ones of the scopes around the one that stores it.
+///
+/// For example, in `{Titled: {title: {$concat: ["My ", $title]}}}`, `$title` is not the argument.
 struct Variables {
     // Shared with the copies that `rebase` makes.
     variables: Arc<HashMap<String, VarEntry>>,
 
-    // The variables are the arguments of a template.
-    is_template: bool,
+    kind: ScopeKind,
 
     // If something is not found in this scope, try the next one!
     parent: Option<Arc<Variables>>,
 
     // If this is a copy with another parent: the scope that the variables were stored in.
     original: Option<Arc<Variables>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopeKind {
+    /// Variables from the application or from a blueprint.
+    Plain,
+
+    /// The arguments of a template.
+    Arguments,
 }
 
 /// Error during config parsing.
@@ -800,7 +818,7 @@ impl Context {
 
         let variables = Arc::new(Variables {
             variables: Arc::new(variables),
-            is_template: false,
+            kind: ScopeKind::Plain,
             parent: None,
             original: None,
         });
@@ -1109,8 +1127,9 @@ impl Context {
             let Some((holder, entry)) = scope.find(&name) else {
                 return Err(Error::NoSuchVariable(name));
             };
-            let (new_name, new_scope) = match entry {
-                // `config` comes from this context, and not from the scope of a proxy.
+            let new_name = match entry {
+                // `config` comes from this context, and not from the scope of a proxy. So here, the
+                // function also uses the variables of this context.
                 VarEntry::Maker(maker) if !config.is_null() => {
                     return self.on_maker(maker, &name, config);
                 }
@@ -1128,14 +1147,12 @@ impl Context {
                     };
                     return scope.resolve(value);
                 }
-                VarEntry::Proxy(new_name) => {
-                    let Some(scope) = holder.proxy_scope() else {
-                        return Err(Error::NoSuchVariable(new_name.to_string()));
-                    };
-                    variables = variables.rebase(holder, holder.config_scope());
-                    (new_name.to_string(), Arc::clone(scope))
-                }
+                VarEntry::Proxy(new_name) => new_name.to_string(),
             };
+            let Some(new_scope) = holder.proxy_scope().map(Arc::clone) else {
+                return Err(Error::NoSuchVariable(new_name));
+            };
+            variables = variables.rebase(holder, holder.config_scope());
             name = new_name;
             scope = new_scope;
         }
@@ -1236,13 +1253,13 @@ impl Context {
     where
         F: FnOnce(&mut Context),
     {
-        self.new_scope(false, f)
+        self.new_scope(ScopeKind::Plain, f)
     }
 
-    fn new_scope(&self, is_template: bool, f: impl FnOnce(&mut Context)) -> Context {
+    fn new_scope(&self, kind: ScopeKind, f: impl FnOnce(&mut Context)) -> Context {
         let variables = Arc::new(Variables {
             variables: Arc::default(),
-            is_template,
+            kind,
             parent: Some(Arc::clone(&self.variables)),
             original: None,
         });
@@ -1275,7 +1292,7 @@ impl Context {
     /// from the view replaces it.
     pub fn build_template(&self, config: &Config, template: &Config) -> Result<BoxedView, Error> {
         let res = self
-            .new_scope(true, |c| {
+            .new_scope(ScopeKind::Arguments, |c| {
                 let mut store = |name: &str, value: &Config| match parse_var(value) {
                     Some(var) => c.store_proxy(name, var),
                     None => c.store_config(name, value.clone()),
@@ -1329,7 +1346,7 @@ impl Variables {
     /// The user of a template wrote its arguments, so they cannot use the other arguments.
     fn config_scope(self: &Arc<Self>) -> &Arc<Self> {
         match &self.parent {
-            Some(parent) if self.is_template => parent,
+            Some(parent) if self.kind == ScopeKind::Arguments => parent,
             _ => self.original.as_ref().unwrap_or(self),
         }
     }
@@ -1354,7 +1371,7 @@ impl Variables {
             _ => return Arc::clone(base),
         };
         let new_parent = parent.rebase(holder, base);
-        if self.is_template {
+        if self.kind == ScopeKind::Arguments {
             return new_parent;
         }
         if Arc::ptr_eq(&new_parent, parent) {
@@ -1362,7 +1379,7 @@ impl Variables {
         }
         Arc::new(Variables {
             variables: Arc::clone(&self.variables),
-            is_template: false,
+            kind: ScopeKind::Plain,
             parent: Some(new_parent),
             original: Some(Arc::clone(self.original.as_ref().unwrap_or(self))),
         })
