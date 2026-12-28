@@ -1,9 +1,12 @@
 use cursive::Cursive;
 use cursive::traits::*;
-use cursive::view::{Offset, Position};
+use cursive::view::{Offset, Position, ViewName};
 use cursive::views::{Dialog, OnEventView, TextView};
 
 // This example modifies a view after creation.
+
+// The name of the view to modify. It also gives the type of this view.
+static TEXT: ViewName<TextView> = ViewName::new("text");
 
 fn main() {
     let mut siv = cursive::default();
@@ -17,7 +20,7 @@ fn main() {
     // We add the P callback on the textview only (and not globally),
     // so that we can't call it when the popup is already visible.
     siv.add_layer(
-        OnEventView::new(TextView::new(content).with_name("text")).on_event('p', show_popup),
+        OnEventView::new(TextView::new(content).with_name(&TEXT)).on_event('p', show_popup),
     );
 
     siv.run();
@@ -30,9 +33,8 @@ fn show_popup(siv: &mut Cursive) {
         Position::new(Offset::Center, Offset::Parent(5)),
         Dialog::around(TextView::new("Tak!"))
             .button("Change", |s| {
-                // Look for a view tagged "text".
-                // We _know_ it's there, so unwrap it.
-                s.call_on_name("text", |view: &mut TextView| {
+                // Look for the view with this name.
+                s.call_on_name(&TEXT, |view| {
                     let content = reverse(view.get_content().source());
                     view.set_content(content);
                 });

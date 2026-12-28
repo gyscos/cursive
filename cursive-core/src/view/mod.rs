@@ -91,6 +91,7 @@ mod margins;
 mod position;
 mod size_cache;
 mod size_constraint;
+mod view_name;
 mod view_trait;
 
 #[macro_use]
@@ -119,5 +120,6 @@ pub use self::scroll_base::ScrollBase;
 pub use self::scrollable::Scrollable;
 pub use self::size_cache::SizeCache;
 pub use self::size_constraint::SizeConstraint;
+pub use self::view_name::{AsName, IntoName, ViewName};
 pub use self::view_trait::{CannotFocus, View, ViewNotFound};
 pub use self::view_wrapper::ViewWrapper;

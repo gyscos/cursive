@@ -1,4 +1,4 @@
-use crate::view::View;
+use crate::view::{IntoName, View};
 use crate::views::NamedView;
 
 /// Makes a view wrappable in an [`NamedView`].
@@ -10,6 +10,10 @@ pub trait Nameable: View + Sized {
     /// This is just a shortcut for `NamedView::new(id, self)`
     ///
     /// You can use the given id to find the view in the layout tree.
+    ///
+    /// The id can be a string, or a [`ViewName`] for this type of view.
+    ///
+    /// [`ViewName`]: crate::view::ViewName
     ///
     /// # Examples
     ///
@@ -36,7 +40,7 @@ pub trait Nameable: View + Sized {
     ///
     /// [`fixed_width`]: crate::view::Resizable::fixed_width
     /// [`ResizedView`]: crate::views::ResizedView
-    fn with_name<S: Into<String>>(self, name: S) -> NamedView<Self> {
+    fn with_name<S: IntoName<Self>>(self, name: S) -> NamedView<Self> {
         NamedView::new(name, self)
     }
 }
