@@ -126,4 +126,7 @@ struct Blueprint {
     view: crate::views::BoxedView,
 }
 
-crate::manual_blueprint!(with shadow, |_, _| Ok(ShadowView::new));
+crate::manual_blueprint!(with shadow, |config, _| {
+    crate::builder::check_keys(config, &[])?;
+    Ok(ShadowView::new)
+});

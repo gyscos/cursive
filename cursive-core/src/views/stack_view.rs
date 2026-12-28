@@ -1092,12 +1092,13 @@ mod tests {
 }
 
 crate::manual_blueprint!(StackView, |config, context| {
+    crate::builder::check_keys(config, &["children", "with"])?;
     let mut stack = StackView::new();
 
     // TODO: Use `layers`?
     // Start from the top? (So the yaml file looks like the actual stack?)
     // Use `top_to_bottom` field name to make this clear?
-    if let Some(children) = context.resolve(&config["children"])? {
+    if let Some(children) = context.resolve_field(config, "children")? {
         stack.layers = children;
     }
 
@@ -1123,11 +1124,12 @@ impl crate::builder::Resolvable for Child {
         config: &crate::builder::Config,
         context: &crate::builder::Context,
     ) -> Result<Self, crate::builder::Error> {
-        let view: crate::views::BoxedView = context.resolve(&config["child"])?;
+        crate::builder::check_keys(config, &["child", "modal", "placement", "position"])?;
+        let view: crate::views::BoxedView = context.resolve_field(config, "child")?;
 
-        let modal: Option<bool> = context.resolve(&config["modal"])?;
-        let placement = context.resolve(&config["placement"])?;
-        let position: Position = context.resolve(&config["position"])?;
+        let modal: Option<bool> = context.resolve_field(config, "modal")?;
+        let placement = context.resolve_field(config, "placement")?;
+        let position: Position = context.resolve_field(config, "position")?;
 
         // Right now only plain layer+shadow views are allowed in configs.
         Ok(Child {

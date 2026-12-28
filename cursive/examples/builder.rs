@@ -26,11 +26,15 @@ cursive::manual_blueprint!(VSpace from {
 cursive::manual_blueprint!(Titled, |config, context| {
     // Manual blueprints just need to return something that implements `View`.
 
+    // Refuse other keys, so that a misspelled key is an error.
+    // Every view can also have the key `with`.
+    cursive::builder::check_keys(config, &["title", "child", "with"])?;
+
     // Fetch a string from the config
-    let title: String = context.resolve(&config["title"])?;
+    let title: String = context.resolve_field(config, "title")?;
 
     // Build a view from the other field
-    let child = context.build(&config["child"])?;
+    let child: BoxedView = context.resolve_field(config, "child")?;
 
     // And return some view
     Ok(Panel::new(child).title(title))
@@ -70,7 +74,7 @@ fn main() {
 
     // And build the view
     let view = context.build(&config).unwrap_or_else(|e| {
-        panic!("{e:#?}");
+        panic!("{e}");
     });
 
     let mut siv = cursive::default();

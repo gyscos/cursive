@@ -162,13 +162,18 @@ fn parent_color(palette: &crate::style::Palette, name: &str) -> Option<crate::st
 }
 
 crate::manual_blueprint!(with theme_overlay, |config, context| {
+    use crate::builder::check_keys;
     use crate::builder::resolvable::{OverlayColor, resolve_overlay_colors, resolve_palette_styles};
 
-    let shadow: Option<bool> = context.resolve(&config["shadow"])?;
-    let borders: Option<crate::style::BorderStyle> = context.resolve(&config["borders"])?;
-    let glyphs: Option<crate::style::GlyphSet> = context.resolve(&config["glyphs"])?;
-    let colors = resolve_overlay_colors(&config["palette"], context)?;
-    let styles = resolve_palette_styles(&config["styles"], context)?;
+    check_keys(config, &["shadow", "borders", "glyphs", "palette", "styles"])?;
+
+    let shadow: Option<bool> = context.resolve_field(config, "shadow")?;
+    let borders: Option<crate::style::BorderStyle> = context.resolve_field(config, "borders")?;
+    let glyphs: Option<crate::style::GlyphSet> = context.resolve_field(config, "glyphs")?;
+    let colors = resolve_overlay_colors(&config["palette"], context)
+        .map_err(|error| error.in_field("palette"))?;
+    let styles = resolve_palette_styles(&config["styles"], context)
+        .map_err(|error| error.in_field("styles"))?;
 
     Ok(move |view| {
         ThemeOverlay::new(view, move |theme| {

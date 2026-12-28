@@ -194,19 +194,18 @@ struct Blueprint {
 
 // TODO: reduce code duplication between blueprints for the same view.
 crate::manual_blueprint!(with panel, |config, context| {
+    crate::builder::check_keys(config, &["title", "title_position", "title_delimiters"])?;
+
     let title = match config {
         crate::builder::Config::String(_) => context.resolve(config)?,
-        crate::builder::Config::Object(config) => {
-            match config.get("title") {
-                Some(title) => context.resolve(title)?,
-                None => StyledString::new()
-            }
+        crate::builder::Config::Object(_) => {
+            context.resolve_field_or(config, "title", StyledString::new())?
         }
         _ => StyledString::new(),
     };
 
-    let title_position = context.resolve(&config["title_position"])?;
-    let title_delimiters: Option<bool> = context.resolve(&config["title_delimiters"])?;
+    let title_position = context.resolve_field(config, "title_position")?;
+    let title_delimiters: Option<bool> = context.resolve_field(config, "title_delimiters")?;
 
     Ok(move |view| {
         let mut panel = crate::views::Panel::new(view).title(title);

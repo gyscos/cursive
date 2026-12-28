@@ -760,7 +760,7 @@ crate::manual_blueprint!(EditView, |config, context| {
 */
 
 crate::fn_blueprint!("EditView.with_content", |config, context| {
-    let name: String = context.resolve(&config["name"])?;
+    let name: String = context.resolve_field(config, "name")?;
 
     // We won't resolve the callback just yet.
     // Instead, store it and resolve it later, when we run the callback.
@@ -783,7 +783,7 @@ crate::fn_blueprint!("EditView.with_content", |config, context| {
         let callback: Arc<dyn Fn(&mut Cursive) + Send + Sync> = match context.resolve(&callback) {
             Ok(callback) => callback,
             Err(err) => {
-                log::error!("Could not resolve callback: {err:?}");
+                log::error!("Could not resolve callback: {err}");
                 return;
             }
         };
