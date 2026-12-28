@@ -913,23 +913,15 @@ impl Resolvable for crate::style::gradient::Linear {
         // - An object with start, end, and optionally middle, with a list of (f32, Rgb)
         // - Some presets strings? Rainbow?
         match config {
-            Config::Array(array) => {
+            Config::Array(_) => {
                 let mut errors = Vec::new();
 
-                match array
-                    .iter()
-                    .map(|config| context.resolve::<Rgb<f32>>(config))
-                    .collect::<Result<Vec<_>, _>>()
-                {
+                match context.resolve::<Vec<Rgb<f32>>>(config) {
                     Ok(colors) => return Ok(Self::evenly_spaced(&colors)),
                     Err(err) => errors.push(err),
                 }
 
-                match array
-                    .iter()
-                    .map(|config| context.resolve(config))
-                    .collect::<Result<Vec<_>, _>>()
-                {
+                match context.resolve(config) {
                     Ok(points) => return Ok(Self::new(points)),
                     Err(err) => errors.push(err),
                 }
@@ -947,17 +939,8 @@ impl Resolvable for crate::style::gradient::Linear {
                     ));
                 }
 
-                if let Some(points) = object.get("points") {
-                    let points = points
-                        .as_array()
-                        .ok_or_else(|| Error::invalid_config("Expected array", config))?;
-
-                    let points = points
-                        .iter()
-                        .map(|config| context.resolve(config))
-                        .collect::<Result<Vec<_>, _>>()?;
-
-                    return Ok(Self::new(points));
+                if object.contains_key("points") {
+                    return Ok(Self::new(context.resolve_field(config, "points")?));
                 }
             }
             Config::String(string) => match string.as_str() {
@@ -1300,6 +1283,8 @@ impl Resolvable for crate::style::chart::Fill {
                     let threshold = threshold.as_f64().ok_or_else(invalid)? as f32;
                     Ok((threshold, context.resolve::<ColorType>(color)?))
                 })
+                .enumerate()
+                .map(|(i, step)| step.map_err(|error: Error| error.in_item(i).in_field("steps")))
                 .collect::<Result<Vec<_>, Error>>()?;
             return Ok(Fill::steps(steps));
         }

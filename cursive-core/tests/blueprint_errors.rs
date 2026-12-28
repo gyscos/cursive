@@ -51,8 +51,16 @@ fn errors_show_their_location() {
             r#"Chart > plots[0] > fill > vertical[0]: Unrecognized color type, found `"rde"`"#,
         ),
         (
-            "ResizedView: {view: DummyView, width: {fixed: abc}}",
-            r#"ResizedView > width > fixed: Expected unsigned <= 18446744073709551615, found `"abc"`"#,
+            "Chart: {plots: [{line: [1], fill: {steps: [[0, red], [1, rde]]}}]}",
+            r#"Chart > plots[0] > fill > steps[1]: Unrecognized color type, found `"rde"`"#,
+        ),
+        (
+            "GradientView: {view: DummyView, gradient: {radial: {center: [0.5, 0.5], gradient: [red, $nope]}}}",
+            r#"GradientView > gradient > radial > gradient: no variant matches, found `["red","$nope"]`: [1]: no variable named `nope`; [0]: Expected array, found `"red"`"#,
+        ),
+        (
+            "ResizedView: {view: DummyView, width: {fixed: $nope}}",
+            "ResizedView > width > fixed: no variable named `nope`",
         ),
         (
             "Heatmap: {rows: [{series: a}]}",

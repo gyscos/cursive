@@ -408,21 +408,21 @@ impl Error {
     }
 
     /// Returns the more useful side of a `ResolveFailed`, or `self` for other errors.
-    fn relevant(&self) -> &Self {
+    fn useful_side(&self) -> &Self {
         match self {
             Error::ResolveFailed {
                 var_failure,
                 config_failure,
             } => match **var_failure {
-                Error::NotAVariable(_) => config_failure.relevant(),
-                _ => var_failure.relevant(),
+                Error::NotAVariable(_) => config_failure.useful_side(),
+                _ => var_failure.useful_side(),
             },
             error => error,
         }
     }
 
     fn relevance(&self) -> Relevance {
-        match self.relevant() {
+        match self.useful_side() {
             Error::FieldFailed { error, .. } if matches!(**error, Error::MissingValue) => {
                 Relevance::MissingField
             }
@@ -484,7 +484,7 @@ impl Error {
             Error::BlueprintFailed(_, error)
             | Error::FieldFailed { error, .. }
             | Error::ItemFailed { error, .. } => error.fmt_cause(f),
-            Error::ResolveFailed { .. } => self.relevant().fmt_cause(f),
+            Error::ResolveFailed { .. } => self.useful_side().fmt_cause(f),
         }
     }
 }
@@ -533,7 +533,7 @@ impl fmt::Display for Error {
         let mut error = self;
         let mut separator = "";
         loop {
-            error = match error.relevant() {
+            error = match error.useful_side() {
                 Error::BlueprintFailed(name, error) => {
                     write!(f, "{separator}{name}")?;
                     error
