@@ -960,6 +960,9 @@ struct Item<T: Resolvable + 'static> {
 
     #[resolvable(config = false, default = Token(7))]
     token: Token,
+
+    #[resolvable(config = false)]
+    optional_token: std::option::Option<Token>,
 }
 
 #[test]
@@ -971,6 +974,7 @@ fn a_struct_can_derive_resolvable() {
         r#type: None,
         renamed: None,
         token: Token(7),
+        optional_token: None,
     };
     let mut context = Context::new();
     context.store("token", Token(1));
@@ -980,7 +984,10 @@ fn a_struct_can_derive_resolvable() {
         (
             json!([
                 {"label": "a"},
-                {"label": "b", "value": 1, "size": 2, "type": "c", "other": true, "token": "$token"},
+                {
+                    "label": "b", "value": 1, "size": 2, "type": "c", "other": true,
+                    "token": "$token", "optional_token": "$token",
+                },
             ]),
             Ok(vec![
                 item("a"),
@@ -990,6 +997,7 @@ fn a_struct_can_derive_resolvable() {
                     r#type: Some("c".to_string()),
                     renamed: Some(true),
                     token: Token(1),
+                    optional_token: Some(Token(1)),
                     ..item("b")
                 },
             ]),
@@ -998,7 +1006,7 @@ fn a_struct_can_derive_resolvable() {
         (
             json!([{"label": "a", "renamed": true}]),
             Err("[0]: unknown key `renamed` \
-                 (expected: `label`, `value`, `size`, `type`, `other`, `token`)"),
+                 (expected: `label`, `value`, `size`, `type`, `other`, `token`, `optional_token`)"),
         ),
     ] {
         let items = context

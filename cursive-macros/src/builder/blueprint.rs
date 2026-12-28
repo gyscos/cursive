@@ -49,6 +49,31 @@ fn is_option_type(ty: &syn::Type) -> Option<&syn::Type> {
     }
 }
 
+/// Returns the type inside of an `Option`, also if it is written `std::option::Option`.
+///
+/// Only use this to load a value: the setter of a qualified `Option` gets the `Option` itself.
+fn qualified_option_type(ty: &syn::Type) -> Option<&syn::Type> {
+    let syn::Type::Path(syn::TypePath { path, .. }) = ty else {
+        return None;
+    };
+    let mut names = path.segments.iter().map(|segment| &segment.ident);
+    let is_option = match path.segments.len() {
+        1 => names.eq(["Option"]),
+        3 => {
+            let root = names.next()?;
+            (root == "std" || root == "core") && names.eq(["option", "Option"])
+        }
+        _ => false,
+    };
+    let syn::PathArguments::AngleBracketed(arguments) = &path.segments.last()?.arguments else {
+        return None;
+    };
+    match arguments.args.first()? {
+        syn::GenericArgument::Type(ty) if is_option => Some(ty),
+        _ => None,
+    }
+}
+
 fn looks_inferred(ty: &syn::Type) -> bool {
     match ty {
         syn::Type::Infer(_) => true,
@@ -217,7 +242,7 @@ impl Loader {
         let no_config = quote! { #root::builder::NoConfig };
 
         // An optional value can be missing, also without config.
-        let (resolve_type, unwrap) = match (self.no_config, is_option_type(ty)) {
+        let (resolve_type, unwrap) = match (self.no_config, qualified_option_type(ty)) {
             (false, _) => (quote! { #ty }, None),
             (true, None) => (quote! { #no_config<#ty> }, Some(quote! { .into_inner() })),
             (true, Some(ty)) => (

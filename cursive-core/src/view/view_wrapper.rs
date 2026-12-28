@@ -227,7 +227,7 @@ macro_rules! wrap_layout_key_passthrough {
 /// # fn main() { }
 /// ```
 ///
-/// [`ViewWrapper::V`] is then `dyn View`, so [`ViewWrapper::into_inner`] always fails.
+/// [`ViewWrapper::V`] is then `dyn View`, so [`ViewWrapper::into_inner`] is not available.
 ///
 /// [`View::layout_key`]: crate::view::View::layout_key
 /// [`ViewWrapper::V`]: crate::view::ViewWrapper::V
@@ -235,15 +235,32 @@ macro_rules! wrap_layout_key_passthrough {
 #[macro_export]
 macro_rules! wrap_impl {
     (match self { $($variant:pat => $view:expr),+ $(,)? }; same_size) => {
-        $crate::wrap_impl!(match self { $($variant => $view),+ });
+        $crate::wrap_impl!(@views $($variant => $view),+);
 
         fn wrap_layout_key(&self) -> u64 {
-            match self {
+            let key = match self {
                 $($variant => $crate::view::View::layout_key($view)),+
-            }
+            };
+            // Two variants can have different sizes.
+            $crate::view::combine_layout_key(key, &::std::mem::discriminant(self))
         }
     };
     (match self { $($variant:pat => $view:expr),+ $(,)? }) => {
+        $crate::wrap_impl!(@views $($variant => $view),+);
+
+        fn wrap_layout_key(&self) -> u64 {
+            if self.wrap_needs_relayout() {
+                return $crate::view::fresh_layout_key();
+            }
+            // Two variants can have different sizes. The address changes if the view moves.
+            let address = ::std::ptr::from_ref(self) as usize;
+            $crate::view::combine_layout_key(
+                $crate::view::layout_key_seed::<Self>(),
+                &(address, ::std::mem::discriminant(self)),
+            )
+        }
+    };
+    (@views $($variant:pat => $view:expr),+) => {
         type V = dyn $crate::view::View;
 
         fn with_view<F, R>(&self, f: F) -> ::std::option::Option<R>
@@ -374,5 +391,31 @@ mod tests {
         }
 
         let bar = BarView(crate::views::TextView::new("Hello, World!"));
+    }
+
+    #[test]
+    fn enum_variants_have_different_layout_keys() {
+        use crate::views::{DummyView, PaddedView};
+
+        enum MaybePadded {
+            Padded(PaddedView<DummyView>),
+            Plain(DummyView),
+        }
+
+        impl ViewWrapper for MaybePadded {
+            wrap_impl!(match self {
+                Self::Padded(view) => view,
+                Self::Plain(view) => view,
+            });
+        }
+
+        let mut view = MaybePadded::Padded(PaddedView::lrtb(1, 1, 1, 1, DummyView));
+        view.layout(Vec2::new(3, 3));
+        let padded = view.layout_key();
+        assert_eq!(view.layout_key(), padded);
+
+        view = MaybePadded::Plain(DummyView);
+        assert!(!view.needs_relayout());
+        assert_ne!(view.layout_key(), padded);
     }
 }
