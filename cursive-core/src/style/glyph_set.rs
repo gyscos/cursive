@@ -45,7 +45,7 @@ pub enum GlyphSet {
 
 impl GlyphSet {
     /// The number of variants in this enum.
-    pub const LENGTH: usize = crate::style::enum_length::<Self>();
+    pub const LENGTH: usize = crate::style::enum_length!(Self);
 
     /// Returns an iterator on all possible glyph sets.
     pub fn all() -> impl Iterator<Item = Self> {

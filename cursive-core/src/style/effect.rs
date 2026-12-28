@@ -38,7 +38,7 @@ pub enum Effect {
 
 impl Effect {
     /// The number of variants in this enum.
-    pub const LENGTH: usize = crate::style::enum_length::<Self>();
+    pub const LENGTH: usize = crate::style::enum_length!(Self);
 
     /// Returns the order of the effect in the effect set/map.
     ///
