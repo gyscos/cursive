@@ -41,7 +41,7 @@ pub trait Nameable: View + Sized {
     /// [`fixed_width`]: crate::view::Resizable::fixed_width
     /// [`ResizedView`]: crate::views::ResizedView
     fn with_name<S: IntoName<Self>>(self, name: S) -> NamedView<Self> {
-        NamedView::new(name.into_name(), self)
+        NamedView::new(name, self)
     }
 }
 

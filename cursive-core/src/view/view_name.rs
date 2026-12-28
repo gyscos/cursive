@@ -111,6 +111,13 @@ impl<V, S: AsRef<str> + ?Sized> AsName<V> for &S {
     }
 }
 
+#[diagnostic::do_not_recommend]
+impl<V, S: AsRef<str> + ?Sized> AsName<V> for &mut S {
+    fn as_name(&self) -> &str {
+        (**self).as_ref()
+    }
+}
+
 impl<V> AsName<V> for &ViewName<V> {
     fn as_name(&self) -> &str {
         self.name
@@ -162,13 +169,14 @@ mod tests {
             view.with_name(name)
         }
 
-        let owned = String::from("status");
+        let mut owned = String::from("status");
         let boxed: Box<str> = "status".into();
         let shared: Rc<str> = "status".into();
         let cow = Cow::from("status");
 
         for mut view in [
             TextView::new("a").with_name("status"),
+            NamedView::new(&STATUS, TextView::new("a")),
             TextView::new("a").with_name(&owned),
             TextView::new("a").with_name(owned.clone()),
             TextView::new("a").with_name(cow.clone()),
@@ -178,6 +186,7 @@ mod tests {
                 view.call_on_name("status", text),
                 view.call_on_name(&owned, text),
                 view.call_on_name(&&owned, text),
+                view.call_on_name(&mut owned, text),
                 view.call_on_name(owned.as_str(), text),
                 view.call_on_name(&format!("sta{}", "tus"), text),
                 view.call_on_name(&boxed, text),
