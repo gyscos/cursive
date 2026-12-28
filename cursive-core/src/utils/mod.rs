@@ -13,4 +13,6 @@ pub mod span;
 pub use self::compact::format_compact;
 pub use self::counter::Counter;
 pub use self::dot_grid::{DotGrid, DotMode};
+#[doc(hidden)]
+pub use self::immutify::try_lock;
 pub use self::reader::ProgressReader;

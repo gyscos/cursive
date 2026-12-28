@@ -4,6 +4,8 @@ mod builder;
 
 /// Generate two helper functions to help working with cursive blueprints.
 ///
+/// Without the `builder` feature of cursive, this only keeps the original function.
+///
 /// # Problem to solve
 ///
 /// When writing cursive blueprints, it is often necessary to load parameters or variables.
@@ -62,11 +64,8 @@ mod builder;
 ///     }
 /// }
 ///
-/// cursive::blueprint!(Foo, |config, context| {
-///     let foo =
-///         Foo::new_with_cb(context.resolve(config["callback"])?);
-///
-///     Ok(foo)
+/// cursive::manual_blueprint!(Foo, |config, context| {
+///     Ok(Foo::new_with_cb(context.resolve_field(config, "callback")?))
 /// });
 ///
 /// // Elsewhere
@@ -83,7 +82,9 @@ pub fn callback_helpers(_attrs: TokenStream, item: TokenStream) -> TokenStream {
 
 /// Defines a blueprint for creating a view from config.
 ///
-/// It should be added to a type which defines how to build the view.
+/// It should be added to a type which defines how to build the view. The macro removes this type.
+///
+/// Without the `builder` feature of cursive, this only removes the type, and does not check anything.
 ///
 /// # Examples
 ///

@@ -1391,7 +1391,7 @@ macro_rules! fn_blueprint {
             $crate::builder::CallbackBlueprint {
                 name: $name,
                 builder: |config, context| {
-                    let builder: fn(&::serde_json::Value, &$crate::builder::Context) -> Result<_, $crate::builder::Error> = $builder;
+                    let builder: fn(&$crate::reexports::serde_json::Value, &$crate::builder::Context) -> Result<_, $crate::builder::Error> = $builder;
                     Ok(Box::new((builder)(config, context)?))
                 },
             }

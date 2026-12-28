@@ -1,6 +1,6 @@
 [workspace]
 
-members = ["cursive", "cursive-core", "cursive-syntect", "cursive-macros"]
+members = ["cursive", "cursive-core", "cursive-syntect", "cursive-macros", "tests/view-crate"]
 resolver = "3"
 
 [profile.dev]
