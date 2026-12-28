@@ -4,6 +4,7 @@ categories = ["command-line-interface", "gui"]
 description = "A TUI (Text User Interface) library focused on ease-of-use."
 documentation = "https://docs.rs/cursive"
 edition = "2024"
+rust-version = "1.95"
 keywords = ["ncurses", "TUI", "UI"]
 license = "MIT"
 name = "cursive"
