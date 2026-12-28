@@ -6,6 +6,7 @@
 use cursive_core::{
     Printer, View,
     builder::{Config, Context, Error},
+    views::{BoxedView, ResizedView},
 };
 use serde_json::json;
 
@@ -49,6 +50,14 @@ impl TestView {
 
     fn set_theme(&mut self, theme: cursive_core::theme::Theme) {
         self.size = theme.shadow.into();
+    }
+
+    fn set_even_size(&mut self, size: u64) -> Result<(), std::fmt::Error> {
+        if size % 2 == 1 {
+            return Err(std::fmt::Error);
+        }
+        self.size = size;
+        Ok(())
     }
 
     fn set_token(&mut self, token: Token) {
@@ -353,5 +362,163 @@ fn a_view_that_is_one_value_can_have_wrappers() {
         json!({"Themed": {"shadow": false, "with": ["full_screen"]}}),
     ] {
         context.build(&config).unwrap();
+    }
+}
+
+#[cursive_core::blueprint(TestView::new(), name = "Fallible")]
+struct FallibleBlueprint {
+    #[blueprint(setter = set_even_size, on_err = "Must be even", config_name = "even")]
+    size: Option<u64>,
+
+    #[blueprint(foreach = set_even_size(all), on_err = "All must be even")]
+    all: Option<Vec<u64>>,
+}
+
+#[cursive_core::blueprint(TestView::new(), name = "FallibleValue")]
+struct FallibleValueBlueprint(#[blueprint(setter = set_even_size, on_err = "Must be even")] u64);
+
+#[test]
+fn a_setter_can_fail() {
+    let context = Context::new();
+    assert_eq!(
+        build(&context, "Fallible", json!({"even": 2}))
+            .unwrap()
+            .size,
+        2
+    );
+    assert_eq!(build(&context, "FallibleValue", json!(4)).unwrap().size, 4);
+    for (name, config, expected) in [
+        (
+            "Fallible",
+            json!({"even": 1}),
+            "Fallible > even: Must be even, found `1`",
+        ),
+        (
+            "Fallible",
+            json!({"all": [2, 3]}),
+            "Fallible > all: All must be even, found `[2,3]`",
+        ),
+        (
+            "FallibleValue",
+            json!(3),
+            "FallibleValue: Must be even, found `3`",
+        ),
+    ] {
+        let error = build(&context, name, config).unwrap_err();
+        assert_eq!(error.to_string(), expected);
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Named {
+    text: String,
+    count: u64,
+}
+
+/// A wrapper that keeps the values that it gets.
+struct TestWrapper {
+    view: BoxedView,
+    named: Named,
+}
+
+impl View for TestWrapper {
+    fn draw(&self, printer: &Printer) {
+        self.view.draw(printer);
+    }
+}
+
+impl TestWrapper {
+    fn new(view: BoxedView) -> Self {
+        let named = Named {
+            text: String::new(),
+            count: 0,
+        };
+        Self { view, named }
+    }
+
+    fn set_text(&mut self, text: String) {
+        self.named.text = text;
+    }
+
+    fn set_count(&mut self, count: u64) {
+        self.named.count = count;
+    }
+}
+
+#[cursive_core::blueprint(with = "no_option", TestWrapper::new(view))]
+struct NoOptionWrapper;
+
+#[cursive_core::blueprint(with = "one_value", TestWrapper::new(view))]
+struct OneValueWrapper(#[blueprint(setter = set_text)] String);
+
+#[cursive_core::blueprint(with = "fields", TestWrapper::new(view))]
+struct FieldsWrapper {
+    text: String,
+    count: Option<u64>,
+}
+
+#[cursive_core::blueprint(with = "variants", TestWrapper::new(view))]
+enum VariantsWrapper {
+    Empty,
+    Text(String),
+    Object { count: u64 },
+}
+
+#[cursive_core::blueprint(with = "constructor", ResizedView::with_fixed_width(size.x, view))]
+struct Size(cursive_core::Vec2);
+
+fn wrap(wrapper: Config) -> Result<BoxedView, Error> {
+    Context::new().build(&json!({"NoField": {"with": [wrapper]}}))
+}
+
+#[test]
+fn a_blueprint_can_define_a_wrapper() {
+    for (wrapper, text, count) in [
+        (json!("no_option"), "", 0),
+        (json!({"one_value": "a"}), "a", 0),
+        (json!({"fields": {"text": "a"}}), "a", 0),
+        (json!({"fields": {"text": "a", "count": 2}}), "a", 2),
+        (json!("variants"), "", 0),
+        (json!({"variants": "a"}), "a", 0),
+        (json!({"variants": {"count": 2}}), "", 2),
+    ] {
+        let view = wrap(wrapper.clone()).unwrap();
+        let view = view.get::<TestWrapper>().unwrap();
+        let text = text.to_string();
+        assert_eq!(view.named, Named { text, count }, "{wrapper}");
+        assert!(view.view.is::<TestView>(), "{wrapper}");
+    }
+
+    let view = wrap(json!({"constructor": [3, 4]})).unwrap();
+    assert!(view.is::<ResizedView<BoxedView>>());
+}
+
+#[test]
+fn a_wrapper_refuses_unknown_keys() {
+    for (wrapper, expected) in [
+        (
+            json!({"no_option": {"a": 1}}),
+            "NoField > with[0] > no_option: unknown key `a`",
+        ),
+        (
+            json!({"fields": {"text": "a", "with": []}}),
+            "NoField > with[0] > fields: unknown key `with` (expected: `text`, `count`)",
+        ),
+    ] {
+        assert_eq!(wrap(wrapper).err().unwrap().to_string(), expected);
+    }
+}
+
+#[test]
+fn a_wrapper_can_use_the_config_of_a_template() {
+    let template = json!({
+        "NoField": {"with": [{"circular_focus": "$focus"}, {"scroll": "$scroll"}]}
+    });
+    for config in [
+        json!({"focus": "tab", "scroll": "x"}),
+        json!({"focus": {"arrows": true}, "scroll": {"x": true}}),
+        json!({"focus": ["tab", "arrows"], "scroll": true}),
+    ] {
+        Context::new().build_template(&config, &template).unwrap();
     }
 }

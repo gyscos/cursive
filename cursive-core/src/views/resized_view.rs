@@ -361,62 +361,38 @@ struct Blueprint {
     height: Option<SizeConstraint>,
 }
 
-crate::manual_blueprint!(with full_screen, |config, _context| {
-    crate::builder::check_keys(config, &[])?;
-    Ok(crate::views::ResizedView::with_full_screen)
-});
+#[crate::blueprint(with = "full_screen", ResizedView::with_full_screen(view))]
+struct Wrapper;
 
-crate::manual_blueprint!(with full_width, |config, _context| {
-    crate::builder::check_keys(config, &[])?;
-    Ok(crate::views::ResizedView::with_full_width)
-});
+#[crate::blueprint(with = "full_width", ResizedView::with_full_width(view))]
+struct Wrapper;
 
-crate::manual_blueprint!(with full_height, |config, _context| {
-    crate::builder::check_keys(config, &[])?;
-    Ok(crate::views::ResizedView::with_full_height)
-});
+#[crate::blueprint(with = "full_height", ResizedView::with_full_height(view))]
+struct Wrapper;
 
-crate::manual_blueprint!(with fixed_size, |config, context| {
-    let size: Vec2 = context.resolve(config)?;
-    Ok(move |view| crate::views::ResizedView::with_fixed_size(size, view))
-});
+#[crate::blueprint(with = "fixed_size", ResizedView::with_fixed_size(size, view))]
+struct Size(Vec2);
 
-crate::manual_blueprint!(with max_size, |config, context| {
-    let size: Vec2 = context.resolve(config)?;
-    Ok(move |view| crate::views::ResizedView::with_max_size(size, view))
-});
+#[crate::blueprint(with = "max_size", ResizedView::with_max_size(size, view))]
+struct Size(Vec2);
 
-crate::manual_blueprint!(with min_size, |config, context| {
-    let size: Vec2 = context.resolve(config)?;
-    Ok(move |view| crate::views::ResizedView::with_min_size(size, view))
-});
+#[crate::blueprint(with = "min_size", ResizedView::with_min_size(size, view))]
+struct Size(Vec2);
 
-crate::manual_blueprint!(with fixed_width, |config, context| {
-    let width = context.resolve(config)?;
-    Ok(move |view| crate::views::ResizedView::with_fixed_width(width, view))
-});
+#[crate::blueprint(with = "fixed_width", ResizedView::with_fixed_width(width, view))]
+struct Width(usize);
 
-crate::manual_blueprint!(with fixed_height, |config, context| {
-    let height = context.resolve(config)?;
-    Ok(move |view| crate::views::ResizedView::with_fixed_height(height, view))
-});
+#[crate::blueprint(with = "fixed_height", ResizedView::with_fixed_height(height, view))]
+struct Height(usize);
 
-crate::manual_blueprint!(with max_width, |config, context| {
-    let width = context.resolve(config)?;
-    Ok(move |view| crate::views::ResizedView::with_max_width(width, view))
-});
+#[crate::blueprint(with = "max_width", ResizedView::with_max_width(width, view))]
+struct Width(usize);
 
-crate::manual_blueprint!(with max_height, |config, context| {
-    let height = context.resolve(config)?;
-    Ok(move |view| crate::views::ResizedView::with_max_height(height, view))
-});
+#[crate::blueprint(with = "max_height", ResizedView::with_max_height(height, view))]
+struct Height(usize);
 
-crate::manual_blueprint!(with min_width, |config, context| {
-    let width = context.resolve(config)?;
-    Ok(move |view| crate::views::ResizedView::with_min_width(width, view))
-});
+#[crate::blueprint(with = "min_width", ResizedView::with_min_width(width, view))]
+struct Width(usize);
 
-crate::manual_blueprint!(with min_height, |config, context| {
-    let height = context.resolve(config)?;
-    Ok(move |view| crate::views::ResizedView::with_min_height(height, view))
-});
+#[crate::blueprint(with = "min_height", ResizedView::with_min_height(height, view))]
+struct Height(usize);

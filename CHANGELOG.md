@@ -18,6 +18,10 @@
   - A `with` that is not a list.
 - Add `Context::resolve_field`, `Context::resolve_field_or` and `builder::check_keys`, to get the same
   errors in manual blueprints.
+- `#[blueprint(with = "name", Wrapper::new(view))]` defines a wrapper for the `with` list of a config.
+- `#[blueprint(on_err = "message")]` on a field allows a setter that returns a `Result`.
+- The wrappers `circular_focus` and `scroll` accept a variable, such as the parameter of a template.
+  The key `tab` of `circular_focus` is optional.
 - `#[blueprint]` works on enums outside of `cursive_core`, and on fields with names such as `r#type`.
   Fix `config = false`, also together with `default`.
 - `#[callback_helpers]` works on functions with `impl Fn()` callbacks, and with `mut` arguments.

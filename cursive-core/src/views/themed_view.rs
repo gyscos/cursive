@@ -49,7 +49,5 @@ struct Blueprint {
     theme: crate::theme::Theme,
 }
 
-crate::manual_blueprint!(with theme, |config, context| {
-    let theme = context.resolve(config)?;
-    Ok(move |view| ThemedView::new(theme, view))
-});
+#[crate::blueprint(with = "theme", ThemedView::new(theme, view))]
+struct Theme(crate::theme::Theme);

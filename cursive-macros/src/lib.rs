@@ -99,6 +99,27 @@ pub fn callback_helpers(_attrs: TokenStream, item: TokenStream) -> TokenStream {
 /// * Look for a `content` key in the given config.
 /// * Try to resolve the associated value to a `StyledString`.
 /// * Call `set_content` on the base with the resulting `StyledString`.
+///
+/// # Wrappers
+///
+/// With `with = "name"` as first argument, the blueprint defines a wrapper for the `with` list of a
+/// config. The expression must use `view`, which is the wrapped view.
+///
+/// ```rust,ignore
+/// #[cursive::blueprint(with = "panel", Panel::new(view))]
+/// struct BlueprintForPanel {
+///   title: Option<StyledString>,
+/// }
+/// ```
+///
+/// # Setters that can fail
+///
+/// If a setter returns a `Result`, `on_err` gives the message to show for an error:
+///
+/// ```rust,ignore
+/// #[blueprint(on_err = "Must be smaller than the number of tabs")]
+/// active: Option<usize>,
+/// ```
 #[proc_macro_attribute]
 pub fn blueprint(attrs: TokenStream, item: TokenStream) -> TokenStream {
     builder::blueprint(attrs.into(), item.into()).into()

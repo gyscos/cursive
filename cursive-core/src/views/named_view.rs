@@ -145,10 +145,8 @@ struct Blueprint {
     view: crate::views::BoxedView,
 }
 
-crate::manual_blueprint!(with name, |config, context| {
-    let name: String = context.resolve(config)?;
-    Ok(|view| NamedView::new(name, view))
-});
+#[crate::blueprint(with = "name", NamedView::new(name, view))]
+struct Name(String);
 
 /*
 crate::manual_blueprint!(NamedView, |config, context| {

@@ -1091,19 +1091,21 @@ mod tests {
     }
 }
 
-crate::manual_blueprint!(StackView, |config, context| {
-    crate::builder::check_keys(config, &["children", "with"])?;
-    let mut stack = StackView::new();
-
+#[crate::blueprint(StackView::new())]
+struct Blueprint {
     // TODO: Use `layers`?
     // Start from the top? (So the yaml file looks like the actual stack?)
     // Use `top_to_bottom` field name to make this clear?
-    if let Some(children) = context.resolve_field(config, "children")? {
-        stack.layers = children;
-    }
+    #[blueprint(setter = set_layers)]
+    children: Option<Vec<Child>>,
+}
 
-    Ok(stack)
-});
+#[cfg(feature = "builder")]
+impl StackView {
+    fn set_layers(&mut self, layers: Vec<Child>) {
+        self.layers = layers;
+    }
+}
 
 #[cfg(feature = "builder")]
 impl crate::builder::Resolvable for Placement {

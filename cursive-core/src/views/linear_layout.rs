@@ -923,52 +923,20 @@ impl View for LinearLayout {
     }
 }
 
-/*
 #[crate::blueprint(LinearLayout::new(orientation))]
 struct Blueprint {
+    #[blueprint(default = direction::Orientation::Vertical)]
     orientation: direction::Orientation,
 
-    #[blueprint(foreach=add_child)]
-    children: Vec<crate::views::BoxedView>,
+    #[blueprint(foreach = add_child)]
+    children: Option<Vec<crate::views::BoxedView>>,
 
     #[blueprint(
-        set_focus_index,
-        on_err="LinearLayout.focus cannot be larger than the number of views.",
+        setter = set_focus_index,
+        on_err = "Must be the index of a child that takes the focus",
     )]
     focus: Option<usize>,
 }
-*/
-
-crate::manual_blueprint!(LinearLayout, |config, context| {
-    use crate::builder::{Error, check_keys};
-
-    check_keys(config, &["orientation", "children", "focus", "with"])?;
-
-    let orientation =
-        context.resolve_field_or(config, "orientation", direction::Orientation::Vertical)?;
-
-    let mut layout = LinearLayout::new(orientation);
-
-    let children: Option<Vec<crate::views::BoxedView>> =
-        context.resolve_field(config, "children")?;
-    if let Some(children) = children {
-        for child in children {
-            layout.add_child(child);
-        }
-    }
-
-    if let Some(focus) = context.resolve_field(config, "focus")? {
-        layout.set_focus_index(focus).map_err(|_| {
-            Error::invalid_config(
-                "Must be the index of a child that takes the focus",
-                &config["focus"],
-            )
-            .in_field("focus")
-        })?;
-    }
-
-    Ok(layout)
-});
 
 #[cfg(test)]
 mod tests {

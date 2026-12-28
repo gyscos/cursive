@@ -61,10 +61,40 @@ fn looks_inferred(ty: &syn::Type) -> bool {
     }
 }
 
+/// The name of the wrapped view in the expression of a wrapper.
+const WRAPPED_VIEW: &str = "view";
+
+/// What a blueprint makes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    View,
+    /// A function that wraps a view, for the `with` list of a config.
+    Wrapper,
+}
+
+impl Target {
+    /// Returns the expression for the result, from the code that builds the view.
+    fn build(self, code: TokenStream, root: &TokenStream) -> TokenStream {
+        match self {
+            Self::View => quote! {{ #code }},
+            Self::Wrapper => {
+                let view = local_ident(WRAPPED_VIEW, Span::call_site());
+                let boxed_view = quote! { #root::views::BoxedView };
+                // The variants of an enum have different closures, but need the same type.
+                quote! {
+                    ::std::boxed::Box::new(move |#view: #boxed_view| { #code })
+                        as ::std::boxed::Box<
+                            dyn ::std::ops::FnOnce(#boxed_view) -> _ + ::std::marker::Send
+                        >
+                }
+            }
+        }
+    }
+}
+
 fn parse_enum(
     item: &syn::ItemEnum,
-    params: &HashSet<String>,
-    base: &syn::Expr,
+    attributes: &BlueprintAttributes,
     root: &TokenStream,
 ) -> syn::Result<TokenStream> {
     // Try to find disjoint set of config targets
@@ -79,9 +109,11 @@ fn parse_enum(
         // - Object (struct)
         if let syn::Fields::Unit = variant.fields {
             // Null?
+            let base = &attributes.base;
+            let result = attributes.target.build(quote! { #base }, root);
             cases.push(quote! {
                 if config.is_null() {
-                    return Ok({#base});
+                    return Ok(#result);
                 }
             });
             continue;
@@ -97,10 +129,10 @@ fn parse_enum(
             ));
         }
 
-        let consumer = parse_struct(&variant.fields, params, &variant.ident, base, root)?;
+        let consumer = parse_struct(&variant.fields, &variant.ident, attributes, root)?;
         cases.push(quote! {
             match || -> Result<_, #root::builder::Error> {
-                Ok({#consumer})
+                Ok({ #consumer })
             }() {
                 Ok(res) => return Ok(res),
                 Err(err) => errors.push(err),
@@ -127,6 +159,7 @@ fn parse_enum(
 //      foreach = add_stuff,
 //      callback = true,
 //      default = Foo::default(),
+//      on_err = "Must be an index",
 // )]
 struct VariableSpecs {
     no_config: bool,
@@ -135,6 +168,7 @@ struct VariableSpecs {
     callback: Option<bool>,
     config_name: Option<String>,
     default: Option<syn::Expr>,
+    on_err: Option<syn::LitStr>,
 }
 
 struct Variable {
@@ -147,6 +181,9 @@ struct Variable {
 
     // How to consume the data (set some fields?)
     consumer: Consumer,
+
+    // Message to show when the setter returns an error.
+    on_err: Option<syn::LitStr>,
 }
 
 struct Loader {
@@ -210,6 +247,7 @@ impl VariableSpecs {
             callback: None,
             config_name: None,
             default: None,
+            on_err: None,
         };
         // Look for an explicit #[blueprint]
         for attr in &field.attrs {
@@ -245,9 +283,12 @@ impl VariableSpecs {
                     let value = meta.value()?;
                     let name: syn::LitStr = value.parse()?;
                     result.config_name = Some(name.value());
+                } else if meta.path.is_ident("on_err") {
+                    let value = meta.value()?;
+                    result.on_err = Some(value.parse()?);
                 } else {
                     return Err(meta.error(
-                        "unknown key: expected `config`, `foreach`, `setter`, `callback`, `default` or `config_name`",
+                        "unknown key: expected `config`, `foreach`, `setter`, `callback`, `default`, `config_name` or `on_err`",
                     ));
                 }
                 Ok(())
@@ -272,14 +313,33 @@ impl Variable {
         self.loader.load(&self.ident, root)
     }
 
-    fn consume(&self, base_ident: &syn::Ident) -> TokenStream {
-        self.consumer.consume(base_ident, &self.ident)
+    fn consume(&self, base_ident: &syn::Ident, root: &TokenStream) -> TokenStream {
+        let on_err = self
+            .on_err
+            .as_ref()
+            .map(|message| self.report_error(message, root));
+        self.consumer
+            .consume(base_ident, &self.ident, on_err.as_ref())
+    }
+
+    /// Returns the code to add after the call of a setter that can fail.
+    fn report_error(&self, message: &syn::LitStr, root: &TokenStream) -> TokenStream {
+        let error = quote! { #root::builder::Error };
+        let error = match &self.loader.config_name {
+            Some(name) => quote! {
+                #error::invalid_config(#message, &config[#name]).in_field(#name)
+            },
+            None => quote! { #error::invalid_config(#message, config) },
+        };
+        // If the setter cannot fail, the compiler reports it on the message.
+        let span = message.span().resolved_at(Span::call_site());
+        quote_spanned! {span=> .map_err(|_| #error)? }
     }
 
     fn parse(
         field: &syn::Field,
         struct_name: &syn::Ident,
-        constructor_fields: &HashSet<String>,
+        attributes: &BlueprintAttributes,
     ) -> syn::Result<Self> {
         // First: is it one of the constructor fields? If so, skip the setter.
         let specs = VariableSpecs::parse(field)?;
@@ -315,8 +375,29 @@ impl Variable {
         let span = span.resolved_at(Span::call_site());
         let ident = local_ident(&parameter_name, span);
 
+        if attributes.target == Target::Wrapper {
+            if parameter_name == WRAPPED_VIEW {
+                return Err(syn::Error::new(
+                    span,
+                    "in a wrapper, `view` is the wrapped view: use another name",
+                ));
+            }
+            if let Some(on_err) = &specs.on_err {
+                return Err(syn::Error::new_spanned(
+                    on_err,
+                    "a wrapper cannot fail: check the value when it is loaded",
+                ));
+            }
+        }
+
         // Only one of setter/foreach/callback.
-        let mut consumer = if constructor_fields.contains(&parameter_name) {
+        let mut consumer = if attributes.base_parameters.contains(&parameter_name) {
+            if let Some(on_err) = &specs.on_err {
+                return Err(syn::Error::new_spanned(
+                    on_err,
+                    "`on_err` needs a setter, but this field is an argument of the constructor",
+                ));
+            }
             Consumer::Noop
         } else {
             let inferred_type = looks_inferred(&field.ty);
@@ -343,6 +424,7 @@ impl Variable {
             consumer,
             loader,
             ident,
+            on_err: specs.on_err,
         })
     }
 }
@@ -359,17 +441,13 @@ impl Setter {
         match self {
             Self::Call(call) => {
                 // Here we don't care about the field ident.
-                quote! {
-                    #base_ident.#call;
-                }
+                quote! { #base_ident.#call }
             }
             Self::Ident(function) => {
                 // An error can cover the whole call, so all of it must be at the same location.
                 let span = field_ident.span();
                 let base_ident = syn::Ident::new(&base_ident.to_string(), span);
-                quote_spanned! {span=>
-                    #base_ident.#function(#field_ident);
-                }
+                quote_spanned! {span=> #base_ident.#function(#field_ident) }
             }
         }
     }
@@ -423,12 +501,23 @@ enum Consumer {
 }
 
 impl Consumer {
-    fn consume(&self, base_ident: &syn::Ident, field_ident: &syn::Ident) -> TokenStream {
+    /// Returns the code that uses the variable.
+    ///
+    /// `on_err` is the code to add after the call of a setter.
+    fn consume(
+        &self,
+        base_ident: &syn::Ident,
+        field_ident: &syn::Ident,
+        on_err: Option<&TokenStream>,
+    ) -> TokenStream {
         match self {
             Consumer::Noop => quote! {},
-            Consumer::Setter(setter) => setter.consume(base_ident, field_ident),
+            Consumer::Setter(setter) => {
+                let call = setter.consume(base_ident, field_ident);
+                quote! { #call #on_err; }
+            }
             Consumer::Opt(consumer) => {
-                let consumer = consumer.consume(base_ident, field_ident);
+                let consumer = consumer.consume(base_ident, field_ident, on_err);
                 quote! {
                     if let Some(#field_ident) = #field_ident {
                         #consumer
@@ -436,7 +525,7 @@ impl Consumer {
                 }
             }
             Consumer::ForEach(consumer) => {
-                let consumer = consumer.consume(base_ident, field_ident);
+                let consumer = consumer.consume(base_ident, field_ident, on_err);
                 quote! {
                     for #field_ident in #field_ident {
                         #consumer
@@ -493,35 +582,41 @@ impl Consumer {
 }
 
 // Returns the code that refuses unknown keys in the config.
-fn check_keys(vars: &[Variable], root: &TokenStream) -> TokenStream {
+fn check_keys(vars: &[Variable], target: Target, root: &TokenStream) -> TokenStream {
+    // Every view can have wrappers.
+    let with = match target {
+        Target::View => Some("with"),
+        Target::Wrapper => None,
+    };
     let keys: Option<Vec<_>> = vars
         .iter()
-        .map(|var| var.loader.config_name.as_ref())
+        .map(|var| var.loader.config_name.as_deref())
+        .chain(with.map(Some))
         .collect();
     // A variable without a name reads the entire config, so any key can be valid.
     keys.map_or_else(TokenStream::new, |keys| {
-        quote! { #root::builder::check_keys(config, &[#(#keys,)* "with"])?; }
+        quote! { #root::builder::check_keys(config, &[#(#keys),*])?; }
     })
 }
 
 // Returns the quote!d code to build the object using this struct.
 fn parse_struct(
     fields: &syn::Fields,
-    parameter_names: &HashSet<String>,
     struct_name: &syn::Ident,
-    base: &syn::Expr,
+    attributes: &BlueprintAttributes,
     root: &TokenStream,
 ) -> syn::Result<TokenStream> {
-    // Assert: no generic?
+    let BlueprintAttributes { base, target, .. } = attributes;
 
     let fields = match fields {
         syn::Fields::Named(fields) => &fields.named,
         syn::Fields::Unnamed(fields) => &fields.unnamed,
         syn::Fields::Unit => {
-            let check_keys = check_keys(&[], root);
+            let check_keys = check_keys(&[], *target, root);
+            let result = target.build(quote! { #base }, root);
             return Ok(quote! {
                 #check_keys
-                #base
+                #result
             });
         }
     };
@@ -533,23 +628,32 @@ fn parse_struct(
 
     let vars: Vec<Variable> = fields
         .iter()
-        .map(|field| Variable::parse(field, struct_name, parameter_names))
+        .map(|field| Variable::parse(field, struct_name, attributes))
         .collect::<Result<_, _>>()?;
 
-    let check_keys = check_keys(&vars, root);
+    let check_keys = check_keys(&vars, *target, root);
     let loaders: Vec<_> = vars.iter().map(|var| var.load(root)).collect();
-    let consumers: Vec<_> = vars.iter().map(|var| var.consume(&base_ident)).collect();
+    let consumers: Vec<_> = vars
+        .iter()
+        .map(|var| var.consume(&base_ident, root))
+        .collect();
+    let result = target.build(
+        quote! {
+            let mut #base_ident = #base ;
+
+            #(#consumers)*
+
+            #base_ident
+        },
+        root,
+    );
 
     Ok(quote! {
         #check_keys
 
         #(#loaders)*
 
-        let mut #base_ident = #base ;
-
-        #(#consumers)*
-
-        #base_ident
+        #result
     })
 }
 
@@ -565,6 +669,8 @@ struct BlueprintAttributes {
 
     // Name for the blueprint.
     name: syn::Ident,
+
+    target: Target,
 }
 
 fn find_parameters(expr: &syn::Expr, parameters: &mut HashSet<String>) {
@@ -601,6 +707,8 @@ fn find_parameters(expr: &syn::Expr, parameters: &mut HashSet<String>) {
                 find_parameters(bound, parameters);
             }
         }
+        // Handle `var1.field`
+        syn::Expr::Field(syn::ExprField { base, .. }) => find_parameters(base, parameters),
         _ => (),
     }
 }
@@ -625,7 +733,24 @@ fn base_default_name(expr: &syn::Expr) -> Option<syn::Ident> {
 impl syn::parse::Parse for BlueprintAttributes {
     // Parse attributes for a blueprint. Ex:
     // #[blueprint(TextView::new(content), name="Text")]
+    // #[blueprint(with = "panel", Panel::new(view))]
     fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        let wrapper_name = if input.peek(syn::Ident) && input.peek2(syn::Token![=]) {
+            let path: syn::Path = input.parse()?;
+            if !path.is_ident("with") {
+                return Err(syn::Error::new_spanned(
+                    path,
+                    "expected `with`, or an expression that builds the view",
+                ));
+            }
+            let _equal: syn::Token![=] = input.parse()?;
+            let name = parse_name(input)?;
+            let _comma: syn::Token![,] = input.parse()?;
+            Some(name)
+        } else {
+            None
+        };
+
         let base: syn::Expr = input.parse()?;
 
         let mut base_parameters = HashSet::new();
@@ -646,12 +771,21 @@ impl syn::parse::Parse for BlueprintAttributes {
                     "unknown key: expected `name`",
                 ));
             }
+            if wrapper_name.is_some() {
+                return Err(syn::Error::new_spanned(
+                    path,
+                    "`with` already gives the name of this wrapper",
+                ));
+            }
             let _equal: syn::Token![=] = input.parse()?;
-            let value: syn::LitStr = input.parse()?;
-            name = Some(value.parse_with(syn::Ident::parse_any).map_err(|_| {
-                syn::Error::new_spanned(&value, "the name of a blueprint must be an identifier")
-            })?);
+            name = Some(parse_name(input)?);
         }
+
+        let target = match &wrapper_name {
+            Some(_) => Target::Wrapper,
+            None => Target::View,
+        };
+        let name = wrapper_name.or(name);
 
         let name = name.ok_or_else(|| {
             syn::Error::new_spanned(
@@ -664,8 +798,16 @@ impl syn::parse::Parse for BlueprintAttributes {
             base,
             base_parameters,
             name,
+            target,
         })
     }
+}
+
+fn parse_name(input: syn::parse::ParseStream<'_>) -> syn::Result<syn::Ident> {
+    let value: syn::LitStr = input.parse()?;
+    value
+        .parse_with(syn::Ident::parse_any)
+        .map_err(|_| syn::Error::new_spanned(&value, "the name of a blueprint must be an identifier"))
 }
 
 pub fn blueprint(attrs: TokenStream, item: TokenStream) -> TokenStream {
@@ -735,18 +877,12 @@ fn expand(attrs: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
             //     // Plan B: try enums one by one until one works
             //     unimplemented!();
             // }
-            parse_enum(item, &attributes.base_parameters, &attributes.base, &root)?
+            parse_enum(item, &attributes, &root)?
         }
         syn::Item::Struct(item) => {
             check_not_generic(&item.generics)?;
 
-            parse_struct(
-                &item.fields,
-                &attributes.base_parameters,
-                &item.ident,
-                &attributes.base,
-                &root,
-            )?
+            parse_struct(&item.fields, &item.ident, &attributes, &root)?
         }
         _ => {
             return Err(syn::Error::new_spanned(
@@ -757,8 +893,12 @@ fn expand(attrs: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
     };
 
     let name = &attributes.name;
+    let with = match attributes.target {
+        Target::View => None,
+        Target::Wrapper => Some(quote! { with }),
+    };
     Ok(quote! {
-        #root::manual_blueprint!(#name, |config, context| {
+        #root::manual_blueprint!(#with #name, |config, context| {
             Ok({ #builder })
         });
     })
@@ -813,6 +953,7 @@ mod tests {
             ("foreach = V::add(a)", "V::add(a)", "expected a method"),
             ("setter = set_a, foreach = add", "add", "`foreach` cannot"),
             ("callback = true, setter = add", "add", "`callback = true`"),
+            ("on_err = 3", "3", "expected string literal"),
         ] {
             field_error(attribute).check(code, message);
         }
@@ -825,8 +966,34 @@ mod tests {
                 "must be an identifier",
             ),
             ("make()", "make()", "cannot find a name"),
+            ("name = \"X\", V::new()", "name", "expected `with`"),
+            ("with = \"my view\", V::new(view)", "\"my view\"", "must be an identifier"),
+            ("with = \"v\", V::new(view), name = \"X\"", "name", "`with` already"),
         ] {
             error(attributes, "struct B { a: u64 }").check(code, message);
+        }
+
+        for (attributes, item, code, message) in [
+            (
+                "with = \"v\", V::new(view)",
+                "struct B { view: u64 }",
+                "view",
+                "is the wrapped view",
+            ),
+            (
+                "with = \"v\", V::new(view)",
+                "struct B { #[blueprint(on_err = \"no\")] a: u64 }",
+                "\"no\"",
+                "cannot fail",
+            ),
+            (
+                "V::new(a)",
+                "struct B { #[blueprint(on_err = \"no\")] a: u64 }",
+                "\"no\"",
+                "needs a setter",
+            ),
+        ] {
+            error(attributes, item).check(code, message);
         }
 
         for (item, code, message) in [

@@ -44,7 +44,5 @@ struct Blueprint {
     view: crate::views::BoxedView,
 }
 
-crate::manual_blueprint!(with tracked, |config, _| {
-    crate::builder::check_keys(config, &[])?;
-    Ok(TrackedView::new)
-});
+#[crate::blueprint(with = "tracked", TrackedView::new(view))]
+struct Wrapper;

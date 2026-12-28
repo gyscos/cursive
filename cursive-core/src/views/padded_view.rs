@@ -88,7 +88,5 @@ struct Blueprint {
     view: crate::views::BoxedView,
 }
 
-crate::manual_blueprint!(with padding, |config, context| {
-    let margins = context.resolve(config)?;
-    Ok(move |view| PaddedView::new(margins, view))
-});
+#[crate::blueprint(with = "padding", PaddedView::new(margins, view))]
+struct Margins(Margins);

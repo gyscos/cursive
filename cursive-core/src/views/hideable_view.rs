@@ -151,9 +151,7 @@ struct Blueprint {
     visible: Option<bool>,
 }
 
-crate::manual_blueprint!(with hideable, |config, context| {
-    crate::builder::check_keys(config, &["visible"])?;
-    let visible: Option<bool> = context.resolve_field(config, "visible")?;
-
-    Ok(move |view| HideableView::new(view).visible(visible.unwrap_or(true)))
-});
+#[crate::blueprint(with = "hideable", HideableView::new(view))]
+struct Wrapper {
+    visible: Option<bool>,
+}

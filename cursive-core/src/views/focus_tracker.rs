@@ -95,22 +95,9 @@ struct Blueprint {
     on_focus_lost: Option<_>,
 }
 
-crate::manual_blueprint!(with focus_tracker, |config, context| {
-    crate::builder::check_keys(config, &["on_focus", "on_focus_lost"])?;
-    let on_focus = context.resolve_field(config, "on_focus")?;
-    let on_focus_lost = context.resolve_field(config, "on_focus_lost")?;
+#[crate::blueprint(with = "focus_tracker", FocusTracker::new(view))]
+struct Wrapper {
+    on_focus: Option<_>,
 
-    Ok(move |view| {
-        let mut tracker = FocusTracker::new(view);
-
-        if let Some(on_focus) = on_focus {
-            tracker.set_on_focus_cb(on_focus);
-        }
-
-        if let Some(on_focus_lost) = on_focus_lost {
-            tracker.set_on_focus_lost_cb(on_focus_lost);
-        }
-
-        tracker
-    })
-});
+    on_focus_lost: Option<_>,
+}

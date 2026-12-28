@@ -79,7 +79,5 @@ impl View for DebugView {
     }
 }
 
-crate::manual_blueprint!(DebugView, |config, _| {
-    crate::builder::check_keys(config, &["with"])?;
-    Ok(DebugView::new())
-});
+#[crate::blueprint(DebugView::new())]
+struct Blueprint;

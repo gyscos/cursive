@@ -71,13 +71,5 @@ struct Blueprint {
     on_layout: Option<_>,
 }
 
-crate::manual_blueprint!(with on_layout, |config, context| {
-    let callback = context.resolve(config)?;
-    Ok(move |view| {
-        let mut view = OnLayoutView::wrap(view);
-        if let Some(callback) = callback {
-            view.set_on_layout_cb(callback);
-        }
-        view
-    })
-});
+#[crate::blueprint(with = "on_layout", OnLayoutView::wrap(view))]
+struct Callback(#[blueprint(setter = set_on_layout_cb)] Option<_>);

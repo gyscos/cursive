@@ -38,7 +38,5 @@ struct Blueprint {
     view: crate::views::BoxedView,
 }
 
-crate::manual_blueprint!(with last_size, |config, _| {
-    crate::builder::check_keys(config, &[])?;
-    Ok(LastSizeView::new)
-});
+#[crate::blueprint(with = "last_size", LastSizeView::new(view))]
+struct Wrapper;
