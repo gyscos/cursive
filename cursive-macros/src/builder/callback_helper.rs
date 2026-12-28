@@ -335,22 +335,20 @@ This is mostly useful when using this view in a template."#
 
     let return_type = &signature.output;
 
-    let args_signature = signature.inputs.iter().map(|arg| {
-        if let syn::FnArg::Typed(arg) = arg
-            && let syn::Pat::Ident(pat) = arg.pat.as_ref()
-        {
-            let name = &pat.ident;
-            if name == cb_arg_name {
-                return quote! { #name: #dyn_type };
+    // The setter only forwards its arguments: leave out `mut` and `ref`.
+    let args_signature = signature.inputs.iter().cloned().map(|mut arg| {
+        match &mut arg {
+            syn::FnArg::Receiver(receiver) => receiver.mutability = None,
+            syn::FnArg::Typed(arg) => {
+                if let syn::Pat::Ident(pat) = arg.pat.as_mut() {
+                    if &pat.ident == cb_arg_name {
+                        return quote! { #cb_arg_name: #dyn_type };
+                    }
+                    pat.mutability = None;
+                    pat.by_ref = None;
+                }
             }
-            // Leave out `mut`: the setter only forwards the argument.
-            let mut arg = arg.clone();
-            if let syn::Pat::Ident(pat) = arg.pat.as_mut() {
-                pat.mutability = None;
-            }
-            return quote! { #arg };
         }
-
         quote! { #arg }
     });
 
@@ -389,9 +387,11 @@ This is mostly useful when using this view in a template."#
             syn::WherePredicate::Type(syn::PredicateType {
                 bounded_ty: syn::Type::Path(path),
                 ..
-            }) => callback
-                .type_name
-                .is_none_or(|name| !path.path.is_ident(name)),
+            }) => {
+                // `F`, or a path such as `F::Output`.
+                let first = path.path.segments.first();
+                first.map(|segment| &segment.ident) != callback.type_name
+            }
             predicate => type_name
                 .as_ref()
                 .is_none_or(|name| !names(predicate).contains(name)),

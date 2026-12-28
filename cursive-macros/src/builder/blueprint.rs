@@ -446,7 +446,16 @@ impl Consumer {
         parameter_name: &str,
         span: Span,
     ) -> syn::Result<Self> {
-        let explicit = match (&specs.setter, &specs.foreach) {
+        if specs.callback == Some(true)
+            && let Some(setter) = specs.setter.as_ref().or(specs.foreach.as_ref())
+        {
+            return Err(syn::Error::new_spanned(
+                setter,
+                "`callback = true` already selects the setter: remove one of them",
+            ));
+        }
+
+        match (&specs.setter, &specs.foreach) {
             (Some(_), Some(foreach)) => {
                 return Err(syn::Error::new_spanned(
                     foreach,
@@ -454,24 +463,14 @@ impl Consumer {
                 ));
             }
             // Explicit setter function
-            (Some(setter), None) => Some((setter, Consumer::Setter(Setter::parse(setter)?))),
+            (Some(setter), None) => return Ok(Consumer::Setter(Setter::parse(setter)?)),
             // Foreach function (like `add_item`)
             // TODO: Check that the type is iterable? A Vec?
             (None, Some(foreach)) => {
                 let setter = Consumer::Setter(Setter::parse(foreach)?);
-                Some((foreach, Consumer::ForEach(Box::new(setter))))
+                return Ok(Consumer::ForEach(Box::new(setter)));
             }
-            (None, None) => None,
-        };
-
-        if let Some((expr, consumer)) = explicit {
-            if specs.callback == Some(true) {
-                return Err(syn::Error::new_spanned(
-                    expr,
-                    "`callback = true` already selects the setter: remove one of them",
-                ));
-            }
-            return Ok(consumer);
+            (None, None) => (),
         }
 
         // Callback flag means we use the callback_helper-generated `_cb` setter.
@@ -773,6 +772,7 @@ mod tests {
             ("struct B { on_a: Option<_> }", "set_on_a_cb", "on_a"),
             ("enum B { Content(String) }", "set_content", "Content"),
             ("enum B { Type(String) }", "set_type", "Type"),
+            ("enum B { Super(String) }", "set_super", "Super"),
         ] {
             let output = expand(tokens("V::new()"), tokens(item)).unwrap();
             let span = find(output, setter).unwrap();

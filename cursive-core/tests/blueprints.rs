@@ -81,7 +81,7 @@ impl Shape for u64 {
 }
 
 /// Functions with callbacks that depend on other generics.
-struct Callbacks;
+struct Callbacks(u64);
 
 impl Callbacks {
     // The callback does not use `U`.
@@ -115,6 +115,21 @@ impl Callbacks {
         T: Clone + 'static,
     {
         callback(&item.clone())
+    }
+
+    #[cursive_core::callback_helpers]
+    fn with_self(mut self, callback: impl Fn(u64) -> u64 + 'static) -> Self {
+        self.0 = callback(self.0);
+        self
+    }
+
+    #[cursive_core::callback_helpers]
+    fn with_array<'a, const N: usize, F>(items: &'a [u64; N], callback: F) -> u64
+    where
+        F: Fn(&'a [u64; N]) -> u64,
+        F::Output: Copy,
+    {
+        callback(items)
     }
 
     // Neither `T` nor the callback has to be `'static`.
@@ -219,6 +234,12 @@ fn an_enum_uses_the_first_variant_that_matches() {
 
 #[test]
 fn callback_helpers_keep_the_bounds_of_the_callback() {
+    let double = Callbacks::with_self_cb(|number| number * 2);
+    assert_eq!(Callbacks(2).with_self_with_cb(double).0, 4);
+
+    let sum = Callbacks::with_array_cb(|items: &[u64; 2]| items.iter().sum());
+    assert_eq!(Callbacks::with_array_with_cb(&[1, 2], sum), 3);
+
     let is_first = Callbacks::with_impl_cb(|item: &u64| *item == 1);
     assert!(Callbacks::with_impl_with_cb(1, is_first));
 

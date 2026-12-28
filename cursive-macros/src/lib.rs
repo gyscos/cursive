@@ -39,6 +39,8 @@ mod builder;
 ///
 /// * The wrapped function doesn't even have to take `self`, it can be a "static"
 ///   constructor method.
+/// * The `maker` function has no `where` clause. If the callback needs a bound, such as `T: Iterator`
+///   for `F: Fn(T::Item)`, write it as `<T: Iterator, F>`.
 /// * The `maker` function always takes a `Fn`, not a `FnMut` or `FnOnce`.
 ///   Use the `cursive::immut1!` (and others) macros to wrap a `FnMut` if you need it.
 ///
