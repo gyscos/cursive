@@ -87,6 +87,16 @@ fn parse_enum(
             continue;
         }
 
+        if let syn::Fields::Unnamed(fields) = &variant.fields
+            && fields.unnamed.len() != 1
+        {
+            // TODO: load them from an array?
+            return Err(syn::Error::new_spanned(
+                fields,
+                "expected exactly one unnamed field: use named fields instead",
+            ));
+        }
+
         let consumer = parse_struct(&variant.fields, params, &variant.ident, base, root)?;
         cases.push(quote! {
             match || -> Result<_, #root::builder::Error> {
@@ -154,11 +164,7 @@ struct Loader {
 }
 
 impl Loader {
-    fn load(
-        &self,
-        ident: &syn::Ident,
-        root: &TokenStream,
-    ) -> TokenStream {
+    fn load(&self, ident: &syn::Ident, root: &TokenStream) -> TokenStream {
         let ty = &self.ty;
         let mut resolve_type = quote! { #ty };
         let mut suffix = quote! {};
@@ -181,7 +187,6 @@ impl Loader {
 
         // Some constructor require &mut access to the fields
         quote! {
-            #[allow(unused_mut)]
             let mut #ident: #ty =
                 context.resolve::<#resolve_type>(
                     #config
@@ -247,6 +252,18 @@ impl VariableSpecs {
     }
 }
 
+/// Returns an identifier for a variable, also if the name is a keyword.
+fn local_ident(name: &str, span: Span) -> syn::Ident {
+    if syn::parse_str::<syn::Ident>(name).is_ok() {
+        return syn::Ident::new(name, span);
+    }
+    match name {
+        // These cannot be raw identifiers.
+        "self" | "super" | "crate" => format_ident!("{name}_", span = span),
+        _ => syn::Ident::new_raw(name, span),
+    }
+}
+
 impl Variable {
     fn load(&self, root: &TokenStream) -> TokenStream {
         self.loader.load(&self.ident, root)
@@ -283,23 +300,24 @@ impl Variable {
         //      For this, we need to know the name of the "struct" (here `Content`),
         //      since the field itself (`String`) is unnamed.
 
-        // The generated names use the location of the original one, so that the compiler reports a
-        // missing setter or a wrong type there.
-        let ident = match field.ident {
-            Some(ref ident) => ident.clone(),
-            None => {
-                let name = struct_name.unraw().to_string().to_lowercase();
-                syn::Ident::new(&name, struct_name.span())
-            }
+        let (parameter_name, span) = match field.ident {
+            Some(ref ident) => (ident.unraw().to_string(), ident.span()),
+            None => (
+                struct_name.unraw().to_string().to_lowercase(),
+                struct_name.span(),
+            ),
         };
-        let parameter_name = ident.unraw().to_string();
+        // With this location, the compiler reports a missing setter or a wrong type on the field.
+        // It is still generated code, so the lints for user code do not apply.
+        let span = span.resolved_at(Span::call_site());
+        let ident = local_ident(&parameter_name, span);
 
         // Only one of setter/foreach/callback.
         let mut consumer = if constructor_fields.contains(&parameter_name) {
             Consumer::Noop
         } else {
             let inferred_type = looks_inferred(&field.ty);
-            Consumer::parse(&specs, inferred_type, &ident)?
+            Consumer::parse(&specs, inferred_type, &parameter_name, span)?
         };
 
         // Some types have special handling
@@ -334,11 +352,7 @@ enum Setter {
 }
 
 impl Setter {
-    fn consume(
-        &self,
-        base_ident: &syn::Ident,
-        field_ident: &syn::Ident,
-    ) -> TokenStream {
+    fn consume(&self, base_ident: &syn::Ident, field_ident: &syn::Ident) -> TokenStream {
         match self {
             Self::Call(call) => {
                 // Here we don't care about the field ident.
@@ -362,9 +376,12 @@ impl Setter {
                 }
             }
             syn::Expr::Call(call) => {
-                if let syn::Expr::Path(path) = &*call.func
-                    && path.path.segments.len() == 1
-                {
+                let is_method = match &*call.func {
+                    syn::Expr::Path(path) => path.path.segments.len() == 1,
+                    // Such as a method that returns a closure: `method()(value)`.
+                    _ => true,
+                };
+                if is_method {
                     return Ok(Self::Call(call.clone()));
                 }
             }
@@ -400,11 +417,7 @@ enum Consumer {
 }
 
 impl Consumer {
-    fn consume(
-        &self,
-        base_ident: &syn::Ident,
-        field_ident: &syn::Ident,
-    ) -> TokenStream {
+    fn consume(&self, base_ident: &syn::Ident, field_ident: &syn::Ident) -> TokenStream {
         match self {
             Consumer::Noop => quote! {},
             Consumer::Setter(setter) => setter.consume(base_ident, field_ident),
@@ -430,7 +443,8 @@ impl Consumer {
     fn parse(
         specs: &VariableSpecs,
         inferred_type: bool,
-        ident: &syn::Ident,
+        parameter_name: &str,
+        span: Span,
     ) -> syn::Result<Self> {
         let explicit = match (&specs.setter, &specs.foreach) {
             (Some(_), Some(foreach)) => {
@@ -462,13 +476,14 @@ impl Consumer {
 
         // Callback flag means we use the callback_helper-generated `_cb` setter.
         // Otherwise, use a setter based on the ident.
-        // As an argument, `ident` gives its location to the new one, and loses its `r#`.
         let setter = if specs.callback.unwrap_or(inferred_type) {
-            format_ident!("set_{}_cb", ident)
+            format!("set_{parameter_name}_cb")
         } else {
-            format_ident!("set_{}", ident)
+            format!("set_{parameter_name}")
         };
-        Ok(Consumer::Setter(Setter::Ident(setter)))
+        Ok(Consumer::Setter(Setter::Ident(syn::Ident::new(
+            &setter, span,
+        ))))
     }
 }
 
@@ -484,16 +499,7 @@ fn parse_struct(
 
     let fields = match fields {
         syn::Fields::Named(fields) => &fields.named,
-        syn::Fields::Unnamed(fields) => {
-            if fields.unnamed.len() != 1 {
-                // TODO: load them from an array?
-                return Err(syn::Error::new_spanned(
-                    fields,
-                    "expected exactly one unnamed field: use named fields instead",
-                ));
-            }
-            &fields.unnamed
-        }
+        syn::Fields::Unnamed(fields) => &fields.unnamed,
         syn::Fields::Unit => {
             return Ok(quote! {
                 #base
@@ -668,12 +674,12 @@ fn expand(attrs: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
     // Only look for actual dependencies here: `FoundCrate::Itself` means we are building the crate
     // itself (or one of its examples/tests), and there `::cursive` would not resolve.
     // If we can't find any, assume it's building cursive_core itself.
-    let root = match ["cursive", "cursive_core", "cursive-core"].into_iter().find_map(|name| {
-        match proc_macro_crate::crate_name(name) {
+    let root = match ["cursive", "cursive_core", "cursive-core"]
+        .into_iter()
+        .find_map(|name| match proc_macro_crate::crate_name(name) {
             Ok(proc_macro_crate::FoundCrate::Name(name)) => Some(name),
             _ => None,
-        }
-    }) {
+        }) {
         Some(name) => {
             let root = syn::Ident::new(&name, Span::call_site());
             quote! { ::#root }
@@ -766,6 +772,7 @@ mod tests {
             ("struct B { r#type: u64 }", "set_type", "r#type"),
             ("struct B { on_a: Option<_> }", "set_on_a_cb", "on_a"),
             ("enum B { Content(String) }", "set_content", "Content"),
+            ("enum B { Type(String) }", "set_type", "Type"),
         ] {
             let output = expand(tokens("V::new()"), tokens(item)).unwrap();
             let span = find(output, setter).unwrap();
@@ -789,7 +796,11 @@ mod tests {
 
         for (attributes, code, message) in [
             ("V::new(), nmae = \"X\"", "nmae", "unknown key"),
-            ("V::new(), name = \"My View\"", "\"My View\"", "must be an identifier"),
+            (
+                "V::new(), name = \"My View\"",
+                "\"My View\"",
+                "must be an identifier",
+            ),
             ("make()", "make()", "cannot find a name"),
         ] {
             error(attributes, "struct B { a: u64 }").check(code, message);
@@ -798,7 +809,11 @@ mod tests {
         for (item, code, message) in [
             ("struct B<T> { a: T }", "<T>", "cannot be generic"),
             ("enum B<T> { A(T) }", "<T>", "cannot be generic"),
-            ("enum B { A(u64, u64) }", "(u64, u64)", "exactly one unnamed field"),
+            (
+                "enum B { A(u64, u64) }",
+                "(u64, u64)",
+                "exactly one unnamed field",
+            ),
             ("fn foo() {}", "fn foo() {}", "expected a struct or an enum"),
         ] {
             error("V::new()", item).check(code, message);

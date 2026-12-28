@@ -2,6 +2,7 @@ use proc_macro2::{Span, TokenStream, TokenTree};
 use quote::{ToTokens, format_ident, quote};
 
 use std::collections::HashSet;
+use syn::ext::IdentExt;
 
 /// The callback parameter of a function.
 struct CallbackParam<'a> {
@@ -126,21 +127,28 @@ fn param_name(param: &syn::GenericParam) -> String {
 
 /// Finds which of these generic parameters the given code uses.
 fn used_params(code: impl ToTokens, params: &HashSet<String>) -> HashSet<String> {
+    fn is_punct(token: Option<&TokenTree>, expected: char) -> bool {
+        matches!(token, Some(TokenTree::Punct(punct)) if punct.as_char() == expected)
+    }
+
     fn visit(tokens: TokenStream, params: &HashSet<String>, used: &mut HashSet<String>) {
-        let mut is_lifetime = false;
-        for token in tokens {
-            match &token {
+        let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+        for (i, token) in tokens.iter().enumerate() {
+            let before = |n| i.checked_sub(n).and_then(|i| tokens.get(i));
+            match token {
                 TokenTree::Group(group) => visit(group.stream(), params, used),
                 TokenTree::Ident(ident) => {
-                    let prefix = if is_lifetime { "'" } else { "" };
+                    // An associated type can have the same name: `T::Item` or `Iterator<Item = T>`.
+                    let is_associated = (is_punct(before(1), ':') && is_punct(before(2), ':'))
+                        || is_punct(tokens.get(i + 1), '=');
+                    let prefix = if is_punct(before(1), '\'') { "'" } else { "" };
                     let name = format!("{prefix}{ident}");
-                    if params.contains(&name) {
+                    if !is_associated && params.contains(&name) {
                         used.insert(name);
                     }
                 }
                 _ => (),
             }
-            is_lifetime = matches!(&token, TokenTree::Punct(punct) if punct.as_char() == '\'');
         }
     }
 
@@ -164,25 +172,33 @@ fn callback_generics(generics: &syn::Generics, callback: &syn::TraitBound) -> sy
         }
         let mut param = param.clone();
         if let syn::GenericParam::Type(param) = &mut param {
-            param.bounds = std::mem::take(&mut param.bounds)
-                .into_iter()
-                .filter(|bound| is_available(bound))
+            param.bounds = param
+                .bounds
+                .iter()
+                .filter(|b| is_available(b))
+                .cloned()
                 .collect();
-            // The trait object is `'static`, so its parameters must be too.
-            param.bounds.push(syn::parse_quote!('static));
         }
         result.params.push(param);
     }
 
-    if let Some(where_clause) = &generics.where_clause {
-        let predicates = where_clause.predicates.iter();
-        // The ones without any parameter are always true: they do not matter here.
-        let predicates = predicates
-            .filter(|predicate| is_available(predicate) && !used_params(predicate, &all).is_empty());
-        result
-            .make_where_clause()
-            .predicates
-            .extend(predicates.cloned());
+    for predicate in generics
+        .where_clause
+        .iter()
+        .flat_map(|clause| &clause.predicates)
+    {
+        let mut predicate = predicate.clone();
+        if let syn::WherePredicate::Type(predicate) = &mut predicate {
+            predicate.bounds = predicate
+                .bounds
+                .iter()
+                .filter(|b| is_available(b))
+                .cloned()
+                .collect();
+        }
+        if is_available(&predicate) {
+            result.make_where_clause().predicates.push(predicate);
+        }
     }
 
     result
@@ -319,7 +335,7 @@ fn expand(item: &TokenStream) -> syn::Result<TokenStream> {
 
     // set_on_foo | new
     let fn_ident = &signature.ident;
-    let fn_name = fn_ident.to_string();
+    let fn_name = fn_ident.unraw().to_string();
 
     // on_foo | new
     let (maker_name, setter_name) = match fn_name.strip_prefix("set_") {
@@ -414,13 +430,6 @@ This is mostly useful when using this view in a template."#
         .iter()
         .flat_map(|where_clause| &where_clause.predicates)
         .filter(|predicate| used_params(predicate, &type_name).is_empty());
-    // The trait object can only be `'static` if its parameters are.
-    let callback_types = signature
-        .generics
-        .type_params()
-        .map(|param| &param.ident)
-        .filter(|name| maker_generics.type_params().any(|param| param.ident == **name))
-        .filter(|name| Some(*name) != callback.type_name);
 
     // TODO: omit the Function's trait bound when we forward it
     // TODO: decide:
@@ -436,7 +445,6 @@ This is mostly useful when writing a cursive blueprint for this view."#
         pub fn #setter_ident < #(#generics),* > (#(#args_signature),*) #return_type
         where
             #(#where_clause,)*
-            #(#callback_types: 'static,)*
         {
 
             Self::#fn_ident(#(#args_call),*)
