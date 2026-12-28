@@ -1,5 +1,5 @@
 use proc_macro2::{Span, TokenStream};
-use quote::{format_ident, quote};
+use quote::quote;
 use syn::ext::IdentExt;
 
 use std::collections::HashSet;
@@ -182,7 +182,10 @@ impl Loader {
 
         if let Some(ref default) = self.default {
             resolve_type = quote! { Option<#resolve_type> };
-            suffix = quote! { .map(|value| value #suffix).unwrap_or_else(|| #default) };
+            let unwrap = self
+                .no_config
+                .then(|| quote! { .map(#root::builder::NoConfig::into_inner) });
+            suffix = quote! { #unwrap.unwrap_or_else(|| #default) };
         }
 
         // Some constructor require &mut access to the fields
@@ -252,14 +255,11 @@ impl VariableSpecs {
     }
 }
 
-/// Returns an identifier for a variable, also if the name is a keyword.
+/// Returns an identifier for a variable. It is always raw, because the name can be a keyword.
 fn local_ident(name: &str, span: Span) -> syn::Ident {
-    if syn::parse_str::<syn::Ident>(name).is_ok() {
-        return syn::Ident::new(name, span);
-    }
     match name {
         // These cannot be raw identifiers.
-        "self" | "super" | "crate" => format_ident!("{name}_", span = span),
+        "self" | "super" | "crate" => syn::Ident::new(&format!("{name}_"), span),
         _ => syn::Ident::new_raw(name, span),
     }
 }

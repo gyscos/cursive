@@ -73,7 +73,7 @@ macro_rules! sized_blueprint {
 sized_blueprint!(size);
 
 trait Shape {
-    type F;
+    type F: Copy;
 }
 
 impl Shape for u64 {
@@ -96,6 +96,17 @@ impl Callbacks {
         drop(callback);
         count += 1;
         count
+    }
+
+    // `Item` is a parameter and an associated type.
+    #[cursive_core::callback_helpers]
+    fn same_names<Item, I, F>(#[allow(non_snake_case)] maxItems: usize, items: I, callback: F)
+    where
+        Item: 'static,
+        I: Iterator<Item = Item> + 'static,
+        F: Fn(I::Item) + 'static,
+    {
+        items.take(maxItems).for_each(callback);
     }
 
     #[cursive_core::callback_helpers]
@@ -155,6 +166,19 @@ struct DefaultBlueprint {
     token: Token,
 }
 
+#[allow(non_upper_case_globals)]
+const value: u64 = 9;
+
+#[cursive_core::blueprint(TestView::new(), name = "DefaultName")]
+struct DefaultNameBlueprint {
+    #[blueprint(default = value)]
+    size: u64,
+
+    // `gen` is a keyword since the edition 2024.
+    #[blueprint(default = value, setter = set_size)]
+    r#gen: u64,
+}
+
 #[cursive_core::blueprint(TestView::new(), name = "Variants")]
 enum VariantsBlueprint {
     Empty,
@@ -169,6 +193,12 @@ fn a_field_can_have_a_keyword_as_name() {
     let view = build(&context, "Object", json!({"type": "a", "token": "$token"})).unwrap();
     assert_eq!(view.kind, "a");
     assert_eq!(view.token, Some(Token(3)));
+}
+
+#[test]
+fn a_default_can_use_any_name() {
+    let view = build(&Context::new(), "DefaultName", json!({})).unwrap();
+    assert_eq!(view.size, 9);
 }
 
 #[test]
@@ -214,6 +244,9 @@ fn callback_helpers_keep_the_bounds_of_the_callback() {
     assert_eq!(len(&"ab"), 2);
     let len = std::sync::Arc::new(|text: &&str| text.len());
     assert_eq!(Callbacks::borrowing_with_cb(text.as_str(), len), 3);
+
+    let positive = Callbacks::same_names_cb::<_, u64, std::vec::IntoIter<u64>>(|i| assert!(i > 0));
+    Callbacks::same_names_with_cb(1, vec![1, 0].into_iter(), positive);
 
     let is_one = Callbacks::type_cb(|item: u64, side: u32| item == 1 && side == 1);
     assert!(Callbacks::type_with_cb::<_, u64>(1, is_one));

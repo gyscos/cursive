@@ -125,83 +125,127 @@ fn param_name(param: &syn::GenericParam) -> String {
     }
 }
 
-/// Finds which of these generic parameters the given code uses.
-fn used_params(code: impl ToTokens, params: &HashSet<String>) -> HashSet<String> {
-    fn is_punct(token: Option<&TokenTree>, expected: char) -> bool {
-        matches!(token, Some(TokenTree::Punct(punct)) if punct.as_char() == expected)
-    }
-
-    fn visit(tokens: TokenStream, params: &HashSet<String>, used: &mut HashSet<String>) {
-        let tokens: Vec<TokenTree> = tokens.into_iter().collect();
-        for (i, token) in tokens.iter().enumerate() {
-            let before = |n| i.checked_sub(n).and_then(|i| tokens.get(i));
-            match token {
-                TokenTree::Group(group) => visit(group.stream(), params, used),
+/// Returns all names in this code. Lifetimes start with `'`.
+fn names(code: impl ToTokens) -> HashSet<String> {
+    fn visit(tokens: TokenStream, names: &mut HashSet<String>) {
+        let mut prefix = "";
+        for token in tokens {
+            match &token {
+                TokenTree::Group(group) => visit(group.stream(), names),
                 TokenTree::Ident(ident) => {
-                    // An associated type can have the same name: `T::Item` or `Iterator<Item = T>`.
-                    let is_associated = (is_punct(before(1), ':') && is_punct(before(2), ':'))
-                        || is_punct(tokens.get(i + 1), '=');
-                    let prefix = if is_punct(before(1), '\'') { "'" } else { "" };
-                    let name = format!("{prefix}{ident}");
-                    if !is_associated && params.contains(&name) {
-                        used.insert(name);
-                    }
+                    names.insert(format!("{prefix}{ident}"));
                 }
                 _ => (),
             }
+            let is_quote = matches!(&token, TokenTree::Punct(punct) if punct.as_char() == '\'');
+            prefix = if is_quote { "'" } else { "" };
         }
     }
 
-    let mut used = HashSet::new();
-    visit(code.into_token_stream(), params, &mut used);
-    used
+    let mut result = HashSet::new();
+    visit(code.into_token_stream(), &mut result);
+    result
 }
 
-/// Returns the generics that the callback type depends on, with their bounds.
+/// Returns the names in this bound, except for the ones of associated types: `Item` in
+/// `Iterator<Item = T>`.
+fn names_in_bound(bound: &syn::TypeParamBound) -> HashSet<String> {
+    let syn::TypeParamBound::Trait(bound) = bound else {
+        return names(bound);
+    };
+    let mut result = HashSet::new();
+    for segment in &bound.path.segments {
+        let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+            result.extend(names(&segment.arguments));
+            continue;
+        };
+        for argument in &arguments.args {
+            match argument {
+                syn::GenericArgument::AssocType(assoc) => {
+                    result.extend(names(&assoc.generics));
+                    result.extend(names(&assoc.ty));
+                }
+                syn::GenericArgument::AssocConst(assoc) => {
+                    result.extend(names(&assoc.generics));
+                    result.extend(names(&assoc.value));
+                }
+                syn::GenericArgument::Constraint(constraint) => {
+                    result.extend(names(&constraint.generics));
+                    result.extend(constraint.bounds.iter().flat_map(names_in_bound));
+                }
+                argument => result.extend(names(argument)),
+            }
+        }
+    }
+    result
+}
+
+/// Returns the generics that the callback type mentions, with their bounds.
 ///
-/// A bound that needs another parameter is left out. The caller could not infer that parameter.
-fn callback_generics(generics: &syn::Generics, callback: &syn::TraitBound) -> syn::Generics {
-    let all: HashSet<String> = generics.params.iter().map(param_name).collect();
-    let used = used_params(callback, &all);
-    let is_available = |code: &dyn ToTokens| used_params(code, &all).is_subset(&used);
+/// `type_name` is the type of the callback. It is not included, but the bounds can use it.
+///
+/// A bound that needs a generic that the callback does not mention is left out.
+fn callback_generics(
+    generics: &syn::Generics,
+    callback: &syn::TraitBound,
+    type_name: Option<&syn::Ident>,
+) -> syn::Generics {
+    let type_name = type_name.map(|name| name.to_string());
+    let mentioned = names(callback);
+    let missing: HashSet<String> = generics
+        .params
+        .iter()
+        .map(param_name)
+        .filter(|name| !mentioned.contains(name) && Some(name) != type_name.as_ref())
+        .collect();
+    let is_available = |bound: &&syn::TypeParamBound| names_in_bound(bound).is_disjoint(&missing);
 
     let mut result = syn::Generics::default();
     for param in &generics.params {
-        if !used.contains(&param_name(param)) {
+        let name = param_name(param);
+        if missing.contains(&name) || Some(&name) == type_name.as_ref() {
             continue;
         }
         let mut param = param.clone();
         if let syn::GenericParam::Type(param) = &mut param {
-            param.bounds = param
-                .bounds
-                .iter()
-                .filter(|b| is_available(b))
-                .cloned()
-                .collect();
+            param.bounds = param.bounds.iter().filter(is_available).cloned().collect();
         }
         result.params.push(param);
     }
 
-    for predicate in generics
+    let predicates = generics
         .where_clause
         .iter()
-        .flat_map(|clause| &clause.predicates)
-    {
+        .flat_map(|clause| &clause.predicates);
+    for predicate in predicates {
         let mut predicate = predicate.clone();
-        if let syn::WherePredicate::Type(predicate) = &mut predicate {
-            predicate.bounds = predicate
-                .bounds
-                .iter()
-                .filter(|b| is_available(b))
-                .cloned()
-                .collect();
-        }
-        if is_available(&predicate) {
+        let is_available = match &mut predicate {
+            syn::WherePredicate::Type(predicate) => {
+                predicate.bounds = predicate
+                    .bounds
+                    .iter()
+                    .filter(is_available)
+                    .cloned()
+                    .collect();
+                let names = names(&predicate.bounded_ty);
+                names.is_disjoint(&missing) && !is_type(&predicate.bounded_ty, type_name.as_deref())
+            }
+            predicate => names(predicate).is_disjoint(&missing),
+        };
+        if is_available {
             result.make_where_clause().predicates.push(predicate);
         }
     }
 
     result
+}
+
+/// Whether this type is exactly the generic parameter with this name.
+fn is_type(ty: &syn::Type, name: Option<&str>) -> bool {
+    match (ty, name) {
+        (syn::Type::Path(ty), Some(name)) => ty.path.is_ident(name),
+        _ => false,
+    }
 }
 
 fn bound_to_dyn(bound: &syn::TraitBound) -> TokenStream {
@@ -348,7 +392,7 @@ fn expand(item: &TokenStream) -> syn::Result<TokenStream> {
     // on_foo_cb | new_cb
     let maker_ident = syn::Ident::new(&maker_name, Span::call_site());
 
-    let mut maker_generics = callback_generics(&signature.generics, &fn_bound);
+    let mut maker_generics = callback_generics(&signature.generics, &fn_bound, callback.type_name);
     let maker_type = match callback.type_name {
         Some(name) => name.clone(),
         None => syn::Ident::new("F", Span::call_site()),
@@ -391,8 +435,11 @@ This is mostly useful when using this view in a template."#
                 return quote! { #name: #dyn_type };
             }
             // Leave out `mut`: the setter only forwards the argument.
-            let ty = &arg.ty;
-            return quote! { #name: #ty };
+            let mut arg = arg.clone();
+            if let syn::Pat::Ident(pat) = arg.pat.as_mut() {
+                pat.mutability = None;
+            }
+            return quote! { #arg };
         }
 
         quote! { #arg }
@@ -418,18 +465,23 @@ This is mostly useful when using this view in a template."#
     });
 
     // The setter has all generics, except for the type of the callback.
-    let type_name: HashSet<String> = callback.type_name.iter().map(|t| t.to_string()).collect();
+    let type_name = callback.type_name.map(|name| name.to_string());
     let generics = signature
         .generics
         .params
         .iter()
-        .filter(|param| !type_name.contains(&param_name(param)));
+        .filter(|param| Some(param_name(param)) != type_name);
     let where_clause = signature
         .generics
         .where_clause
         .iter()
         .flat_map(|where_clause| &where_clause.predicates)
-        .filter(|predicate| used_params(predicate, &type_name).is_empty());
+        .filter(|predicate| match predicate {
+            syn::WherePredicate::Type(predicate) => {
+                !is_type(&predicate.bounded_ty, type_name.as_deref())
+            }
+            _ => true,
+        });
 
     // TODO: omit the Function's trait bound when we forward it
     // TODO: decide:
