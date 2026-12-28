@@ -46,8 +46,11 @@ use unicode_width::UnicodeWidthStr;
 /// * `/(style){text}` uses a variable, or any expression that is `Into<Style>`.
 /// * `{name}`, `{name:>5}` or `{}` adds a value, like in `format!`. Named arguments and numbers, such as
 ///   `{0}`, are not supported. The value is never parsed as markup.
-/// * `{{` is a literal `{`. `}}` is a literal `}`, but not inside of a styled text. Use `{}` with the
-///   value `'}'` there.
+/// * `{{` is a literal `{`. `}}` is a literal `}`, but not inside of a styled text.
+/// * A color code needs `#` or `0x`, such as `/#ff0000{text}`.
+///
+/// For any other literal text, use a value: `{}` with `'}'` in a styled text, or `{}red{{` with `'/'`
+/// for `/red{`.
 ///
 /// So `/bold{{name}}` is the value of `name` in bold.
 ///
@@ -98,7 +101,9 @@ macro_rules! cursup {
 /// This is only public for `cursup!`, which checks the names.
 #[doc(hidden)]
 pub fn style(names: &str) -> Style {
-    names.parse().unwrap_or_default()
+    names
+        .parse()
+        .expect("`cursup!` should only accept valid styles")
 }
 
 enum State {
@@ -133,7 +138,7 @@ pub fn parse_spans(input: &str) -> Vec<StyledIndexedSpan> {
                 let candidate = candidates.pop().unwrap();
 
                 let action = &input[candidate.slash + 1..candidate.brace];
-                let style = self::style(action);
+                let style = action.parse::<Style>().unwrap_or_default();
 
                 events.push((
                     candidate.slash,
@@ -393,8 +398,7 @@ mod tests {
             "/title_primary{a}" "/title_secondary{a}" "/highlight{a}" "/highlight_inactive{a}"
             "/highlight_text{a}"
             "/default{a}" "/light_red{a}" "/dark_red{a}" "/back.red{a}" "/back.light_red{a}"
-            "/Red{a}" "/TitlePrimary{a}" "/#ff0000{a}" "/#f00{a}" "/0xff0000{a}" "/ff0000{a}"
-            "/500{a}"
+            "/Red{a}" "/TitlePrimary{a}" "/#ff0000{a}" "/#f00{a}" "/0xff0000{a}"
         );
         for style in styles {
             assert_ne!(style, Style::none());
@@ -471,11 +475,11 @@ mod tests {
         assert_eq!(crate::cursup!("(a)/(b) /(theme.colors[i]){c}"), expected);
 
         fn pick(names: [&str; 2], last: char) -> Color {
-            assert_eq!((names, last), ([")", "\"("], '('));
+            assert_eq!((names, last), ([")", "\"("], '"'));
             BaseColor::Blue.dark()
         }
         assert_eq!(
-            crate::cursup!(r#"(a)/(b) /(pick([")", "\"("], '(')){c}"#),
+            crate::cursup!(r#"(a)/(b) /(pick([")", "\"("], '"')){c}"#),
             expected
         );
     }

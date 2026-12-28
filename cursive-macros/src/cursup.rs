@@ -59,16 +59,15 @@ fn is_name(value: &str, expected: &str) -> bool {
     value == expected || camel_case()
 }
 
+/// Tells if `value` is a hexadecimal color.
+///
+/// The parser in `cursive_core` also accepts colors without a prefix. Here, `{done}/100{unit}` is more
+/// probably a mistake than a color.
 fn is_hex_color(value: &str) -> bool {
-    let is_hex = |value: &str| {
-        matches!(value.len(), 3 | 6) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-    };
-    match value.strip_prefix('#').or_else(|| value.strip_prefix("0x")) {
-        Some(value) => is_hex(value),
-        // Without a prefix, 3 digits are the channels of a low resolution color.
-        None if value.len() == 3 => value.bytes().all(|byte| matches!(byte, b'0'..=b'5')),
-        None => is_hex(value),
-    }
+    let digits = value.strip_prefix('#').or_else(|| value.strip_prefix("0x"));
+    digits.is_some_and(|digits| {
+        matches!(digits.len(), 3 | 6) && digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
 }
 
 fn is_color(value: &str) -> bool {
@@ -82,7 +81,7 @@ fn is_color(value: &str) -> bool {
         || is_hex_color(value)
 }
 
-/// This must accept the same names as the `FromStr` implementation of `Style` in `cursive_core`.
+/// The `FromStr` implementation of `Style` in `cursive_core` must accept all these names.
 fn is_style(value: &str) -> bool {
     match value.strip_prefix("back.") {
         Some(color) => is_color(color),
@@ -305,8 +304,15 @@ fn closing_parenthesis(text: &str) -> Option<usize> {
                     _ => (),
                 }
             },
-            '\'' if text[i..].starts_with("'('") || text[i..].starts_with("')'") => {
-                chars.nth(1);
+            '\'' => {
+                // This can also be a lifetime.
+                let mut literal = chars.clone();
+                if literal.next()?.1 == '\\' {
+                    literal.next();
+                }
+                if literal.next()?.1 == '\'' {
+                    chars = literal;
+                }
             }
             _ => (),
         }
@@ -382,6 +388,7 @@ mod tests {
                 quote!(c "/back.bold{a}"),
                 "unknown style `back.bold` in `/back.bold{`",
             ),
+            (quote!(c "{a}/100{b}"), "unknown style `100` in `/100{`"),
             (quote!(c "/red{a"), "a styled text has no `}` at its end"),
             (
                 quote!(c "a}"),
