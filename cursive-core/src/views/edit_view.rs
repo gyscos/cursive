@@ -752,19 +752,23 @@ crate::manual_blueprint!(EditView, |config, context| {
 */
 
 crate::fn_blueprint!("EditView.with_content", |config, context| {
+    crate::builder::check_keys(config, &["name", "callback"])?;
     let name: String = context.resolve_field(config, "name")?;
 
     // We won't resolve the callback just yet.
     // Instead, store it and resolve it later, when we run the callback.
-    let callback = config["callback"].clone();
+    let callback: crate::builder::Config = config["callback"].clone();
+    if callback.is_null() {
+        return Err(crate::builder::Error::MissingValue.in_field("callback"));
+    }
     let context = context.clone();
 
     let result: Arc<dyn Fn(&mut Cursive) + Send + Sync> = Arc::new(move |s| {
-        let content: String = s
-            .call_on_name(&name, |view: &mut EditView| view.get_content())
-            .unwrap()
-            .as_ref()
-            .clone();
+        let Some(content) = s.call_on_name(&name, |view: &mut EditView| view.get_content()) else {
+            log::error!("`EditView.with_content` cannot find an `EditView` named `{name}`.");
+            return;
+        };
+        let content = String::clone(&content);
 
         let context = context.sub_context(|c| {
             c.store("content", content);

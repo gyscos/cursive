@@ -4,14 +4,15 @@
 #![deny(unused, nonstandard_style)]
 
 use cursive_core::{
-    Printer, Vec2, View,
+    Cursive, Printer, Vec2, View,
     buffer::PrintBuffer,
     builder::{Config, Context, Error},
     direction::Direction,
     event::{Event, Key},
     style::{Color, ColorType},
     theme,
-    views::{BoxedView, ResizedView},
+    view::Nameable,
+    views::{BoxedView, EditView, ResizedView, TextView},
 };
 use serde_json::json;
 use std::{
@@ -21,6 +22,8 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+
+type Callback = Arc<dyn Fn(&mut Cursive) + Send + Sync>;
 
 /// Not `Resolvable`: it can only come from a variable.
 #[derive(Clone, Debug, PartialEq)]
@@ -925,4 +928,53 @@ fn a_heatmap_scale_is_read_once() {
     context
         .build(&json!({"Heatmap": {"scale": "$colors"}}))
         .unwrap();
+}
+
+#[test]
+fn a_text_can_use_any_simple_variable() {
+    let mut context = Context::new();
+    context.store("text", "a");
+    context.store("number", 5usize);
+    context.store("float", 0.5f64);
+    context.store("bool", true);
+    for (config, expected) in [
+        (json!("$text"), "a"),
+        (json!("$number"), "5"),
+        (json!("$float"), "0.5"),
+        (json!("$bool"), "true"),
+        (json!("$$text"), "$text"),
+        (json!({"$concat": ["$number", "$$"]}), "5$"),
+    ] {
+        assert_eq!(context.resolve::<String>(&config).unwrap(), expected);
+        let mut view = context.build(&json!({"TextView": config})).unwrap();
+        assert_same(&mut view, &mut TextView::new(expected), expected);
+    }
+}
+
+#[test]
+fn with_content_ignores_a_missing_view() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&calls);
+    let mut context = Context::new();
+    context.store_with("count", move |config, context| {
+        let content: String = context.resolve(config)?;
+        let counter = Arc::clone(&counter);
+        let callback: Callback = Arc::new(move |_| {
+            counter.fetch_add(content.len(), Ordering::Relaxed);
+        });
+        Ok(callback)
+    });
+    let callback: Callback = context
+        .resolve(&json!({
+            "$EditView.with_content": {"name": "input", "callback": {"$count": "$content"}}
+        }))
+        .unwrap();
+
+    let mut siv = Cursive::new();
+    callback(&mut siv);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    siv.add_layer(EditView::new().content("abc").with_name("input"));
+    callback(&mut siv);
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
 }
