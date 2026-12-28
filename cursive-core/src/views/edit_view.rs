@@ -7,7 +7,7 @@ use crate::{
     utils::lines::simple::{simple_prefix, simple_suffix},
     view::{CannotFocus, View},
 };
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -295,15 +295,7 @@ impl EditView {
     where
         F: FnMut(&mut Cursive, &str) + 'static + Send + Sync,
     {
-        // TODO: don't duplicate all those methods.
-        // Instead, have some generic function immutify()
-        // or something that wraps a FnMut closure.
-        let callback = Mutex::new(callback);
-        self.set_on_submit(move |s, text| {
-            if let Ok(mut f) = callback.try_lock() {
-                (*f)(s, text);
-            }
-        });
+        self.set_on_submit(immut2!(callback));
     }
 
     /// Sets a callback to be called when `<Enter>` is pressed.

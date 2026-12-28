@@ -26,6 +26,12 @@
   The key `tab` of `circular_focus` is optional.
 - `#[blueprint]` works on enums outside of `cursive_core`, and on fields with names such as `r#type`.
   Fix `config = false`, also together with `default`.
+- `#[blueprint]` works in a library that only has `cursive` as a dev-dependency. If a library uses
+  `cursive`, and `cursive_core` as a dev-dependency or an optional dependency, `cursive_core` must now
+  be a normal dependency.
+- `fn_blueprint!` does not need `serde_json` in the crate that uses it.
+- `inner_getters!` supports tuple structs, like `wrap_impl!`.
+- Callbacks from `immut1!`, `immut2!` and `immut3!` run again after a panic in the callback.
 - `#[callback_helpers]` works on functions with `impl Fn()` callbacks, and with `mut` arguments.
 - The errors of `#[blueprint]` and `#[callback_helpers]` say what is wrong, and point at the field or
   the argument instead of the whole attribute.
@@ -38,6 +44,10 @@
   a blank line, the output no longer starts or ends with blank lines, and lines in a paragraph are
   joined like in Markdown. Fix a panic on some indented HTML and code blocks. Add a `markdown`
   example.
+- Add the `cursup!` macro, to create a `StyledString` with styles and values, such as
+  `cursup!("/bold{{name}}: /red{{errors} errors}")`. It checks the markup at compile time, and never
+  parses the values as markup.
+- Colors accept `light_red` and `dark_red`, so cursup markup can use light colors.
 - Add `IndexedCow::try_from_str`.
 - Fix Esc not closing an empty `MenuPopup`, such as the popup of an empty menubar subtree.
 - `MenuPopup` skips disabled items and delimiters when opening and navigating. Right no longer
@@ -59,6 +69,8 @@
 - Support tuple structs in `wrap_impl!`.
 - `Cursive::cb_sink` now returns a `CbSink` instead of a reference to one.
 - Fix `ProgressBar` to inherit the background color instead of hard-coding it.
+- Fix the style `italic` in cursup markup, configs and themes: it was read as a hexadecimal color. A
+  hexadecimal color with other characters, such as `#12345z`, is now an error.
 - Fix a panic when parsing some non-ASCII strings as a color, for example in a theme.
 - Replace the generic `From<S>` impl for `BorderStyle` with `FromStr`.
 - Bump MSRV requirements: all crates need Rust 1.88. The latest versions of `parking_lot` and `enum-map`

@@ -992,7 +992,10 @@ fn expand(attrs: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
     // Only look for actual dependencies here: `FoundCrate::Itself` means we are building the crate
     // itself (or one of its examples/tests), and there `::cursive` would not resolve.
     // If we can't find any, assume it's building cursive_core itself.
-    let root = match ["cursive", "cursive_core", "cursive-core"]
+    //
+    // Look for `cursive_core` first: this also finds the dev-dependencies, which a library cannot use.
+    // A library of views usually depends on `cursive_core`, and only its examples need `cursive`.
+    let root = match ["cursive_core", "cursive-core", "cursive"]
         .into_iter()
         .find_map(|name| match proc_macro_crate::crate_name(name) {
             Ok(proc_macro_crate::FoundCrate::Name(name)) => Some(name),
