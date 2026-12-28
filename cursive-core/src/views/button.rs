@@ -273,11 +273,12 @@ struct Blueprint {
 /*
 crate::manual_blueprint!(Button, |config, context| {
     Ok({
-        let label: StyledString = context.resolve(&config["label"])?;
-        let callback: _ = context.resolve(&config["callback"])?;
+        crate::builder::check_keys(config, &["label", "callback", "enabled", "with"])?;
+        let label: StyledString = context.resolve_field(config, "label")?;
+        let callback: _ = context.resolve_field(config, "callback")?;
         let mut button = Button::new_with_cb(label, callback);
 
-        let enabled: Option<bool> = context.resolve(&config["enabled"])?;
+        let enabled: Option<bool> = context.resolve_field(config, "enabled")?;
         if let Some(enabled) = enabled {
             button.set_enabled(enabled);
         }

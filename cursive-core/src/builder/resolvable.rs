@@ -322,7 +322,7 @@ fn resolve_palette_entries<T>(
     ) -> Result<(), Error> {
         for (key, value) in config {
             let key = format!("{prefix}{key}");
-            if let Some(entry) = read(value)? {
+            if let Some(entry) = read(value).map_err(|error| error.in_field(&key))? {
                 entries.push((key, entry));
             } else if let Some(namespace) = value.as_object() {
                 visit(&format!("{key}."), namespace, read, entries)?;
@@ -560,6 +560,11 @@ impl Resolvable for crate::style::Style {
 
 impl Resolvable for crate::theme::Theme {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
+        check_keys(
+            config,
+            &["shadow", "borders", "glyphs", "palette", "styles"],
+        )?;
+
         let mut theme = Self::default();
 
         if let Some(shadow) = context.resolve_field(config, "shadow")? {
@@ -578,7 +583,9 @@ impl Resolvable for crate::theme::Theme {
             theme.palette = palette;
         }
 
-        for (key, style) in resolve_palette_styles(&config["styles"], context)? {
+        let styles = resolve_palette_styles(&config["styles"], context)
+            .map_err(|error| error.in_field("styles"))?;
+        for (key, style) in styles {
             theme.palette.set_style(&key, style);
         }
 
@@ -811,30 +818,29 @@ impl Resolvable for crate::style::gradient::Dynterpolator {
     where
         Self: Sized,
     {
-        let config = config
+        let key = config
             .as_object()
-            .ok_or_else(|| Error::invalid_config("Expected object", config))?;
-        match config
-            .iter()
+            .ok_or_else(|| Error::invalid_config("Expected object", config))?
+            .keys()
             .next()
-            .map(|(key, config)| (key.as_str(), config))
-            .ok_or_else(|| Error::invalid_config("Expected non-empty object", config))?
-        {
-            ("radial", config) => {
-                let radial: crate::style::gradient::Radial = context.resolve(config)?;
+            .ok_or_else(|| Error::invalid_config("Expected non-empty object", config))?;
+        match key.as_str() {
+            "radial" => {
+                let radial: crate::style::gradient::Radial = context.resolve_field(config, key)?;
                 Ok(Box::new(radial))
             }
-            ("angled", config) => {
-                let angled: crate::style::gradient::Angled = context.resolve(config)?;
+            "angled" => {
+                let angled: crate::style::gradient::Angled = context.resolve_field(config, key)?;
                 Ok(Box::new(angled))
             }
-            ("bilinear", config) => {
-                let bilinear: crate::style::gradient::Bilinear = context.resolve(config)?;
+            "bilinear" => {
+                let bilinear: crate::style::gradient::Bilinear =
+                    context.resolve_field(config, key)?;
                 Ok(Box::new(bilinear))
             }
             // TODO: Allow external libraries to define their own blueprints to be used here?
             // Something like a type-map of blueprints?...
-            (key, _) => Err(Error::invalid_config(
+            _ => Err(Error::invalid_config(
                 format!("Received unsupported gradient type {key}."),
                 config,
             )),
@@ -984,20 +990,20 @@ impl Resolvable for crate::style::Color {
         Ok(match config {
             Config::String(config) => Self::parse(config)
                 .ok_or_else(|| Error::invalid_config("Could not parse color", config))?,
-            Config::Object(config) => {
+            Config::Object(object) => {
                 // Possibly keywords:
                 // - light
                 // - dark
                 // - rgb
-                let (key, value) = config
-                    .iter()
+                let key = object
+                    .keys()
                     .next()
                     .ok_or_else(|| Error::invalid_config("", config))?;
                 match key.as_str() {
-                    "light" => Self::Light(context.resolve(value)?),
-                    "dark" => Self::Dark(context.resolve(value)?),
+                    "light" => Self::Light(context.resolve_field(config, key)?),
+                    "dark" => Self::Dark(context.resolve_field(config, key)?),
                     "rgb" => {
-                        let array: [u8; 3] = context.resolve(value)?;
+                        let array: [u8; 3] = context.resolve_field(config, key)?;
                         Self::Rgb(array[0], array[1], array[2])
                     }
                     _ => return Err(Error::invalid_config("Found unexpected key", config)),
@@ -1178,10 +1184,10 @@ impl Resolvable for crate::views::Plot {
         let object = config.as_object().ok_or_else(|| {
             Error::invalid_config("Expected an object with `line` or `area`", config)
         })?;
-        let (series, plot): (&Config, fn(Series) -> Plot) =
+        let (series, plot): (&str, fn(Series) -> Plot) =
             match (object.get("line"), object.get("area")) {
-                (Some(series), None) => (series, Plot::line),
-                (None, Some(series)) => (series, Plot::area),
+                (Some(_), None) => ("line", Plot::line),
+                (None, Some(_)) => ("area", Plot::area),
                 _ => {
                     return Err(Error::invalid_config(
                         "Expected exactly one of `line` or `area`",
@@ -1192,7 +1198,7 @@ impl Resolvable for crate::views::Plot {
 
         check_keys(config, &["line", "area", "fill", "label"])?;
 
-        let mut plot = plot(context.resolve(series)?);
+        let mut plot = plot(context.resolve_field(config, series)?);
         if let Some(fill) =
             context.resolve_field::<Option<crate::style::chart::Fill>>(config, "fill")?
         {
@@ -1225,21 +1231,21 @@ impl Resolvable for crate::views::ValueRange {
         let mut range = ValueRange::auto();
         for (key, value) in object {
             range = match key.as_str() {
-                "min" => range.min(context.resolve(value)?),
-                "max" => range.max(context.resolve(value)?),
-                "step" => range.step(context.resolve(value)?),
-                "margin" => range.margin(context.resolve(value)?),
+                "min" => range.min(context.resolve_field(config, key)?),
+                "max" => range.max(context.resolve_field(config, key)?),
+                "step" => range.step(context.resolve_field(config, key)?),
+                "margin" => range.margin(context.resolve_field(config, key)?),
                 "include" => match context.resolve::<f64>(value) {
                     Ok(included) => range.include(included),
                     Err(_) => context
-                        .resolve::<Vec<f64>>(value)?
+                        .resolve_field::<Vec<f64>>(config, key)?
                         .into_iter()
                         .fold(range, ValueRange::include),
                 },
                 "cover" => match context.resolve::<f64>(value) {
                     Ok(covered) => range.cover(covered),
                     Err(_) => context
-                        .resolve::<Vec<f64>>(value)?
+                        .resolve_field::<Vec<f64>>(config, key)?
                         .into_iter()
                         .fold(range, ValueRange::cover),
                 },
@@ -1316,9 +1322,10 @@ impl Resolvable for crate::style::chart::Fill {
 
 impl Resolvable for crate::style::ColorType {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
-        if let Ok(color) = context.resolve(config) {
-            return Ok(Self::Color(color));
-        }
+        let color_error = match context.resolve(config) {
+            Ok(color) => return Ok(Self::Color(color)),
+            Err(error) => error,
+        };
 
         match config {
             Config::String(config) => Self::from_str(config)
@@ -1330,13 +1337,15 @@ impl Resolvable for crate::style::ColorType {
                     .next()
                     .ok_or_else(|| Error::invalid_config("Found empty object", config))?;
                 Ok(match key.as_str() {
-                    "palette" => Self::Palette(context.resolve(value)?),
-                    "color" => Self::Color(context.resolve(value)?),
+                    "light" | "dark" | "rgb" => return Err(color_error),
+                    "palette" => Self::Palette(context.resolve_field(config, key)?),
+                    "color" => Self::Color(context.resolve_field(config, key)?),
                     "custom" => {
                         // Unlike `palette` and `color` (which only ever read their own key),
                         // this form is new: reject anything next to it.
                         check_keys(config, &["custom"])?;
-                        let (name, fallback) = resolve_custom_key(value, context)?;
+                        let (name, fallback) = resolve_custom_key(value, context)
+                            .map_err(|error| error.in_field("custom"))?;
                         let fallback = fallback.unwrap_or(Self::InheritParent);
                         Self::Custom(crate::style::ColorKey::intern(&name, fallback))
                     }
@@ -1360,6 +1369,9 @@ impl Resolvable for crate::style::ColorStyle {
             context,
             &[
                 |config, context| {
+                    if config["front"].is_null() && config["back"].is_null() {
+                        return Err(Error::invalid_config("Expected `front` and `back`", config));
+                    }
                     let front = context.resolve_field(config, "front")?;
                     let back = context.resolve_field(config, "back")?;
 
@@ -1691,6 +1703,7 @@ impl<T: Resolvable + 'static> Resolvable for crate::XY<T> {
                 crate::XY::new(x, y)
             }
             Config::Object(_) => {
+                check_keys(config, &["x", "y"])?;
                 let x = context.resolve_field(config, "x")?;
                 let y = context.resolve_field(config, "y")?;
                 crate::XY::new(x, y)
@@ -1778,12 +1791,15 @@ impl Resolvable for crate::direction::Absolute {
 impl Resolvable for crate::view::Margins {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
         Ok(match config {
-            Config::Object(_) => Self::lrtb(
-                context.resolve_field(config, "left")?,
-                context.resolve_field(config, "right")?,
-                context.resolve_field(config, "top")?,
-                context.resolve_field(config, "bottom")?,
-            ),
+            Config::Object(_) => {
+                check_keys(config, &["left", "right", "top", "bottom"])?;
+                Self::lrtb(
+                    context.resolve_field(config, "left")?,
+                    context.resolve_field(config, "right")?,
+                    context.resolve_field(config, "top")?,
+                    context.resolve_field(config, "bottom")?,
+                )
+            }
             Config::Number(_) => {
                 let n = context.resolve(config)?;
                 Self::lrtb(n, n, n, n)

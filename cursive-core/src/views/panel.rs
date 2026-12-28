@@ -198,9 +198,9 @@ crate::manual_blueprint!(with panel, |config, context| {
 
     let title = match config {
         crate::builder::Config::String(_) => context.resolve(config)?,
-        crate::builder::Config::Object(_) => context
-            .resolve_field::<Option<_>>(config, "title")?
-            .unwrap_or_default(),
+        crate::builder::Config::Object(_) => {
+            context.resolve_field_or(config, "title", StyledString::new())?
+        }
         _ => StyledString::new(),
     };
 

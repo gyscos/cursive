@@ -944,15 +944,13 @@ crate::manual_blueprint!(LinearLayout, |config, context| {
 
     check_keys(config, &["orientation", "children", "focus", "with"])?;
 
-    let orientation = context
-        .resolve_field::<Option<_>>(config, "orientation")?
-        .unwrap_or(direction::Orientation::Vertical);
+    let orientation =
+        context.resolve_field_or(config, "orientation", direction::Orientation::Vertical)?;
 
     let mut layout = LinearLayout::new(orientation);
 
-    let children: Option<Vec<crate::views::BoxedView>> = context
-        .resolve_as_config(&config["children"])
-        .map_err(|error| error.in_field("children"))?;
+    let children: Option<Vec<crate::views::BoxedView>> =
+        context.resolve_field(config, "children")?;
     if let Some(children) = children {
         for child in children {
             layout.add_child(child);

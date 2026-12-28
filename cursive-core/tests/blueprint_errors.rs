@@ -2,6 +2,7 @@
 #![cfg(feature = "builder")]
 
 use cursive_core::builder::{Config, Context};
+use serde_json::json;
 
 /// Builds a view from yaml, and returns the error message.
 fn error(yaml: &str) -> String {
@@ -47,6 +48,91 @@ fn errors_show_their_location() {
             "TextView > with[1] > padding > bottom: missing value",
         ),
     ]);
+}
+
+#[test]
+fn errors_inside_of_variables_are_shown() {
+    let mut context = Context::new();
+    context.store_config("children", json!([{"Button": {"label": "a"}}]));
+    let config = json!({"LinearLayout": {"children": "$children"}});
+    assert_eq!(
+        context.build(&config).err().unwrap().to_string(),
+        "LinearLayout > children[0] > Button > callback: missing value"
+    );
+
+    check(&[
+        (
+            "TabView: {tabs: $nope}",
+            "TabView > tabs: no variable named `nope`",
+        ),
+        (
+            "TextView: {$concat: [a, {$nope: b}]}",
+            "TextView > $concat[1] > $nope: no variable named `nope`",
+        ),
+    ]);
+}
+
+#[test]
+fn errors_are_about_the_most_likely_variant() {
+    check(&[
+        (
+            "TextView: {with: [{layer: {dark: rde}}]}",
+            r#"TextView > with[0] > layer > dark: Expected base color, found `"rde"`"#,
+        ),
+        (
+            "TextView: {with: [{layer: {color: rde}}]}",
+            r#"TextView > with[0] > layer > color: Could not parse color, found `"rde"`"#,
+        ),
+        (
+            "TextView: {with: [{layer: {front: red}}]}",
+            "TextView > with[0] > layer > back: missing value",
+        ),
+    ]);
+}
+
+#[test]
+fn wrong_shapes_are_errors() {
+    check(&[
+        (
+            "TabView: {tabs: [foo]}",
+            r#"TabView > tabs[0]: Expected an object with the key `title`, found `"foo"`"#,
+        ),
+        (
+            "TextView: {with: full_screen}",
+            r#"TextView > with: Expected a list of wrappers, found `"full_screen"`"#,
+        ),
+        (
+            "Dialog: {title: a, buttons: [{Ok: $Cursive.quit, No: $Cursive.quit}]}",
+            "Dialog > buttons[0]: Expected a single name, but got `No`, `Ok`",
+        ),
+    ]);
+}
+
+#[test]
+fn all_keys_of_a_view_are_valid() {
+    let nothing = "with: null";
+    for yaml in [
+        "LinearLayout: {orientation: vertical, children: [], focus: null, NOTHING}",
+        "TabView: {tabs: [{title: a, view: DummyView}], bar_placement: top, bar_align: center, \
+         show_bar: true, active: 0, NOTHING}",
+        "StackView: {children: [{child: DummyView, modal: true, placement: fullscreen, \
+         position: {x: center, y: center}}], NOTHING}",
+        "Heatmap: {rows: [{label: a, series: [1]}], range: auto, scale: [red], \
+         legend: {low: a, high: b}, NOTHING}",
+        "View: {view: DummyView, NOTHING}",
+        "TextView: {$concat: [a], with: [full_width]}",
+        "TextView: {with: [{panel: {title: a, title_position: center, title_delimiters: true}}]}",
+        "TextView: {with: [{scroll: {x: true, y: true}}, {enableable: {enabled: true}}]}",
+        "TextView: {with: [{circular_focus: {tab: true, arrows: true}}, {hideable: {visible: true}}]}",
+        "TextView: {with: [{circular_focus: {tab: true, left_right: true, up_down: true}}]}",
+        "TextView: {with: [{focus_tracker: {on_focus: null, on_focus_lost: null}}]}",
+        "TextView: {with: [{theme_overlay: {shadow: true, borders: simple, glyphs: null, \
+         palette: {}, styles: {}}}]}",
+        "TextView: {with: [{theme: {shadow: true, borders: simple, palette: {}, styles: {}}}]}",
+    ] {
+        let yaml = yaml.replace("NOTHING", nothing);
+        assert_eq!(error(&yaml), "no error", "{yaml}");
+    }
 }
 
 #[test]

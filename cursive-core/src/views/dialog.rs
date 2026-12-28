@@ -1211,19 +1211,16 @@ use crate::builder::{Config, Context, Error, Resolvable};
 #[cfg(feature = "builder")]
 impl Resolvable for Btn {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
-        let config = config
+        let object = config
             .as_object()
             .ok_or_else(|| Error::invalid_config("Expected object", config))?;
 
-        let (key, value) = config
-            .iter()
-            .next()
-            .ok_or_else(|| Error::invalid_config("Expected non-empty object", config))?;
+        let (key, _) = crate::builder::single_entry(object)?;
 
-        let key = key.into();
-        let value = context.resolve(value)?;
-
-        Ok(Btn { key, value })
+        Ok(Btn {
+            key: key.into(),
+            value: context.resolve_field(config, key)?,
+        })
     }
 }
 

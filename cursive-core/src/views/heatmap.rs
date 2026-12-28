@@ -357,6 +357,7 @@ crate::manual_blueprint!(Heatmap, |config, context| {
 
     let legend = &config["legend"];
     if !legend.is_null() {
+        check_keys(legend, &["low", "high"]).map_err(|error| error.in_field("legend"))?;
         let end = |name| {
             context
                 .resolve_field::<String>(legend, name)

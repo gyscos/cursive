@@ -421,6 +421,35 @@ impl Error {
         }
     }
 
+    /// Tells if a field is missing, and nothing else is wrong.
+    fn is_missing_field(&self) -> bool {
+        matches!(
+            self.relevant(),
+            Error::FieldFailed { error, .. } if matches!(**error, Error::MissingValue)
+        )
+    }
+
+    /// Returns the error of the variant that the user most likely wants.
+    ///
+    /// This is the only one that failed inside of the config. A missing field is weaker: it can also
+    /// mean that the config is for another variant.
+    fn likely_variant<'a>(config: &Config, errors: &'a [Error]) -> Option<&'a Error> {
+        if !config.is_object() && !config.is_array() {
+            return None;
+        }
+        let specific = || errors.iter().filter(|error| error.is_specific());
+        let mut candidates: Vec<_> = specific()
+            .filter(|error| !error.is_missing_field())
+            .collect();
+        if candidates.is_empty() {
+            candidates.extend(specific());
+        }
+        match candidates[..] {
+            [error] => Some(error),
+            _ => None,
+        }
+    }
+
     /// Tells if this error is about one part of the config, rather than all of it.
     fn is_specific(&self) -> bool {
         match self.relevant() {
@@ -500,13 +529,8 @@ impl fmt::Display for Error {
                     write!(f, "[{index}]")?;
                     error
                 }
-                // The variant that failed inside of the config is the one that the user wants.
                 Error::AllVariantsFailed { config, errors } => {
-                    let has_parts = config.is_object() || config.is_array();
-                    let mut specific = errors
-                        .iter()
-                        .filter(|error| has_parts && error.is_specific());
-                    let (Some(variant), None) = (specific.next(), specific.next()) else {
+                    let Some(variant) = Self::likely_variant(config, errors) else {
                         break;
                     };
                     error = variant;
@@ -583,16 +607,20 @@ pub fn check_keys(config: &Config, keys: &[&str]) -> Result<(), Error> {
     }
 }
 
-/// Reads an object with the name of a blueprint as only key.
-fn single_entry(object: &Object) -> Result<(&String, &Config), Error> {
+/// Reads an object with a single name as key.
+pub(crate) fn single_entry(object: &Object) -> Result<(&String, &Config), Error> {
     let mut entries = object.iter();
     match (entries.next(), entries.next()) {
         (Some(entry), None) => Ok(entry),
         (None, _) => Err(Error::invalid_config("Expected non-empty object", object)),
-        _ => Err(Error::InvalidConfig {
-            message: format!("Expected a single name, but got {}", quoted(object.keys())),
-            config: Config::Null,
-        }),
+        _ => {
+            let mut names: Vec<_> = object.keys().collect();
+            names.sort();
+            Err(Error::InvalidConfig {
+                message: format!("Expected a single name, but got {}", quoted(names)),
+                config: Config::Null,
+            })
+        }
     }
 }
 
@@ -733,6 +761,7 @@ impl Context {
                 .ok_or_else(|| Error::NotAVariable(config.clone().into()))?;
 
             self.load(key, value)
+                .map_err(|error| error.in_field(format!("${key}")))
         } else {
             // Here we did not find anything that looks like a variable.
             // Let's just bubble up, and hope we can use resolve() instead.
@@ -811,13 +840,28 @@ impl Context {
     ) -> Result<T, Error> {
         let value = &config[field];
         self.resolve(value).map_err(|error| {
-            let error = if value.is_null() {
-                Error::MissingValue
-            } else {
-                error
-            };
-            error.in_field(field)
+            if !value.is_null() {
+                return error.in_field(field);
+            }
+            if config.is_object() || config.is_null() {
+                return Error::MissingValue.in_field(field);
+            }
+            Error::invalid_config(format!("Expected an object with the key `{field}`"), config)
         })
+    }
+
+    /// Resolve a field of a config object, using the given default if it is missing.
+    ///
+    /// Like `resolve_or(&config[field], if_missing)`, but errors include the name of the field.
+    pub fn resolve_field_or<T: Resolvable + 'static>(
+        &self,
+        config: &Config,
+        field: &str,
+        if_missing: T,
+    ) -> Result<T, Error> {
+        Ok(self
+            .resolve_field::<Option<T>>(config, field)?
+            .unwrap_or(if_missing))
     }
 
     /// Resolve a value, using the given default if the key is missing.
@@ -1032,13 +1076,13 @@ impl Context {
     }
 
     fn get_wrappers(&self, config: &Config) -> Result<Vec<Wrapper>, Error> {
-        fn get_with(config: &Config) -> Option<&Vec<Config>> {
-            config.as_object()?.get("with")?.as_array()
-        }
-
-        let with = match get_with(config) {
-            Some(with) => with,
-            None => return Ok(Vec::new()),
+        let with = match config.get("with") {
+            None | Some(Config::Null) => return Ok(Vec::new()),
+            Some(Config::Array(with)) => with,
+            Some(with) => {
+                let error = Error::invalid_config("Expected a list of wrappers", with);
+                return Err(error.in_field("with"));
+            }
         };
 
         with.iter()

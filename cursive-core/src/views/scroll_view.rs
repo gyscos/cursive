@@ -529,12 +529,8 @@ crate::manual_blueprint!(with scroll, |config, context| {
         }
         Config::Object(_) => {
             crate::builder::check_keys(config, &["x", "y"])?;
-            let x = context
-        .resolve_field::<Option<_>>(config, "x")?
-        .unwrap_or(false);
-            let y = context
-        .resolve_field::<Option<_>>(config, "y")?
-        .unwrap_or(false);
+            let x = context.resolve_field_or(config, "x", false)?;
+            let y = context.resolve_field_or(config, "y", false)?;
             (x, y)
         }
         _ => return Err(Error::invalid_config("Expected differently", config)),

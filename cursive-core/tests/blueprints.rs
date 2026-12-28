@@ -56,7 +56,7 @@ struct LintsBlueprint {
     #[blueprint(setter = set_size)]
     maxSize: u64,
 
-    #[blueprint(setter = set_type("on".into()))]
+    #[blueprint(setter = set_type("on".into()), config_name = "is_on")]
     enabled: Option<bool>,
 }
 
@@ -259,7 +259,7 @@ fn unusual_fields_work() {
     let view = |name, config| build(&context, name, config).unwrap();
     assert_eq!(view("NoField", json!(null)), TestView::new());
     assert_eq!(view("Macro", json!({"size": 2})).size, 2);
-    let lints = view("Lints", json!({"maxSize": 4, "enabled": true}));
+    let lints = view("Lints", json!({"maxSize": 4, "is_on": true}));
     assert_eq!((lints.size, lints.kind.as_str()), (4, "on"));
 }
 

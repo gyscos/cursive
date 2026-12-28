@@ -2233,9 +2233,7 @@ crate::manual_blueprint!(TabView, |config, context| {
 
     let mut view = TabView::new();
 
-    let tabs: Option<Vec<TabItem>> = context
-        .resolve_as_config(&config["tabs"])
-        .map_err(|error| error.in_field("tabs"))?;
+    let tabs: Option<Vec<TabItem>> = context.resolve_field(config, "tabs")?;
     for tab in tabs.into_iter().flatten() {
         view.add_tab(tab.title, tab.view);
     }

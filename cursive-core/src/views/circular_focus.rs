@@ -257,12 +257,8 @@ crate::manual_blueprint!(with circular_focus, |config, context| {
         Config::Object(_) => {
             check_keys(config, &["tab", "arrows", "left_right", "up_down"])?;
             let tab = context.resolve_field(config, "tab")?;
-            let mut left_right = context
-        .resolve_field::<Option<_>>(config, "left_right")?
-        .unwrap_or(false);
-            let mut up_down = context
-        .resolve_field::<Option<_>>(config, "up_down")?
-        .unwrap_or(false);
+            let mut left_right = context.resolve_field_or(config, "left_right", false)?;
+            let mut up_down = context.resolve_field_or(config, "up_down", false)?;
 
             if let Some(arrows) = context.resolve_field(config, "arrows")? {
                 left_right = arrows;
