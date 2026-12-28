@@ -312,42 +312,57 @@ impl View for Heatmap {
     }
 }
 
+#[cfg(feature = "builder")]
+struct RowConfig {
+    label: Option<String>,
+    series: Series,
+}
+
+#[cfg(feature = "builder")]
+impl crate::builder::Resolvable for RowConfig {
+    fn from_config(
+        config: &crate::builder::Config,
+        context: &crate::builder::Context,
+    ) -> Result<Self, crate::builder::Error> {
+        crate::builder::check_keys(config, &["label", "series"])?;
+        Ok(Self {
+            label: context.resolve_field(config, "label")?,
+            series: context.resolve_field(config, "series")?,
+        })
+    }
+}
+
 crate::manual_blueprint!(Heatmap, |config, context| {
-    use crate::builder::Error;
+    use crate::builder::{Error, check_keys};
+
+    check_keys(config, &["rows", "range", "scale", "legend", "with"])?;
 
     let mut heatmap = Heatmap::new();
 
-    let rows = &config["rows"];
-    if !rows.is_null() {
-        let rows = rows
-            .as_array()
-            .ok_or_else(|| Error::invalid_config("Expected a list of rows", rows))?;
-        for row in rows {
-            let label: Option<String> = context.resolve(&row["label"])?;
-            let series: Series = context.resolve(&row["series"])?;
-            heatmap.add_row(label.unwrap_or_default(), series);
-        }
+    for row in context.resolve_field::<Vec<RowConfig>>(config, "rows")? {
+        heatmap.add_row(row.label.unwrap_or_default(), row.series);
     }
 
-    if let Some(range) = context.resolve::<Option<ValueRange>>(&config["range"])? {
+    if let Some(range) = context.resolve_field::<Option<ValueRange>>(config, "range")? {
         heatmap.set_range(range);
     }
 
-    if let Some(stops) = context.resolve::<Option<Vec<ColorType>>>(&config["scale"])? {
+    if let Some(stops) = context.resolve_field::<Option<Vec<ColorType>>>(config, "scale")? {
         if stops.is_empty() {
-            return Err(Error::invalid_config(
-                "A scale needs at least one color",
-                &config["scale"],
-            ));
+            let error = Error::invalid_config("A scale needs at least one color", &config["scale"]);
+            return Err(error.in_field("scale"));
         }
         heatmap.set_scale(stops);
     }
 
     let legend = &config["legend"];
     if !legend.is_null() {
-        let low: String = context.resolve(&legend["low"])?;
-        let high: String = context.resolve(&legend["high"])?;
-        heatmap.set_legend(Some((low, high)));
+        let end = |name| {
+            context
+                .resolve_field::<String>(legend, name)
+                .map_err(|error| error.in_field("legend"))
+        };
+        heatmap.set_legend(Some((end("low")?, end("high")?)));
     }
 
     Ok(heatmap)

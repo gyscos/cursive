@@ -940,29 +940,33 @@ struct Blueprint {
 */
 
 crate::manual_blueprint!(LinearLayout, |config, context| {
-    let orientation = match config.get("orientation") {
-        Some(orientation) => context.resolve(orientation)?,
-        None => direction::Orientation::Vertical,
-    };
+    use crate::builder::{Error, check_keys};
+
+    check_keys(config, &["orientation", "children", "focus", "with"])?;
+
+    let orientation = context
+        .resolve_field::<Option<_>>(config, "orientation")?
+        .unwrap_or(direction::Orientation::Vertical);
 
     let mut layout = LinearLayout::new(orientation);
 
-    let children: Option<Vec<crate::views::BoxedView>> =
-        context.resolve_as_config(&config["children"])?;
+    let children: Option<Vec<crate::views::BoxedView>> = context
+        .resolve_as_config(&config["children"])
+        .map_err(|error| error.in_field("children"))?;
     if let Some(children) = children {
         for child in children {
             layout.add_child(child);
         }
     }
 
-    if let Some(focus) = config.get("focus") {
-        let focus = context.resolve(focus)?;
-        layout
-            .set_focus_index(focus)
-            .map_err(|_| crate::builder::Error::InvalidConfig {
-                message: "LinearLayout.focus cannot be larger than the number of views.".into(),
-                config: config.clone(),
-            })?;
+    if let Some(focus) = context.resolve_field(config, "focus")? {
+        layout.set_focus_index(focus).map_err(|_| {
+            Error::invalid_config(
+                "Must be the index of a child that takes the focus",
+                &config["focus"],
+            )
+            .in_field("focus")
+        })?;
     }
 
     Ok(layout)

@@ -2208,49 +2208,51 @@ impl crate::builder::Resolvable for TabItem {
         config: &crate::builder::Config,
         context: &crate::builder::Context,
     ) -> Result<Self, crate::builder::Error> {
-        use crate::builder::Error;
-
-        let object = config.as_object().ok_or_else(|| {
-            Error::invalid_config("Expected an object with a title and a view", config)
-        })?;
-        let title = object
-            .get("title")
-            .ok_or_else(|| Error::invalid_config("Missing tab title", config))?;
-        let view = object
-            .get("view")
-            .ok_or_else(|| Error::invalid_config("Missing tab view", config))?;
-
+        crate::builder::check_keys(config, &["title", "view"])?;
         Ok(TabItem {
-            title: context.resolve(title)?,
-            view: context.resolve(view)?,
+            title: context.resolve_field(config, "title")?,
+            view: context.resolve_field(config, "view")?,
         })
     }
 }
 
 crate::manual_blueprint!(TabView, |config, context| {
-    use crate::builder::Error;
+    use crate::builder::{Error, check_keys};
+
+    check_keys(
+        config,
+        &[
+            "tabs",
+            "bar_placement",
+            "bar_align",
+            "show_bar",
+            "active",
+            "with",
+        ],
+    )?;
 
     let mut view = TabView::new();
 
-    let tabs: Option<Vec<TabItem>> = context.resolve_as_config(&config["tabs"])?;
+    let tabs: Option<Vec<TabItem>> = context
+        .resolve_as_config(&config["tabs"])
+        .map_err(|error| error.in_field("tabs"))?;
     for tab in tabs.into_iter().flatten() {
         view.add_tab(tab.title, tab.view);
     }
 
-    if let Some(placement) = config.get("bar_placement") {
-        view.set_bar_placement(context.resolve(placement)?);
+    if let Some(placement) = context.resolve_field(config, "bar_placement")? {
+        view.set_bar_placement(placement);
     }
-    if let Some(align) = config.get("bar_align") {
-        view.set_bar_align(context.resolve(align)?);
+    if let Some(align) = context.resolve_field(config, "bar_align")? {
+        view.set_bar_align(align);
     }
-    if let Some(show_bar) = config.get("show_bar") {
-        view.set_show_bar(context.resolve(show_bar)?);
+    if let Some(show_bar) = context.resolve_field(config, "show_bar")? {
+        view.set_show_bar(show_bar);
     }
-    if let Some(active) = config.get("active") {
-        let active = context.resolve(active)?;
-        view.set_active(active).map_err(|_| Error::InvalidConfig {
-            message: "TabView.active must be smaller than the number of tabs.".into(),
-            config: config.clone(),
+    if let Some(active) = context.resolve_field(config, "active")? {
+        view.set_active(active).map_err(|_| {
+            Error::invalid_config("Must be smaller than the number of tabs", &config["active"])
+                .in_field("active")
         })?;
     }
 

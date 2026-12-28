@@ -206,7 +206,7 @@ enum Blueprint {
 */
 
 crate::manual_blueprint!(with circular_focus, |config, context| {
-    use crate::builder::{Config, Error};
+    use crate::builder::{Config, Error, check_keys};
 
     // TODO: enable variable resolution across types
     // (for example `circular_focus: $focus` where $focus is an array.)
@@ -254,12 +254,17 @@ crate::manual_blueprint!(with circular_focus, |config, context| {
 
             (tab, up_down, left_right)
         }
-        Config::Object(config) => {
-            let tab = context.resolve(&config["tab"])?;
-            let mut left_right = context.resolve_or(&config["left_right"], false)?;
-            let mut up_down = context.resolve_or(&config["up_down"], false)?;
+        Config::Object(_) => {
+            check_keys(config, &["tab", "arrows", "left_right", "up_down"])?;
+            let tab = context.resolve_field(config, "tab")?;
+            let mut left_right = context
+        .resolve_field::<Option<_>>(config, "left_right")?
+        .unwrap_or(false);
+            let mut up_down = context
+        .resolve_field::<Option<_>>(config, "up_down")?
+        .unwrap_or(false);
 
-            if let Some(arrows) = context.resolve(&config["arrows"])? {
+            if let Some(arrows) = context.resolve_field(config, "arrows")? {
                 left_right = arrows;
                 up_down = arrows;
             }

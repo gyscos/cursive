@@ -58,6 +58,17 @@
 //!
 //! To do this, they will rely on the `Resolvable` trait.
 //!
+//! ## Errors
+//!
+//! Errors show where the problem is in the config, for example:
+//!
+//! ```text
+//! LinearLayout > children[1] > Button > label: missing value
+//! ```
+//!
+//! In a manual blueprint, use [`Context::resolve_field`] to include the name of the field in errors,
+//! and [`check_keys`] to refuse misspelled keys. Declarative blueprints do both.
+//!
 //! # Examples
 //!
 //! You can see the [`builder` example][builder.rs] and its [yaml config][config].
@@ -77,6 +88,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use std::any::Any;
+use std::fmt;
 
 type MakerTrait<T> = dyn Fn(&Config, &Context) -> Result<T, Error> + Send + Sync;
 
@@ -323,6 +335,36 @@ pub enum Error {
     /// This is in direct cause to an error in an actual blueprint.
     BlueprintFailed(String, Box<Error>),
 
+    /// A field of a config object failed.
+    FieldFailed {
+        /// Name of the field.
+        field: String,
+        /// What failed in this field.
+        error: Box<Error>,
+    },
+
+    /// An item of a config array failed.
+    ItemFailed {
+        /// Index of the item. The first one is 0.
+        index: usize,
+        /// What failed in this item.
+        error: Box<Error>,
+    },
+
+    /// A required value is missing.
+    MissingValue,
+
+    /// A config object has a key that nothing reads.
+    UnknownKey {
+        /// The unknown key.
+        key: String,
+        /// All valid keys.
+        expected: Vec<String>,
+    },
+
+    /// The config is not a reference to a variable.
+    NotAVariable(Config),
+
     /// A maker failed to produce a value.
     MakerFailed(String),
 
@@ -348,6 +390,210 @@ impl Error {
         let config = config.clone().into();
         Error::InvalidConfig { message, config }
     }
+
+    /// Adds the field where this error happened.
+    pub fn in_field(self, field: impl Into<String>) -> Self {
+        Error::FieldFailed {
+            field: field.into(),
+            error: Box::new(self),
+        }
+    }
+
+    /// Adds the index of the array item where this error happened.
+    pub fn in_item(self, index: usize) -> Self {
+        Error::ItemFailed {
+            index,
+            error: Box::new(self),
+        }
+    }
+
+    /// Returns the more useful side of a `ResolveFailed`, or `self` for other errors.
+    fn relevant(&self) -> &Self {
+        match self {
+            Error::ResolveFailed {
+                var_failure,
+                config_failure,
+            } => match **var_failure {
+                Error::NotAVariable(_) => config_failure.relevant(),
+                _ => var_failure.relevant(),
+            },
+            error => error,
+        }
+    }
+
+    /// Tells if this error is about one part of the config, rather than all of it.
+    fn is_specific(&self) -> bool {
+        match self.relevant() {
+            Error::FieldFailed { .. } | Error::ItemFailed { .. } | Error::BlueprintFailed(..) => {
+                true
+            }
+            // `{$foo: ...}` is a variable, not an object with an unknown key.
+            Error::UnknownKey { key, .. } => !key.starts_with('$'),
+            _ => false,
+        }
+    }
+
+    /// Writes the error itself, without its location.
+    fn fmt_cause(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::InvalidConfig { message, config } => {
+                write!(f, "{}{}", message.trim_end_matches('.'), Found(config))
+            }
+            Error::NoSuchVariable(name) => write!(f, "no variable named `{name}`"),
+            Error::IncorrectVariableType {
+                name,
+                expected_type,
+            } => write!(
+                f,
+                "variable `{name}` is not of type `{}`",
+                short_type(expected_type)
+            ),
+            Error::CouldNotLoad {
+                expected_type,
+                config,
+            } => write!(
+                f,
+                "expected a variable of type `{}`{}",
+                short_type(expected_type),
+                Found(config)
+            ),
+            Error::AllVariantsFailed { config, errors } => {
+                write!(f, "no variant matches{}", Found(config))?;
+                for (i, error) in errors.iter().enumerate() {
+                    write!(f, "{} {error}", if i == 0 { ":" } else { ";" })?;
+                }
+                Ok(())
+            }
+            Error::BlueprintNotFound(name) => write!(f, "no blueprint named `{name}`"),
+            Error::MissingValue => write!(f, "missing value"),
+            Error::UnknownKey { key, expected } => {
+                write!(f, "unknown key `{key}` (expected: {})", quoted(expected))
+            }
+            Error::NotAVariable(config) => write!(f, "expected a variable{}", Found(config)),
+            Error::MakerFailed(message) => write!(f, "{message}"),
+            // These only add a location.
+            Error::BlueprintFailed(_, error)
+            | Error::FieldFailed { error, .. }
+            | Error::ItemFailed { error, .. } => error.fmt_cause(f),
+            Error::ResolveFailed { .. } => self.relevant().fmt_cause(f),
+        }
+    }
+}
+
+/// Shows the location and the cause, such as `LinearLayout > children[1] > Button > label: missing
+/// value`.
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut error = self;
+        let mut separator = "";
+        loop {
+            error = match error.relevant() {
+                Error::BlueprintFailed(name, error) => {
+                    write!(f, "{separator}{name}")?;
+                    error
+                }
+                Error::FieldFailed { field, error } => {
+                    write!(f, "{separator}{field}")?;
+                    error
+                }
+                Error::ItemFailed { index, error } => {
+                    write!(f, "[{index}]")?;
+                    error
+                }
+                // The variant that failed inside of the config is the one that the user wants.
+                Error::AllVariantsFailed { config, errors } => {
+                    let has_parts = config.is_object() || config.is_array();
+                    let mut specific = errors
+                        .iter()
+                        .filter(|error| has_parts && error.is_specific());
+                    let (Some(variant), None) = (specific.next(), specific.next()) else {
+                        break;
+                    };
+                    error = variant;
+                    continue;
+                }
+                _ => break,
+            };
+            separator = " > ";
+        }
+        if !separator.is_empty() {
+            write!(f, ": ")?;
+        }
+        error.fmt_cause(f)
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Shows the config that caused an error, if there is one.
+struct Found<'a>(&'a Config);
+
+impl fmt::Display for Found<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        /// Longer configs are cut.
+        const MAX_CHARS: usize = 80;
+
+        if self.0.is_null() {
+            return Ok(());
+        }
+        let config = self.0.to_string();
+        match config.char_indices().nth(MAX_CHARS) {
+            None => write!(f, ", found `{config}`"),
+            Some((end, _)) => write!(f, ", found `{}...`", &config[..end]),
+        }
+    }
+}
+
+/// Removes the modules and the anonymous lifetimes from the name of a type.
+///
+/// For example, `alloc::sync::Arc<&'_ str>` becomes `Arc<&str>`.
+fn short_type(name: &str) -> String {
+    let mut short = String::new();
+    for part in name.replace("&'_ ", "&").split("::") {
+        // What is left of the last word in `short` is not part of this path.
+        let path_start = short
+            .rfind(|c: char| !c.is_alphanumeric() && c != '_')
+            .map_or(0, |i| i + 1);
+        short.truncate(path_start);
+        short.push_str(part);
+    }
+    short
+}
+
+/// Formats names as "`a`, `b`".
+fn quoted(names: impl IntoIterator<Item: fmt::Display>) -> String {
+    let names: Vec<_> = names.into_iter().map(|name| format!("`{name}`")).collect();
+    names.join(", ")
+}
+
+/// Checks that a config object only has the given keys.
+///
+/// This prevents that a misspelled key is silently ignored. It accepts any config that is not an
+/// object.
+///
+/// The config of a view can also have the key `with`: include it in `keys`.
+pub fn check_keys(config: &Config, keys: &[&str]) -> Result<(), Error> {
+    let mut found = config.as_object().into_iter().flat_map(Object::keys);
+    match found.find(|key| !keys.contains(&key.as_str())) {
+        None => Ok(()),
+        Some(key) => Err(Error::UnknownKey {
+            key: key.clone(),
+            expected: keys.iter().map(|key| key.to_string()).collect(),
+        }),
+    }
+}
+
+/// Reads an object with the name of a blueprint as only key.
+fn single_entry(object: &Object) -> Result<(&String, &Config), Error> {
+    let mut entries = object.iter();
+    match (entries.next(), entries.next()) {
+        (Some(entry), None) => Ok(entry),
+        (None, _) => Err(Error::invalid_config("Expected non-empty object", object)),
+        _ => Err(Error::InvalidConfig {
+            message: format!("Expected a single name, but got {}", quoted(object.keys())),
+            config: Config::Null,
+        }),
+    }
 }
 
 /// Error caused by an invalid config.
@@ -361,6 +607,25 @@ pub struct ConfigError {
     /// Variable names not registered in the context before loading the config.
     pub missing_vars: HashSet<String>,
 }
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let issues = [
+            ("missing variables", &self.missing_vars),
+            ("variables used more than once", &self.duplicate_vars),
+        ];
+        let mut separator = "";
+        for (issue, names) in issues.into_iter().filter(|(_, names)| !names.is_empty()) {
+            let mut names: Vec<_> = names.iter().collect();
+            names.sort();
+            write!(f, "{separator}{issue}: {}", quoted(names))?;
+            separator = "; ";
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ConfigError {}
 
 impl ConfigError {
     /// Creates a config error if any issue is detected.
@@ -461,24 +726,17 @@ impl Context {
         } else if let Some(config) = config.as_object() {
             // Option 2: an object with a key (variable name pointing to a cb
             // blueprint) and a body (config for the blueprint).
-            let (key, value) = config.iter().next().ok_or_else(|| Error::InvalidConfig {
-                message: "Expected non-empty body".into(),
-                config: config.clone().into(),
-            })?;
-
-            let key = key.strip_prefix('$').ok_or_else(|| Error::InvalidConfig {
-                message: format!("Expected variable as $key; but found {key}."),
-                config: config.clone().into(),
-            })?;
+            let (key, value) = config
+                .iter()
+                .next()
+                .and_then(|(key, value)| Some((key.strip_prefix('$')?, value)))
+                .ok_or_else(|| Error::NotAVariable(config.clone().into()))?;
 
             self.load(key, value)
         } else {
             // Here we did not find anything that looks like a variable.
             // Let's just bubble up, and hope we can use resolve() instead.
-            Err(Error::CouldNotLoad {
-                expected_type: std::any::type_name::<T>().into(),
-                config: config.clone(),
-            })
+            Err(Error::NotAVariable(config.clone()))
         }
     }
 
@@ -540,6 +798,25 @@ impl Context {
         Err(Error::ResolveFailed {
             var_failure,
             config_failure,
+        })
+    }
+
+    /// Resolve a field of a config object.
+    ///
+    /// Like `resolve(&config[field])`, but errors include the name of the field.
+    pub fn resolve_field<T: Resolvable + 'static>(
+        &self,
+        config: &Config,
+        field: &str,
+    ) -> Result<T, Error> {
+        let value = &config[field];
+        self.resolve(value).map_err(|error| {
+            let error = if value.is_null() {
+                Error::MissingValue
+            } else {
+                error
+            };
+            error.in_field(field)
         })
     }
 
@@ -717,10 +994,7 @@ impl Context {
         // Expect a single key
         let (key, value) = match config {
             Config::String(key) => (key, &Config::Null),
-            Config::Object(config) => config.into_iter().next().ok_or(Error::InvalidConfig {
-                message: "Expected non-empty object".into(),
-                config: config.clone().into(),
-            })?,
+            Config::Object(config) => single_entry(config)?,
             _ => {
                 return Err(Error::InvalidConfig {
                     message: "Expected string or object".into(),
@@ -767,7 +1041,13 @@ impl Context {
             None => return Ok(Vec::new()),
         };
 
-        with.iter().map(|with| self.build_wrapper(with)).collect()
+        with.iter()
+            .enumerate()
+            .map(|(i, with)| {
+                self.build_wrapper(with)
+                    .map_err(|error| error.in_item(i).in_field("with"))
+            })
+            .collect()
     }
 
     /// Build a new view from the given config.
@@ -776,13 +1056,7 @@ impl Context {
             // Some views can be built from a null config.
             Config::String(name) => (name, &serde_json::Value::Null),
             // Most view require a full object.
-            Config::Object(config) => {
-                // Expect a single key
-                config.iter().next().ok_or(Error::InvalidConfig {
-                    message: "Expected non-empty object".into(),
-                    config: config.clone().into(),
-                })?
-            }
+            Config::Object(config) => single_entry(config)?,
             _ => {
                 return Err(Error::InvalidConfig {
                     message: "Expected object or string.".into(),
@@ -791,7 +1065,9 @@ impl Context {
             }
         };
 
-        let with = self.get_wrappers(value)?;
+        let with = self
+            .get_wrappers(value)
+            .map_err(|error| Error::BlueprintFailed(key.clone(), Box::new(error)))?;
 
         let mut view = self.blueprints.build(key, value, self)?;
 
@@ -1063,7 +1339,8 @@ macro_rules! fn_blueprint {
 
 // Simple blueprint allowing to use variables as views, and attach a `with` clause.
 manual_blueprint!(View, |config, context| {
-    let view: BoxedView = context.resolve(&config["view"])?;
+    check_keys(config, &["view", "with"])?;
+    let view: BoxedView = context.resolve_field(config, "view")?;
     Ok(view)
 });
 
@@ -1079,9 +1356,11 @@ fn_blueprint!("concat", |config, context| {
 
     values
         .iter()
-        .map(|value| {
-            // log::info!("Resolving {value:?}");
-            context.resolve::<String>(value)
+        .enumerate()
+        .map(|(i, value)| {
+            context
+                .resolve::<String>(value)
+                .map_err(|error| error.in_item(i))
         })
         .collect::<Result<String, _>>()
 });

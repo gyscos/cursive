@@ -1,4 +1,4 @@
-use super::{Config, Context, Error, Object};
+use super::{Config, Context, Error, Object, check_keys};
 use crate::style::ConcreteEffects;
 use crate::views::BoxedView;
 
@@ -396,30 +396,6 @@ fn is_nested(value: &Config) -> bool {
     }
 }
 
-/// Checks that an object only has keys from `allowed`.
-///
-/// Fails with an error naming the first unexpected key, so a misspelled or misplaced key is not
-/// silently ignored.
-fn check_keys(config: &Config, allowed: &[&str], what: &str) -> Result<(), Error> {
-    let Some(object) = config.as_object() else {
-        return Ok(());
-    };
-    match object.keys().find(|key| !allowed.contains(&key.as_str())) {
-        None => Ok(()),
-        Some(key) => Err(Error::invalid_config(
-            format!(
-                "Unexpected key `{key}` in {what} (expected: {})",
-                allowed
-                    .iter()
-                    .map(|key| format!("`{key}`"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            config,
-        )),
-    }
-}
-
 /// Reads a reference to a custom palette entry.
 ///
 /// This can be either the name of the entry, or an object with a `name` and a `fallback`; any
@@ -431,9 +407,9 @@ fn resolve_custom_key<F: Resolvable + 'static>(
     match config {
         Config::String(name) => Ok((name.clone(), None)),
         Config::Object(_) => {
-            check_keys(config, &["name", "fallback"], "a custom key")?;
-            let name = context.resolve(&config["name"])?;
-            let fallback = context.resolve(&config["fallback"])?;
+            check_keys(config, &["name", "fallback"])?;
+            let name = context.resolve_field(config, "name")?;
+            let fallback = context.resolve_field(config, "fallback")?;
             Ok((name, fallback))
         }
         _ => Err(Error::invalid_config(
@@ -502,7 +478,7 @@ impl Resolvable for crate::style::StyleType {
         // A custom style: `{custom: "my_crate.header"}`. An object with a `custom` key can only
         // be this, so a mistake in it is an error instead of falling back to another form.
         if let Some(custom) = config.as_object().and_then(|object| object.get("custom")) {
-            check_keys(config, &["custom"], "a custom style")?;
+            check_keys(config, &["custom"])?;
             let (name, fallback) = resolve_custom_key(custom, context)?;
             let fallback = fallback.unwrap_or(crate::style::StyleType::inherit_parent());
             let key = crate::style::StyleKey::intern(&name, fallback);
@@ -555,9 +531,9 @@ impl Resolvable for crate::style::Style {
                         ));
                     }
 
-                    let effects = context.resolve(&config["effects"])?;
+                    let effects = context.resolve_field(config, "effects")?;
                     let color = if object.contains_key("color") {
-                        context.resolve(&config["color"])?
+                        context.resolve_field(config, "color")?
                     } else if has_colors {
                         context.resolve::<crate::style::ColorStyle>(config)?
                     } else {
@@ -586,19 +562,19 @@ impl Resolvable for crate::theme::Theme {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
         let mut theme = Self::default();
 
-        if let Some(shadow) = context.resolve(&config["shadow"])? {
+        if let Some(shadow) = context.resolve_field(config, "shadow")? {
             theme.shadow = shadow;
         }
 
-        if let Some(borders) = context.resolve(&config["borders"])? {
+        if let Some(borders) = context.resolve_field(config, "borders")? {
             theme.borders = borders;
         }
 
-        if let Some(glyphs) = context.resolve(&config["glyphs"])? {
+        if let Some(glyphs) = context.resolve_field(config, "glyphs")? {
             theme.glyphs = glyphs;
         }
 
-        if let Some(palette) = context.resolve(&config["palette"])? {
+        if let Some(palette) = context.resolve_field(config, "palette")? {
             theme.palette = palette;
         }
 
@@ -686,7 +662,11 @@ where
             _ => return Err(Error::invalid_config("Expected array", config)),
         };
 
-        config.iter().map(|v| context.resolve(v)).collect()
+        config
+            .iter()
+            .enumerate()
+            .map(|(i, value)| context.resolve(value).map_err(|error| error.in_item(i)))
+            .collect()
     }
 
     // TODO: Allow loading from `Vec<Box<Any>>` and downcasting one by one?
@@ -867,10 +847,10 @@ impl Resolvable for crate::style::gradient::Bilinear {
     where
         Self: Sized,
     {
-        let top_left = context.resolve(&config["top_left"])?;
-        let top_right = context.resolve(&config["top_right"])?;
-        let bottom_right = context.resolve(&config["bottom_right"])?;
-        let bottom_left = context.resolve(&config["bottom_left"])?;
+        let top_left = context.resolve_field(config, "top_left")?;
+        let top_right = context.resolve_field(config, "top_right")?;
+        let bottom_right = context.resolve_field(config, "bottom_right")?;
+        let bottom_left = context.resolve_field(config, "bottom_left")?;
         Ok(Self {
             top_left,
             top_right,
@@ -885,9 +865,9 @@ impl Resolvable for crate::style::gradient::Angled {
     where
         Self: Sized,
     {
-        let angle_rad = match context.resolve(&config["angle_rad"]) {
+        let angle_rad = match context.resolve_field(config, "angle_rad") {
             Ok(angle_rad) => angle_rad,
-            Err(err1) => match context.resolve::<f32>(&config["angle_deg"]) {
+            Err(err1) => match context.resolve_field::<f32>(config, "angle_deg") {
                 Ok(angle_deg) => angle_deg * std::f32::consts::PI / 180f32,
                 Err(err2) => {
                     return Err(Error::AllVariantsFailed {
@@ -897,7 +877,7 @@ impl Resolvable for crate::style::gradient::Angled {
                 }
             },
         };
-        let gradient = context.resolve(&config["gradient"])?;
+        let gradient = context.resolve_field(config, "gradient")?;
         Ok(Self {
             angle_rad,
             gradient,
@@ -910,8 +890,8 @@ impl Resolvable for crate::style::gradient::Radial {
     where
         Self: Sized,
     {
-        let center = context.resolve(&config["center"])?;
-        let gradient = context.resolve(&config["gradient"])?;
+        let center = context.resolve_field(config, "center")?;
+        let gradient = context.resolve_field(config, "gradient")?;
         Ok(Self { center, gradient })
     }
 }
@@ -1052,9 +1032,9 @@ impl Resolvable for crate::style::ConcreteStyle {
                 },
                 |config, context| {
                     let effects = context
-                        .resolve::<Option<ConcreteEffects>>(&config["effects"])?
+                        .resolve_field::<Option<ConcreteEffects>>(config, "effects")?
                         .unwrap_or_else(ConcreteEffects::empty);
-                    let color = context.resolve(&config["color"])?;
+                    let color = context.resolve_field(config, "color")?;
                     Ok(Self { effects, color })
                 },
             ],
@@ -1160,8 +1140,8 @@ impl Resolvable for crate::style::ColorPair {
             ));
         }
 
-        let front = context.resolve(&config["front"])?;
-        let back = context.resolve(&config["back"])?;
+        let front = context.resolve_field(config, "front")?;
+        let back = context.resolve_field(config, "back")?;
         Ok(Self { front, back })
     }
 }
@@ -1210,13 +1190,15 @@ impl Resolvable for crate::views::Plot {
                 }
             };
 
-        check_keys(config, &["line", "area", "fill", "label"], "a plot")?;
+        check_keys(config, &["line", "area", "fill", "label"])?;
 
         let mut plot = plot(context.resolve(series)?);
-        if let Some(fill) = context.resolve::<Option<crate::style::chart::Fill>>(&config["fill"])? {
+        if let Some(fill) =
+            context.resolve_field::<Option<crate::style::chart::Fill>>(config, "fill")?
+        {
             plot = plot.fill(fill);
         }
-        if let Some(label) = context.resolve::<Option<String>>(&config["label"])? {
+        if let Some(label) = context.resolve_field::<Option<String>>(config, "label")? {
             plot = plot.label(label);
         }
         Ok(plot)
@@ -1341,9 +1323,9 @@ impl Resolvable for crate::style::ColorType {
         match config {
             Config::String(config) => Self::from_str(config)
                 .map_err(|_| Error::invalid_config("Unrecognized color type", config)),
-            Config::Object(config) => {
+            Config::Object(object) => {
                 // Either a palette or a color?
-                let (key, value) = config
+                let (key, value) = object
                     .iter()
                     .next()
                     .ok_or_else(|| Error::invalid_config("Found empty object", config))?;
@@ -1353,11 +1335,7 @@ impl Resolvable for crate::style::ColorType {
                     "custom" => {
                         // Unlike `palette` and `color` (which only ever read their own key),
                         // this form is new: reject anything next to it.
-                        check_keys(
-                            &Config::Object(config.clone()),
-                            &["custom"],
-                            "a custom color",
-                        )?;
+                        check_keys(config, &["custom"])?;
                         let (name, fallback) = resolve_custom_key(value, context)?;
                         let fallback = fallback.unwrap_or(Self::InheritParent);
                         Self::Custom(crate::style::ColorKey::intern(&name, fallback))
@@ -1382,8 +1360,8 @@ impl Resolvable for crate::style::ColorStyle {
             context,
             &[
                 |config, context| {
-                    let front = context.resolve(&config["front"])?;
-                    let back = context.resolve(&config["back"])?;
+                    let front = context.resolve_field(config, "front")?;
+                    let back = context.resolve_field(config, "back")?;
 
                     Ok(crate::style::ColorStyle { front, back })
                 },
@@ -1488,7 +1466,7 @@ impl Resolvable for crate::views::LayerPosition {
             config: &Config,
             context: &Context,
         ) -> Result<crate::views::LayerPosition, Error> {
-            let value = context.resolve(&config["from_back"])?;
+            let value = context.resolve_field(config, "from_back")?;
             Ok(crate::views::LayerPosition::FromBack(value))
         }
 
@@ -1496,11 +1474,11 @@ impl Resolvable for crate::views::LayerPosition {
             config: &Config,
             context: &Context,
         ) -> Result<crate::views::LayerPosition, Error> {
-            let value = context.resolve(&config["from_front"])?;
+            let value = context.resolve_field(config, "from_front")?;
             Ok(crate::views::LayerPosition::FromFront(value))
         }
 
-        option_a(config, context).or_else(|_| option_b(config, context))
+        try_all(config, context, &[option_a, option_b])
     }
 }
 
@@ -1712,9 +1690,9 @@ impl<T: Resolvable + 'static> Resolvable for crate::XY<T> {
                 let y = context.resolve(&config[1])?;
                 crate::XY::new(x, y)
             }
-            Config::Object(config) => {
-                let x = context.resolve(&config["x"])?;
-                let y = context.resolve(&config["y"])?;
+            Config::Object(_) => {
+                let x = context.resolve_field(config, "x")?;
+                let y = context.resolve_field(config, "y")?;
                 crate::XY::new(x, y)
             }
             // That one would require specialization?
@@ -1742,35 +1720,31 @@ impl Resolvable for crate::Rect {
     {
         // Option A: (top_left, bottom_right)
         fn option_a(config: &Config, context: &Context) -> Result<crate::Rect, Error> {
-            let top_left: crate::Vec2 = context.resolve(&config["top_left"])?;
-            let bottom_right: crate::Vec2 = context.resolve(&config["bottom_right"])?;
+            let top_left: crate::Vec2 = context.resolve_field(config, "top_left")?;
+            let bottom_right: crate::Vec2 = context.resolve_field(config, "bottom_right")?;
             Ok(crate::Rect::from_corners(top_left, bottom_right))
         }
 
         // Option B: (top_left, size)
         fn option_b(config: &Config, context: &Context) -> Result<crate::Rect, Error> {
-            let top_left: crate::Vec2 = context.resolve(&config["top_left"])?;
-            let size: crate::Vec2 = context.resolve(&config["size"])?;
+            let top_left: crate::Vec2 = context.resolve_field(config, "top_left")?;
+            let size: crate::Vec2 = context.resolve_field(config, "size")?;
             Ok(crate::Rect::from_size(top_left, size))
         }
 
         // Option C: (corners)
         fn option_c(config: &Config, context: &Context) -> Result<crate::Rect, Error> {
-            let corners: [crate::Vec2; 2] = context.resolve(&config["corners"])?;
+            let corners: [crate::Vec2; 2] = context.resolve_field(config, "corners")?;
             Ok(crate::Rect::from_corners(corners[0], corners[1]))
         }
 
         // Option D: (point)
         fn option_d(config: &Config, context: &Context) -> Result<crate::Rect, Error> {
-            let point: crate::Vec2 = context.resolve(&config["point"])?;
+            let point: crate::Vec2 = context.resolve_field(config, "point")?;
             Ok(crate::Rect::from_point(point))
         }
 
-        // TODO: automate trying several options, and return AllVariantsFailed
-        option_a(config, context)
-            .or_else(|_| option_b(config, context))
-            .or_else(|_| option_c(config, context))
-            .or_else(|_| option_d(config, context))
+        try_all(config, context, &[option_a, option_b, option_c, option_d])
     }
 }
 
@@ -1804,11 +1778,11 @@ impl Resolvable for crate::direction::Absolute {
 impl Resolvable for crate::view::Margins {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
         Ok(match config {
-            Config::Object(config) => Self::lrtb(
-                context.resolve(&config["left"])?,
-                context.resolve(&config["right"])?,
-                context.resolve(&config["top"])?,
-                context.resolve(&config["bottom"])?,
+            Config::Object(_) => Self::lrtb(
+                context.resolve_field(config, "left")?,
+                context.resolve_field(config, "right")?,
+                context.resolve_field(config, "top")?,
+                context.resolve_field(config, "bottom")?,
             ),
             Config::Number(_) => {
                 let n = context.resolve(config)?;
@@ -1822,17 +1796,17 @@ impl Resolvable for crate::view::Margins {
 impl Resolvable for crate::align::Align {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
         // Try a string shortcut
-        let option_a =
+        let option_a: Resolver<Self> =
             |config, context| resolve_from_str(config, context, |_| "Unexpected align string");
 
-        let option_b = |config: &Config, context: &Context| {
-            let h = context.resolve(&config["h"])?;
-            let v = context.resolve(&config["v"])?;
+        let option_b: Resolver<Self> = |config, context| {
+            let h = context.resolve_field(config, "h")?;
+            let v = context.resolve_field(config, "v")?;
 
             Ok(Self { h, v })
         };
 
-        option_a(config, context).or_else(|_| option_b(config, context))
+        try_all(config, context, &[option_a, option_b])
     }
 }
 
@@ -2368,10 +2342,10 @@ mod tests {
         let context = Context::new();
         // The fallback goes inside: `{custom: {name, fallback}}`.
         let res = context.resolve::<ColorType>(&json!({"custom": "rev.axis", "fallback": "red"}));
-        assert!(format!("{:?}", res.unwrap_err()).contains("`fallback`"));
+        assert!(res.unwrap_err().to_string().contains("`fallback`"));
         let res = context
             .resolve::<ColorType>(&json!({"custom": {"name": "rev.axis", "fallbak": "red"}}));
-        assert!(format!("{:?}", res.unwrap_err()).contains("`fallbak`"));
+        assert!(res.unwrap_err().to_string().contains("`fallbak`"));
 
         // The right forms still work.
         for config in [

@@ -68,7 +68,10 @@ impl<V: View> ViewWrapper for EnableableView<V> {
 }
 
 crate::manual_blueprint!(with enableable, |config, context| {
-    let enabled = context.resolve_or(&config["enabled"], true)?;
+    crate::builder::check_keys(config, &["enabled"])?;
+    let enabled = context
+        .resolve_field::<Option<_>>(config, "enabled")?
+        .unwrap_or(true);
 
     Ok(move |view| EnableableView::new(view).with_enabled(enabled))
 });

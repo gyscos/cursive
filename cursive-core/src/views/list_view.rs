@@ -875,8 +875,9 @@ impl Resolvable for ListChild {
         if config.as_str() == Some("delimiter") {
             Ok(ListChild::Delimiter)
         } else {
-            let view = context.resolve(&config["view"])?;
-            let label = context.resolve(&config["label"])?;
+            crate::builder::check_keys(config, &["view", "label"])?;
+            let view = context.resolve_field(config, "view")?;
+            let label = context.resolve_field(config, "label")?;
             Ok(ListChild::Row(label, view))
         }
     }

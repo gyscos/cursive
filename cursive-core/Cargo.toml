@@ -31,7 +31,7 @@ compact_str = "0.10.0"
 
 [dependencies.cursive-macros]
 path = "../cursive-macros"
-version = "0.1.1"
+version = "0.2.0"
 
 [dependencies.inventory]
 version = "0.3.1"

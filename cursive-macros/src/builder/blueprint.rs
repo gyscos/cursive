@@ -189,18 +189,14 @@ impl Loader {
             }
         };
 
-        let config = if let Some(ref config_name) = self.config_name {
-            quote! { &config[#config_name] }
-        } else {
-            quote! { &config }
+        let load = match &self.config_name {
+            Some(name) => quote! { resolve_field::<#resolve_type>(config, #name) },
+            None => quote! { resolve::<#resolve_type>(config) },
         };
 
         // Some constructor require &mut access to the fields
         quote! {
-            let mut #ident: #ty =
-                context.resolve::<#resolve_type>(
-                    #config
-                )? #suffix;
+            let mut #ident: #ty = context.#load? #suffix;
         }
     }
 }
@@ -496,6 +492,18 @@ impl Consumer {
     }
 }
 
+// Returns the code that refuses unknown keys in the config.
+fn check_keys(vars: &[Variable], root: &TokenStream) -> TokenStream {
+    let keys: Option<Vec<_>> = vars
+        .iter()
+        .map(|var| var.loader.config_name.as_ref())
+        .collect();
+    // A variable without a name reads the entire config, so any key can be valid.
+    keys.map_or_else(TokenStream::new, |keys| {
+        quote! { #root::builder::check_keys(config, &[#(#keys,)* "with"])?; }
+    })
+}
+
 // Returns the quote!d code to build the object using this struct.
 fn parse_struct(
     fields: &syn::Fields,
@@ -510,10 +518,12 @@ fn parse_struct(
         syn::Fields::Named(fields) => &fields.named,
         syn::Fields::Unnamed(fields) => &fields.unnamed,
         syn::Fields::Unit => {
+            let check_keys = check_keys(&[], root);
             return Ok(quote! {
+                #check_keys
                 #base
             });
-        } // Nothing to do!
+        }
     };
 
     // We'll build:
@@ -526,10 +536,13 @@ fn parse_struct(
         .map(|field| Variable::parse(field, struct_name, parameter_names))
         .collect::<Result<_, _>>()?;
 
+    let check_keys = check_keys(&vars, root);
     let loaders: Vec<_> = vars.iter().map(|var| var.load(root)).collect();
     let consumers: Vec<_> = vars.iter().map(|var| var.consume(&base_ident)).collect();
 
     Ok(quote! {
+        #check_keys
+
         #(#loaders)*
 
         let mut #base_ident = #base ;

@@ -9,6 +9,12 @@
 - Add `SliderView::with_range` for values in a range such as `3..11`, with `set_range` and
   `get_range`, and `min_value` in the slider blueprint.
 - Blueprint constructors can use range expressions, such as `min_value..max_value`.
+- Errors from `builder::Context` show where the problem is, such as
+  `LinearLayout > children[1] > Button > label: missing value`. `builder::Error` and
+  `builder::ConfigError` implement `Display` and `std::error::Error`.
+- Breaking change: views from a config refuse unknown keys, and objects with more than one view. They
+  were silently ignored.
+- Add `Context::resolve_field` and `builder::check_keys`, to get the same errors in manual blueprints.
 - `#[blueprint]` works on enums outside of `cursive_core`, and on fields with names such as `r#type`.
   Fix `config = false`, also together with `default`.
 - `#[callback_helpers]` works on functions with `impl Fn()` callbacks, and with `mut` arguments.
