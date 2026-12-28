@@ -238,13 +238,13 @@ fn wrong_palette_colors_are_errors() {
 fn the_callback_of_with_content_is_checked() {
     check(&[
         (
-            "EditView: {on_submit: {$EditView.with_content: {name: a, calback: $b}}}",
-            "EditView > on_submit > $EditView.with_content: unknown key `calback` \
+            "Button: {label: a, callback: {$EditView.with_content: {name: a, calback: $b}}}",
+            "Button > callback > $EditView.with_content: unknown key `calback` \
              (expected: `name`, `callback`)",
         ),
         (
-            "EditView: {on_submit: {$EditView.with_content: {name: a}}}",
-            "EditView > on_submit > $EditView.with_content > callback: missing value",
+            "Button: {label: a, callback: {$EditView.with_content: {name: a}}}",
+            "Button > callback > $EditView.with_content > callback: missing value",
         ),
     ]);
 }
@@ -263,6 +263,8 @@ fn all_keys_of_a_view_are_valid() {
         "View: {view: DummyView, NOTHING}",
         "TextView: {$concat: [a], with: [full_width]}",
         "TextView: {with: [{panel: {title: a, title_position: center, title_delimiters: true}}]}",
+        "Button: {label: a, callback: {$EditView.with_content: {name: a, callback: $Cursive.quit}}}",
+        "TextView: {with: [{full_screen: true}, {theme: {palette: {primary: null, a: {b: red}}}}]}",
         "TextView: {with: [shadow, tracked, last_size, full_screen, full_width, full_height]}",
         "TextView: {with: [{scroll: {x: true, y: true}}, {enableable: {enabled: true}}]}",
         "TextView: {with: [{circular_focus: {tab: true, arrows: true}}, {hideable: {visible: true}}]}",
@@ -359,4 +361,36 @@ fn missing_and_duplicate_variables_have_a_message() {
         Context::new().validate(&config).unwrap_err().to_string(),
         "missing variables: `a`, `b`; variables used more than once: `b`"
     );
+}
+
+#[test]
+fn themes_and_wrappers_are_checked() {
+    for (wrapper, expected) in [
+        ("theme: dark", "Expected an object"),
+        ("theme: {pallete: {}}", "unknown key `pallete`"),
+        (
+            "circular_focus: 5",
+            "Expected a string, a list or an object",
+        ),
+        ("full_screen: false", "Expected no value"),
+        (
+            "theme: {palette: {primary: {$nope: red}}}",
+            "no variable named `nope`",
+        ),
+        (
+            "theme: {styles: {primary: {$nope: red}}}",
+            "no variable named `nope`",
+        ),
+        (
+            "theme_overlay: {palette: {primary: {parent: $nope}}}",
+            "no variable named `nope`",
+        ),
+        (
+            "theme: {styles: {a: {front: {custom: $nope}}}}",
+            "no variable named `nope`",
+        ),
+    ] {
+        let error = error(&format!("TextView: {{with: [{{{wrapper}}}]}}"));
+        assert!(error.contains(expected), "{wrapper}: {error}");
+    }
 }

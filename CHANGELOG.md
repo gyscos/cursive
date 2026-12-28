@@ -18,7 +18,7 @@
   - A `with` that is not a list.
   - A variable that does not exist, in a text. Write `$$` for a text that starts with `$`.
   - Any other value for a view or a wrapper that needs an object, such as `Checkbox: true`.
-  - A color that cannot be read in the palette of a theme.
+  - Unknown keys in a theme, and a color that cannot be read in its palette.
   - Unknown keys in `$EditView.with_content`. It no longer panics when its `EditView` does not exist.
 - Fix panics for gradients without colors, and for gradient points without a color, in a config.
 - A text in a config can use a variable that holds a number, a boolean or a `char`.

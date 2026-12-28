@@ -60,6 +60,8 @@
 //! An object with a single key that starts with `$` calls a function, such as
 //! `{$concat: ["Hello ", $name]}`.
 //!
+//! Other keys do not use variables, such as the labels in the `buttons` of a `Dialog`.
+//!
 //! ## Resolving things
 //!
 //! Blueprints will need to parse various types from the config to build their views - strings,
@@ -629,10 +631,15 @@ fn quoted(names: impl IntoIterator<Item: fmt::Display>) -> String {
 /// Checks that a config object only has the given keys.
 ///
 /// This prevents that a misspelled key, or a config with the wrong shape, is silently ignored. It
-/// accepts a missing (null) config, but no other config that is not an object.
+/// accepts a missing (null) config, but no other config that is not an object. Without `keys`, it also
+/// accepts `true`, such as in `full_screen: true`.
 ///
 /// The config of a view can also have the key `with`: include it in `keys`.
 pub fn check_keys(config: &Config, keys: &[&str]) -> Result<(), Error> {
+    if keys.is_empty() && matches!(config, Config::Bool(true)) {
+        return Ok(());
+    }
+
     if !config.is_object() && !config.is_null() {
         let message = if keys.is_empty() {
             "Expected no value".to_string()

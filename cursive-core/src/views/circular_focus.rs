@@ -250,7 +250,13 @@ impl crate::builder::Resolvable for WrapKeys {
                     keys.up_down = arrows;
                 }
             }
-            _ => (),
+            Config::Null => (),
+            _ => {
+                return Err(crate::builder::Error::invalid_config(
+                    "Expected a string, a list or an object",
+                    config,
+                ));
+            }
         }
         Ok(keys)
     }
