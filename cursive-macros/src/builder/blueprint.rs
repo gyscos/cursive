@@ -1,5 +1,5 @@
 use proc_macro2::{Span, TokenStream};
-use quote::quote;
+use quote::{quote, quote_spanned};
 use syn::ext::IdentExt;
 
 use std::collections::HashSet;
@@ -368,7 +368,10 @@ impl Setter {
                 }
             }
             Self::Ident(function) => {
-                quote! {
+                // An error can cover the whole call, so all of it must be at the same location.
+                let span = field_ident.span();
+                let base_ident = syn::Ident::new(&base_ident.to_string(), span);
+                quote_spanned! {span=>
                     #base_ident.#function(#field_ident);
                 }
             }

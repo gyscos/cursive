@@ -7,7 +7,7 @@ use syn::ext::IdentExt;
 /// The callback parameter of a function.
 struct CallbackParam<'a> {
     /// Such as `Fn(&mut Cursive)`.
-    bound: &'a syn::TraitBound,
+    bound: syn::TraitBound,
 
     /// The name of the argument.
     arg_name: &'a syn::Ident,
@@ -66,7 +66,7 @@ fn find_callback(signature: &syn::Signature) -> syn::Result<CallbackParam<'_>> {
     for param in signature.generics.type_params() {
         if let Some(bound) = find_fn_bound(&param.bounds) {
             return Ok(CallbackParam {
-                bound,
+                bound: bound.clone(),
                 arg_name: find_arg_name(signature, &param.ident)?,
                 type_name: Some(&param.ident),
             });
@@ -89,6 +89,11 @@ fn find_callback(signature: &syn::Signature) -> syn::Result<CallbackParam<'_>> {
                     "the type of the callback must be a generic parameter",
                 )
             })?;
+            let mut bound = bound.clone();
+            if bound.lifetimes.is_none() {
+                // From `for<'a> F: Fn(&'a str)`.
+                bound.lifetimes = predicate.lifetimes.clone();
+            }
             return Ok(CallbackParam {
                 bound,
                 arg_name: find_arg_name(signature, type_name)?,
@@ -103,7 +108,7 @@ fn find_callback(signature: &syn::Signature) -> syn::Result<CallbackParam<'_>> {
             && let Some(bound) = find_fn_bound(&impl_trait.bounds)
         {
             return Ok(CallbackParam {
-                bound,
+                bound: bound.clone(),
                 arg_name: arg_name(arg)?,
                 type_name: None,
             });
@@ -127,22 +132,28 @@ fn param_name(param: &syn::GenericParam) -> String {
 
 /// Returns the names in this code that can be generic parameters. Lifetimes start with `'`.
 ///
-/// This does not include the `Item` of `Iterator<Item = T>`, and the `Error` of `dyn fmt::Error`.
+/// This does not include the `Item` of `Iterator<Item = T>`. It includes the `Item` of `T::Item`, but not
+/// inside of a type such as `dyn Trait` or `fn()`. Changing this would change the generics of the
+/// generated functions.
 fn names(code: impl ToTokens) -> HashSet<String> {
     fn is_punct(token: Option<&TokenTree>, expected: char) -> bool {
         matches!(token, Some(TokenTree::Punct(punct)) if punct.as_char() == expected)
     }
 
-    fn visit(tokens: TokenStream, mut in_dyn: bool, names: &mut HashSet<String>) {
+    fn visit(tokens: TokenStream, is_nested: bool, names: &mut HashSet<String>) {
         let mut tokens = tokens.into_iter().peekable();
         let mut previous = None;
+        let mut in_other_type = is_nested;
         while let Some(token) = tokens.next() {
             match &token {
-                TokenTree::Group(group) => visit(group.stream(), in_dyn, names),
-                TokenTree::Punct(punct) if punct.as_char() == ',' => in_dyn = false,
-                TokenTree::Ident(ident) if ident == "dyn" => in_dyn = true,
+                TokenTree::Group(group) => visit(group.stream(), in_other_type, names),
+                TokenTree::Punct(punct) if punct.as_char() == ',' => in_other_type = is_nested,
+                TokenTree::Punct(punct) if punct.as_char() == '*' => in_other_type = true,
+                TokenTree::Ident(ident) if ident == "dyn" || ident == "fn" || ident == "impl" => {
+                    in_other_type = true;
+                }
                 TokenTree::Ident(ident) => {
-                    let is_in_path = in_dyn && is_punct(previous.as_ref(), ':');
+                    let is_in_path = in_other_type && is_punct(previous.as_ref(), ':');
                     if !is_in_path && !is_punct(tokens.peek(), '=') {
                         let is_lifetime = is_punct(previous.as_ref(), '\'');
                         let prefix = if is_lifetime { "'" } else { "" };
@@ -281,7 +292,7 @@ fn expand(item: &TokenStream) -> syn::Result<TokenStream> {
     let cb_arg_name = callback.arg_name;
 
     // Fn-ify the function bound
-    let mut fn_bound = callback.bound.clone();
+    let mut fn_bound = callback.bound;
     if let Some(segment) = fn_bound.path.segments.last_mut() {
         segment.ident = syn::Ident::new("Fn", Span::call_site());
     }
@@ -308,13 +319,17 @@ fn expand(item: &TokenStream) -> syn::Result<TokenStream> {
     //
     // It does not have the `where` clause, which can mention these others. If the callback needs a
     // bound, such as `T: Iterator` for `Fn(T::Item)`, it must be with the generic itself.
+    let type_name = callback.type_name.map(|name| name.to_string());
     let mentioned = names(&fn_bound);
     let (lifetimes, generics): (Vec<_>, Vec<_>) = signature
         .generics
         .params
         .iter()
         .filter(|param| mentioned.contains(&param_name(param)))
+        .filter(|param| Some(param_name(param)) != type_name)
         .partition(|param| matches!(param, syn::GenericParam::Lifetime(_)));
+    let is_f_used = generics.iter().any(|param| param_name(param) == "F");
+    let maker_type = format_ident!("{}", if is_f_used { "Callback" } else { "F" });
 
     let maker_doc = format!(
         r#"Helper method to store a callback of the correct type for [`Self::{fn_ident}`].
@@ -324,8 +339,8 @@ This is mostly useful when using this view in a template."#
     let maker_fn = quote! {
         #[doc = #maker_doc]
         pub fn #maker_ident
-            <#(#lifetimes,)* F: #fn_bound + 'static + Send + Sync, #(#generics),*>
-            ( #cb_arg_name: F ) -> #dyn_type
+            <#(#lifetimes,)* #maker_type: #fn_bound + 'static + Send + Sync, #(#generics),*>
+            ( #cb_arg_name: #maker_type ) -> #dyn_type
         {
             ::std::sync::Arc::new(#cb_arg_name)
         }
@@ -375,7 +390,6 @@ This is mostly useful when using this view in a template."#
     });
 
     // The setter has all generics, except for the type of the callback.
-    let type_name = callback.type_name.map(|name| name.to_string());
     let generics = signature
         .generics
         .params

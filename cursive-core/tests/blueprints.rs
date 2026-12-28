@@ -118,6 +118,20 @@ impl Callbacks {
         callback(&std::fmt::Error);
     }
 
+    // The generated function also needs a name for the type of the callback.
+    #[cursive_core::callback_helpers]
+    fn with_generic_f<F: 'static>(item: F, callback: impl Fn(&F) -> u64 + 'static) -> u64 {
+        callback(&item)
+    }
+
+    #[cursive_core::callback_helpers]
+    fn with_lifetime<F>(callback: F) -> usize
+    where
+        for<'a> F: Fn(&'a str) -> &'a str + 'static,
+    {
+        callback("abc").len()
+    }
+
     #[cursive_core::callback_helpers]
     fn with_impl<T>(item: T, callback: impl Fn(&T) -> bool + 'static) -> bool
     where
@@ -280,6 +294,12 @@ fn callback_helpers_keep_the_bounds_of_the_callback() {
 
     let on_error = Callbacks::on_error_cb(|error| assert!(!error.to_string().is_empty()));
     Callbacks::on_error_with_cb((), on_error);
+
+    let next = Callbacks::with_generic_f_cb(|number: &u64| number + 1);
+    assert_eq!(Callbacks::with_generic_f_with_cb(1, next), 2);
+
+    let tail = Callbacks::with_lifetime_cb(|text| &text[1..]);
+    assert_eq!(Callbacks::with_lifetime_with_cb(tail), 2);
 
     let is_first = Callbacks::with_impl_cb(|item: &u64| *item == 1);
     assert!(Callbacks::with_impl_with_cb(1, is_first));
