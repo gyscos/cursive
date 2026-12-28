@@ -60,7 +60,8 @@
 //! An object with a single key that starts with `$` calls a function, such as
 //! `{$concat: ["Hello ", $name]}`.
 //!
-//! Other keys do not use variables, such as the labels in the `buttons` of a `Dialog`.
+//! Other keys do not use variables, and `$$` has no special meaning there. The labels in the `buttons`
+//! of a `Dialog` are such keys.
 //!
 //! ## Resolving things
 //!
@@ -455,7 +456,14 @@ impl Error {
             Error::InvalidConfig { message, config } => {
                 write!(f, "{}{}", message.trim_end_matches('.'), Found(config))
             }
-            Error::NoSuchVariable(name) => write!(f, "no variable named `{name}`"),
+            Error::NoSuchVariable(name) => {
+                write!(f, "no variable named `{name}`")?;
+                if !name.starts_with(|c: char| c.is_alphabetic() || "._".contains(c)) {
+                    // This is probably a text, such as `$5.00`.
+                    write!(f, " (write `$$` for a text that starts with `$`)")?;
+                }
+                Ok(())
+            }
             Error::IncorrectVariableType {
                 name,
                 expected_type,

@@ -264,6 +264,7 @@ fn all_keys_of_a_view_are_valid() {
         "TextView: {$concat: [a], with: [full_width]}",
         "TextView: {with: [{panel: {title: a, title_position: center, title_delimiters: true}}]}",
         "Button: {label: a, callback: {$EditView.with_content: {name: a, callback: $Cursive.quit}}}",
+        "TextView: {with: [{circular_focus: null}]}",
         "TextView: {with: [{full_screen: true}, {theme: {palette: {primary: null, a: {b: red}}}}]}",
         "TextView: {with: [shadow, tracked, last_size, full_screen, full_width, full_height]}",
         "TextView: {with: [{scroll: {x: true, y: true}}, {enableable: {enabled: true}}]}",
@@ -393,4 +394,13 @@ fn themes_and_wrappers_are_checked() {
         let error = error(&format!("TextView: {{with: [{{{wrapper}}}]}}"));
         assert!(error.contains(expected), "{wrapper}: {error}");
     }
+}
+
+#[test]
+fn a_text_with_a_dollar_has_a_hint() {
+    for text in ["$5.00", "$", "$ ls"] {
+        let error = error(&format!("TextView: '{text}'"));
+        assert!(error.contains("write `$$`"), "{error}");
+    }
+    assert_eq!(error("TextView: $$5.00"), "no error");
 }
