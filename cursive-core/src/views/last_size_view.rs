@@ -38,5 +38,5 @@ struct Blueprint {
     view: crate::views::BoxedView,
 }
 
-#[crate::blueprint(with = "last_size", LastSizeView::new(view))]
+#[crate::blueprint(with = "last_size", |view| LastSizeView::new(view))]
 struct Wrapper;

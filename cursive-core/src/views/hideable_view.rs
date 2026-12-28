@@ -151,7 +151,7 @@ struct Blueprint {
     visible: Option<bool>,
 }
 
-#[crate::blueprint(with = "hideable", HideableView::new(view))]
+#[crate::blueprint(with = "hideable", |view| HideableView::new(view))]
 struct Wrapper {
     visible: Option<bool>,
 }

@@ -44,5 +44,5 @@ struct Blueprint {
     view: crate::views::BoxedView,
 }
 
-#[crate::blueprint(with = "tracked", TrackedView::new(view))]
+#[crate::blueprint(with = "tracked", |view| TrackedView::new(view))]
 struct Wrapper;

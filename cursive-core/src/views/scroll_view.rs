@@ -497,7 +497,7 @@ struct Blueprint {
 // ```
 #[crate::blueprint(
     with = "scroll",
-    ScrollView::new(view).scroll_x(axes.x).scroll_y(axes.y)
+    |view| ScrollView::new(view).scroll_x(axes.x).scroll_y(axes.y)
 )]
 struct Axes(ScrollAxes);
 

@@ -95,7 +95,7 @@ struct Blueprint {
     on_focus_lost: Option<_>,
 }
 
-#[crate::blueprint(with = "focus_tracker", FocusTracker::new(view))]
+#[crate::blueprint(with = "focus_tracker", |view| FocusTracker::new(view))]
 struct Wrapper {
     on_focus: Option<_>,
 

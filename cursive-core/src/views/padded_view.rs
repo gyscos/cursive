@@ -88,5 +88,5 @@ struct Blueprint {
     view: crate::views::BoxedView,
 }
 
-#[crate::blueprint(with = "padding", PaddedView::new(margins, view))]
+#[crate::blueprint(with = "padding", |view| PaddedView::new(margins, view))]
 struct Margins(Margins);

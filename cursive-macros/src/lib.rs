@@ -103,10 +103,10 @@ pub fn callback_helpers(_attrs: TokenStream, item: TokenStream) -> TokenStream {
 /// # Wrappers
 ///
 /// With `with = "name"` as first argument, the blueprint defines a wrapper for the `with` list of a
-/// config. The expression must use `view`, which is the wrapped view.
+/// config. A closure gets the wrapped view, and returns the wrapper. It can also use the fields.
 ///
 /// ```rust,ignore
-/// #[cursive::blueprint(with = "panel", Panel::new(view))]
+/// #[cursive::blueprint(with = "panel", |view| Panel::new(view))]
 /// struct BlueprintForPanel {
 ///   title: Option<StyledString>,
 /// }

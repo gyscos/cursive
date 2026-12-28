@@ -71,5 +71,5 @@ struct Blueprint {
     on_layout: Option<_>,
 }
 
-#[crate::blueprint(with = "on_layout", OnLayoutView::wrap(view))]
+#[crate::blueprint(with = "on_layout", |view| OnLayoutView::wrap(view))]
 struct Callback(#[blueprint(setter = set_on_layout_cb)] Option<_>);

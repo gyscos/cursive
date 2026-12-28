@@ -145,7 +145,7 @@ struct Blueprint {
     view: crate::views::BoxedView,
 }
 
-#[crate::blueprint(with = "name", NamedView::new(name, view))]
+#[crate::blueprint(with = "name", |view| NamedView::new(name, view))]
 struct Name(String);
 
 /*

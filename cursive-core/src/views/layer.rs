@@ -58,5 +58,5 @@ struct Blueprint {
     color: Option<ColorStyle>,
 }
 
-#[crate::blueprint(with = "layer", Layer::new(view))]
+#[crate::blueprint(with = "layer", |view| Layer::new(view))]
 struct Color(Option<ColorStyle>);

@@ -67,7 +67,7 @@ impl<V: View> ViewWrapper for EnableableView<V> {
     }
 }
 
-#[crate::blueprint(with = "enableable", EnableableView::new(view))]
+#[crate::blueprint(with = "enableable", |view| EnableableView::new(view))]
 struct Wrapper {
     enabled: Option<bool>,
 }

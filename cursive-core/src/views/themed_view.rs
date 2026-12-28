@@ -49,5 +49,5 @@ struct Blueprint {
     theme: crate::theme::Theme,
 }
 
-#[crate::blueprint(with = "theme", ThemedView::new(theme, view))]
+#[crate::blueprint(with = "theme", |view| ThemedView::new(theme, view))]
 struct Theme(crate::theme::Theme);

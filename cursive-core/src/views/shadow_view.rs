@@ -126,5 +126,5 @@ struct Blueprint {
     view: crate::views::BoxedView,
 }
 
-#[crate::blueprint(with = "shadow", ShadowView::new(view))]
+#[crate::blueprint(with = "shadow", |view| ShadowView::new(view))]
 struct Wrapper;

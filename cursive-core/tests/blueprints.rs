@@ -445,26 +445,26 @@ impl TestWrapper {
     }
 }
 
-#[cursive_core::blueprint(with = "no_option", TestWrapper::new(view))]
+#[cursive_core::blueprint(with = "no_option", |view| TestWrapper::new(view))]
 struct NoOptionWrapper;
 
-#[cursive_core::blueprint(with = "one_value", TestWrapper::new(view))]
+#[cursive_core::blueprint(with = "one_value", |view| TestWrapper::new(view))]
 struct OneValueWrapper(#[blueprint(setter = set_text)] String);
 
-#[cursive_core::blueprint(with = "fields", TestWrapper::new(view))]
+#[cursive_core::blueprint(with = "fields", |view| TestWrapper::new(view))]
 struct FieldsWrapper {
     text: String,
     count: Option<u64>,
 }
 
-#[cursive_core::blueprint(with = "variants", TestWrapper::new(view))]
+#[cursive_core::blueprint(with = "variants", |view| TestWrapper::new(view))]
 enum VariantsWrapper {
     Empty,
     Text(String),
     Object { count: u64 },
 }
 
-#[cursive_core::blueprint(with = "constructor", ResizedView::with_fixed_width(size.x, view))]
+#[cursive_core::blueprint(with = "constructor", |child| ResizedView::with_fixed_width(size.x, child))]
 struct Size(cursive_core::Vec2);
 
 fn wrap(wrapper: Config) -> Result<BoxedView, Error> {

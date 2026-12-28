@@ -184,7 +184,7 @@ impl<T: View> ViewWrapper for CircularFocus<T> {
 
 #[crate::blueprint(
     with = "circular_focus",
-    CircularFocus::new(view)
+    |view| CircularFocus::new(view)
         .with_wrap_tab(keys.tab)
         .with_wrap_left_right(keys.left_right)
         .with_wrap_up_down(keys.up_down)

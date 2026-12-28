@@ -361,38 +361,38 @@ struct Blueprint {
     height: Option<SizeConstraint>,
 }
 
-#[crate::blueprint(with = "full_screen", ResizedView::with_full_screen(view))]
+#[crate::blueprint(with = "full_screen", |view| ResizedView::with_full_screen(view))]
 struct Wrapper;
 
-#[crate::blueprint(with = "full_width", ResizedView::with_full_width(view))]
+#[crate::blueprint(with = "full_width", |view| ResizedView::with_full_width(view))]
 struct Wrapper;
 
-#[crate::blueprint(with = "full_height", ResizedView::with_full_height(view))]
+#[crate::blueprint(with = "full_height", |view| ResizedView::with_full_height(view))]
 struct Wrapper;
 
-#[crate::blueprint(with = "fixed_size", ResizedView::with_fixed_size(size, view))]
+#[crate::blueprint(with = "fixed_size", |view| ResizedView::with_fixed_size(size, view))]
 struct Size(Vec2);
 
-#[crate::blueprint(with = "max_size", ResizedView::with_max_size(size, view))]
+#[crate::blueprint(with = "max_size", |view| ResizedView::with_max_size(size, view))]
 struct Size(Vec2);
 
-#[crate::blueprint(with = "min_size", ResizedView::with_min_size(size, view))]
+#[crate::blueprint(with = "min_size", |view| ResizedView::with_min_size(size, view))]
 struct Size(Vec2);
 
-#[crate::blueprint(with = "fixed_width", ResizedView::with_fixed_width(width, view))]
+#[crate::blueprint(with = "fixed_width", |view| ResizedView::with_fixed_width(width, view))]
 struct Width(usize);
 
-#[crate::blueprint(with = "fixed_height", ResizedView::with_fixed_height(height, view))]
+#[crate::blueprint(with = "fixed_height", |view| ResizedView::with_fixed_height(height, view))]
 struct Height(usize);
 
-#[crate::blueprint(with = "max_width", ResizedView::with_max_width(width, view))]
+#[crate::blueprint(with = "max_width", |view| ResizedView::with_max_width(width, view))]
 struct Width(usize);
 
-#[crate::blueprint(with = "max_height", ResizedView::with_max_height(height, view))]
+#[crate::blueprint(with = "max_height", |view| ResizedView::with_max_height(height, view))]
 struct Height(usize);
 
-#[crate::blueprint(with = "min_width", ResizedView::with_min_width(width, view))]
+#[crate::blueprint(with = "min_width", |view| ResizedView::with_min_width(width, view))]
 struct Width(usize);
 
-#[crate::blueprint(with = "min_height", ResizedView::with_min_height(height, view))]
+#[crate::blueprint(with = "min_height", |view| ResizedView::with_min_height(height, view))]
 struct Height(usize);
