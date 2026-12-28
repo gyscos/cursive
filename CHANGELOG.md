@@ -11,7 +11,8 @@
 - Blueprint constructors can use range expressions, such as `min_value..max_value`.
 - `#[blueprint]` works on enums outside of `cursive_core`, and on fields with names such as `r#type`.
   Fix `config = false`, also together with `default`.
-- `#[callback_helpers]` keeps the `where` bounds of the generics that the callback uses.
+- `#[callback_helpers]` works on functions with `mut` arguments, and with both `impl Fn()` and a `where`
+  clause.
 - The errors of `#[blueprint]` and `#[callback_helpers]` say what is wrong, and point at the field or
   the argument instead of the whole attribute.
 - `Dialog` can put its buttons in a column to the right of the content, with

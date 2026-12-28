@@ -86,11 +86,9 @@ struct Callbacks;
 impl Callbacks {
     // The callback does not use `U`.
     #[cursive_core::callback_helpers]
-    fn with_bounds<T: Iterator + Into<U> + 'static, U: From<u64>, F>(
-        mut count: usize,
-        callback: F,
-    ) -> usize
+    fn with_bounds<T: Iterator + 'static, U: 'static, F>(mut count: usize, callback: F) -> usize
     where
+        T::Item: Into<U>,
         F: Fn(&T, T::Item) -> bool + 'static,
     {
         drop(callback);
@@ -100,13 +98,15 @@ impl Callbacks {
 
     // `Item` is a parameter and an associated type.
     #[cursive_core::callback_helpers]
-    fn same_names<Item, I, F>(#[allow(non_snake_case)] maxItems: usize, items: I, callback: F)
-    where
-        Item: 'static,
+    fn same_names<Item: 'static, I, F>(
+        #[allow(non_snake_case)] maxItems: usize,
+        items: I,
+        callback: F,
+    ) where
         I: Iterator<Item = Item> + 'static,
-        F: Fn(I::Item) + 'static,
+        F: Fn(&mut dyn Iterator<Item = u64>) + 'static,
     {
-        items.take(maxItems).for_each(callback);
+        callback(&mut (0..items.take(maxItems).count() as u64));
     }
 
     #[cursive_core::callback_helpers]
@@ -128,22 +128,9 @@ impl Callbacks {
     fn r#type<T, U: From<u64>, F>(item: T, callback: F) -> bool
     where
         T: Shape<F = u32> + Into<U> + 'static,
-        F: Fn(T, T::F) -> bool + 'static,
+        F: Fn(T, u32) -> bool + 'static,
     {
         callback(item, 1)
-    }
-}
-
-struct Items<T>(T);
-
-impl<T> Items<T> {
-    #[cursive_core::callback_helpers]
-    fn each<F>(items: T, callback: F) -> bool
-    where
-        T: Iterator + 'static,
-        F: Fn(T::Item) -> bool + 'static,
-    {
-        Self(items).0.all(callback)
     }
 }
 
@@ -245,12 +232,9 @@ fn callback_helpers_keep_the_bounds_of_the_callback() {
     let len = std::sync::Arc::new(|text: &&str| text.len());
     assert_eq!(Callbacks::borrowing_with_cb(text.as_str(), len), 3);
 
-    let positive = Callbacks::same_names_cb::<_, u64, std::vec::IntoIter<u64>>(|i| assert!(i > 0));
-    Callbacks::same_names_with_cb(1, vec![1, 0].into_iter(), positive);
+    let sum = Callbacks::same_names_cb(|items| assert_eq!(items.sum::<u64>(), 1));
+    Callbacks::same_names_with_cb(2, ["a", "b", "c"].into_iter(), sum);
 
     let is_one = Callbacks::type_cb(|item: u64, side: u32| item == 1 && side == 1);
     assert!(Callbacks::type_with_cb::<_, u64>(1, is_one));
-
-    let is_even = Items::<std::ops::Range<u64>>::each_cb(|item| item % 2 == 0);
-    assert!(!Items::each_with_cb(0..2, is_even));
 }
