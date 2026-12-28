@@ -36,6 +36,12 @@ impl TestView {
         view
     }
 
+    fn with_type(kind: Option<String>) -> Self {
+        let mut view = Self::new();
+        view.set_type(kind.unwrap_or_else(|| "none".into()));
+        view
+    }
+
     fn set_type(&mut self, kind: String) {
         self.kind = kind;
     }
@@ -436,6 +442,10 @@ impl TestWrapper {
         Self { view, named }
     }
 
+    fn set_view(&mut self, view: BoxedView) {
+        self.view = view;
+    }
+
     fn set_text(&mut self, text: String) {
         self.named.text = text;
     }
@@ -445,19 +455,20 @@ impl TestWrapper {
     }
 }
 
-#[cursive_core::blueprint(with = "no_option", |view| TestWrapper::new(view))]
+#[cursive_core::blueprint(with = "no_option", TestWrapper::new)]
 struct NoOptionWrapper;
 
 #[cursive_core::blueprint(with = "one_value", |view| TestWrapper::new(view))]
 struct OneValueWrapper(#[blueprint(setter = set_text)] String);
 
-#[cursive_core::blueprint(with = "fields", |view| TestWrapper::new(view))]
+#[cursive_core::blueprint(with = "fields", TestWrapper::new)]
 struct FieldsWrapper {
-    text: String,
+    #[blueprint(setter = set_text, config_name = "text")]
+    view: String,
     count: Option<u64>,
 }
 
-#[cursive_core::blueprint(with = "variants", |view| TestWrapper::new(view))]
+#[cursive_core::blueprint(with = "variants", TestWrapper::new)]
 enum VariantsWrapper {
     Empty,
     Text(String),
@@ -466,6 +477,65 @@ enum VariantsWrapper {
 
 #[cursive_core::blueprint(with = "constructor", |child| ResizedView::with_fixed_width(size.x, child))]
 struct Size(cursive_core::Vec2);
+
+#[cursive_core::blueprint(TestWrapper::new(child), name = "Both")]
+struct BothBlueprint {
+    #[blueprint(with = "both")]
+    child: BoxedView,
+    text: Option<String>,
+}
+
+/// The wrapped view can also use a setter.
+#[cursive_core::blueprint(
+    TestWrapper::new(BoxedView::boxed(TestView::new())),
+    name = "BothSetter"
+)]
+struct BothSetterBlueprint {
+    #[blueprint(with = "both_setter")]
+    view: BoxedView,
+}
+
+#[cursive_core::blueprint(TestView::with_type(kind), name = "OptionalArgument")]
+struct OptionalArgumentBlueprint {
+    kind: Option<String>,
+}
+
+#[test]
+fn a_constructor_argument_can_be_optional() {
+    let kind = |config| {
+        build(&Context::new(), "OptionalArgument", config)
+            .unwrap()
+            .kind
+    };
+    assert_eq!(kind(json!({})), "none");
+    assert_eq!(kind(json!({"kind": "a"})), "a");
+}
+
+#[test]
+fn one_struct_can_define_a_view_and_its_wrapper() {
+    let named = |view: BoxedView| {
+        let view = view.get::<TestWrapper>().unwrap();
+        assert!(view.view.is::<TestView>());
+        view.named.text.clone()
+    };
+    let build = |config| Context::new().build(&config).unwrap();
+
+    assert_eq!(
+        named(build(json!({"Both": {"child": "NoField", "text": "a"}}))),
+        "a"
+    );
+    assert_eq!(named(wrap(json!({"both": {"text": "a"}})).unwrap()), "a");
+    assert_eq!(named(wrap(json!("both")).unwrap()), "");
+    named(wrap(json!("both_setter")).unwrap());
+
+    assert_eq!(
+        wrap(json!({"both": {"child": "NoField"}}))
+            .err()
+            .unwrap()
+            .to_string(),
+        "NoField > with[0] > both: unknown key `child` (expected: `text`)",
+    );
+}
 
 fn wrap(wrapper: Config) -> Result<BoxedView, Error> {
     Context::new().build(&json!({"NoField": {"with": [wrapper]}}))

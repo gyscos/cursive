@@ -192,7 +192,7 @@ struct Blueprint {
     title_delimiters: Option<bool>,
 }
 
-#[crate::blueprint(with = "panel", |view| Panel::new(view))]
+#[crate::blueprint(with = "panel", Panel::new)]
 enum Wrapper {
     Title(StyledString),
 

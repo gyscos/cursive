@@ -147,11 +147,7 @@ impl<V: View> ViewWrapper for HideableView<V> {
 
 #[crate::blueprint(HideableView::new(view))]
 struct Blueprint {
+    #[blueprint(with = "hideable")]
     view: crate::views::BoxedView,
-    visible: Option<bool>,
-}
-
-#[crate::blueprint(with = "hideable", |view| HideableView::new(view))]
-struct Wrapper {
     visible: Option<bool>,
 }

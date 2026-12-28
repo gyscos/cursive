@@ -88,15 +88,9 @@ impl<T: View> ViewWrapper for FocusTracker<T> {
 
 #[crate::blueprint(FocusTracker::new(view))]
 struct Blueprint {
+    #[blueprint(with = "focus_tracker")]
     view: crate::views::BoxedView,
 
-    on_focus: Option<_>,
-
-    on_focus_lost: Option<_>,
-}
-
-#[crate::blueprint(with = "focus_tracker", |view| FocusTracker::new(view))]
-struct Wrapper {
     on_focus: Option<_>,
 
     on_focus_lost: Option<_>,

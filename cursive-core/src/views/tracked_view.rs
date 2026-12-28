@@ -41,8 +41,6 @@ impl<T: View> ViewWrapper for TrackedView<T> {
 
 #[crate::blueprint(TrackedView::new(view))]
 struct Blueprint {
+    #[blueprint(with = "tracked")]
     view: crate::views::BoxedView,
 }
-
-#[crate::blueprint(with = "tracked", |view| TrackedView::new(view))]
-struct Wrapper;

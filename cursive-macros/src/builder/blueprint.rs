@@ -1,6 +1,7 @@
 use proc_macro2::{Span, TokenStream};
 use quote::{quote, quote_spanned};
 use syn::ext::IdentExt;
+use syn::spanned::Spanned;
 
 use std::collections::HashSet;
 
@@ -117,6 +118,13 @@ fn parse_enum(
             continue;
         }
 
+        if let Some(name) = field_wrapper(&variant.fields)? {
+            return Err(syn::Error::new(
+                name.span(),
+                "`with` only works on a field of a struct",
+            ));
+        }
+
         if let syn::Fields::Unnamed(fields) = &variant.fields
             && fields.unnamed.len() != 1
         {
@@ -158,6 +166,7 @@ fn parse_enum(
 //      callback = true,
 //      default = Foo::default(),
 //      on_err = "Must be an index",
+//      with = "panel",
 // )]
 struct VariableSpecs {
     no_config: bool,
@@ -167,6 +176,8 @@ struct VariableSpecs {
     config_name: Option<String>,
     default: Option<syn::Expr>,
     on_err: Option<syn::LitStr>,
+    /// Name of the wrapper that gives its view to this field.
+    with: Option<syn::Ident>,
 }
 
 struct Variable {
@@ -182,6 +193,9 @@ struct Variable {
 
     // Message to show when the setter returns an error.
     on_err: Option<syn::LitStr>,
+
+    // In a wrapper, this variable is the wrapped view, and is not loaded.
+    is_wrapped: bool,
 }
 
 struct Loader {
@@ -246,6 +260,7 @@ impl VariableSpecs {
             config_name: None,
             default: None,
             on_err: None,
+            with: None,
         };
         // Look for an explicit #[blueprint]
         for attr in &field.attrs {
@@ -284,9 +299,11 @@ impl VariableSpecs {
                 } else if meta.path.is_ident("on_err") {
                     let value = meta.value()?;
                     result.on_err = Some(value.parse()?);
+                } else if meta.path.is_ident("with") {
+                    result.with = Some(parse_name(meta.value()?)?);
                 } else {
                     return Err(meta.error(
-                        "unknown key: expected `config`, `foreach`, `setter`, `callback`, `default`, `config_name` or `on_err`",
+                        "unknown key: expected `config`, `foreach`, `setter`, `callback`, `default`, `config_name`, `on_err` or `with`",
                     ));
                 }
                 Ok(())
@@ -309,6 +326,15 @@ fn local_ident(name: &str, span: Span) -> syn::Ident {
 impl Variable {
     fn load(&self, root: &TokenStream) -> TokenStream {
         self.loader.load(&self.ident, root)
+    }
+
+    /// Returns the code that sets this variable to the wrapped view.
+    fn receive_view(&self) -> TokenStream {
+        let Self { ident, loader, .. } = self;
+        let ty = &loader.ty;
+        // The compiler reports a wrong type on the type of the field.
+        let view = wrapped_view(ty.span());
+        quote! { let mut #ident: #ty = #view; }
     }
 
     fn consume(&self, base_ident: &syn::Ident, root: &TokenStream) -> TokenStream {
@@ -372,8 +398,11 @@ impl Variable {
         // It is still generated code, so the lints for user code do not apply.
         let span = span.resolved_at(Span::call_site());
         let ident = local_ident(&parameter_name, span);
+        let is_wrapped = specs.with.is_some();
 
-        if let Target::Wrapper { view } = &attributes.target {
+        if let Target::Wrapper { view } = &attributes.target
+            && !is_wrapped
+        {
             if view.unraw() == parameter_name {
                 return Err(syn::Error::new(
                     span,
@@ -403,7 +432,7 @@ impl Variable {
         };
 
         // Some types have special handling
-        if is_option_type(&field.ty).is_some() {
+        if is_option_type(&field.ty).is_some() && !matches!(consumer, Consumer::Noop) {
             consumer = Consumer::Opt(Box::new(consumer));
         }
 
@@ -423,6 +452,7 @@ impl Variable {
             loader,
             ident,
             on_err: specs.on_err,
+            is_wrapped,
         })
     }
 }
@@ -580,7 +610,7 @@ impl Consumer {
 }
 
 // Returns the code that refuses unknown keys in the config.
-fn check_keys(vars: &[Variable], target: &Target, root: &TokenStream) -> TokenStream {
+fn check_keys(vars: &[&Variable], target: &Target, root: &TokenStream) -> TokenStream {
     // Every view can have wrappers.
     let with = match target {
         Target::View => Some("with"),
@@ -629,14 +659,20 @@ fn parse_struct(
         .map(|field| Variable::parse(field, struct_name, attributes))
         .collect::<Result<_, _>>()?;
 
-    let check_keys = check_keys(&vars, target, root);
-    let loaders: Vec<_> = vars.iter().map(|var| var.load(root)).collect();
+    let (wrapped, loaded): (Vec<_>, Vec<_>) = vars
+        .iter()
+        .partition(|var| var.is_wrapped && matches!(target, Target::Wrapper { .. }));
+    let check_keys = check_keys(&loaded, target, root);
+    let loaders: Vec<_> = loaded.iter().map(|var| var.load(root)).collect();
+    let wrapped: Vec<_> = wrapped.iter().map(|var| var.receive_view()).collect();
     let consumers: Vec<_> = vars
         .iter()
         .map(|var| var.consume(&base_ident, root))
         .collect();
     let result = target.build(
         quote! {
+            #(#wrapped)*
+
             let mut #base_ident = #base ;
 
             #(#consumers)*
@@ -731,7 +767,8 @@ fn base_default_name(expr: &syn::Expr) -> Option<syn::Ident> {
 impl syn::parse::Parse for BlueprintAttributes {
     // Parse attributes for a blueprint. Ex:
     // #[blueprint(TextView::new(content), name="Text")]
-    // #[blueprint(with = "panel", |view| Panel::new(view))]
+    // #[blueprint(with = "panel", Panel::new)]
+    // #[blueprint(with = "name", |view| NamedView::new(name, view))]
     fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
         let wrapper_name = if input.peek(syn::Ident) && input.peek2(syn::Token![=]) {
             let path: syn::Path = input.parse()?;
@@ -800,7 +837,7 @@ impl syn::parse::Parse for BlueprintAttributes {
     }
 }
 
-/// Parses a closure such as `|view| Panel::new(view)`.
+/// Parses the function of a wrapper: `Panel::new`, or a closure such as `|view| Panel::new(view)`.
 fn parse_wrapper(input: syn::parse::ParseStream<'_>) -> syn::Result<(syn::Expr, Target)> {
     let expr: syn::Expr = input.parse()?;
     if let syn::Expr::Closure(closure) = &expr
@@ -810,10 +847,38 @@ fn parse_wrapper(input: syn::parse::ParseStream<'_>) -> syn::Result<(syn::Expr, 
         let view = view.ident.clone();
         return Ok(((*closure.body).clone(), Target::Wrapper { view }));
     }
+    if let syn::Expr::Path(function) = &expr {
+        let view = wrapped_view(Span::call_site());
+        let base = syn::parse_quote! { #function(#view) };
+        return Ok((base, Target::Wrapper { view }));
+    }
     Err(syn::Error::new_spanned(
         expr,
-        "expected a closure that wraps a view, such as `|view| Panel::new(view)`",
+        "expected a function that wraps a view, such as `Panel::new` or `|view| Panel::new(view)`",
     ))
+}
+
+/// Returns the name of the wrapped view when the user does not give one.
+///
+/// It must not be the name of a field.
+fn wrapped_view(span: Span) -> syn::Ident {
+    syn::Ident::new("_wrapped_view", span.resolved_at(Span::call_site()))
+}
+
+/// Returns the name in the `with = "name"` of a field, if any.
+fn field_wrapper(fields: &syn::Fields) -> syn::Result<Option<syn::Ident>> {
+    let mut wrapper = None;
+    for field in fields {
+        if let Some(name) = VariableSpecs::parse(field)?.with
+            && let Some(previous) = wrapper.replace(name)
+        {
+            return Err(syn::Error::new(
+                previous.span(),
+                "only one field can be the wrapped view",
+            ));
+        }
+    }
+    Ok(wrapper)
 }
 
 fn parse_name(input: syn::parse::ParseStream<'_>) -> syn::Result<syn::Ident> {
@@ -870,7 +935,7 @@ fn expand(attrs: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
     // * A list of setter variables
     // * A way to check each setter variable and each parameter.
 
-    let builder = match &input {
+    match &input {
         syn::Item::Enum(item) => {
             check_not_generic(&item.generics)?;
 
@@ -890,31 +955,59 @@ fn expand(attrs: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
             //     // Plan B: try enums one by one until one works
             //     unimplemented!();
             // }
-            parse_enum(item, &attributes, &root)?
+            let builder = parse_enum(item, &attributes, &root)?;
+            Ok(register(&attributes, builder, &root))
         }
         syn::Item::Struct(item) => {
             check_not_generic(&item.generics)?;
 
-            parse_struct(&item.fields, &item.ident, &attributes, &root)?
-        }
-        _ => {
-            return Err(syn::Error::new_spanned(
-                input,
-                "expected a struct or an enum",
-            ));
-        }
-    };
+            let wrapper_name = field_wrapper(&item.fields)?;
+            let builder = parse_struct(&item.fields, &item.ident, &attributes, &root)?;
+            let blueprint = register(&attributes, builder, &root);
+            let Some(name) = wrapper_name else {
+                return Ok(blueprint);
+            };
 
+            if let Target::Wrapper { .. } = attributes.target {
+                return Err(syn::Error::new(
+                    name.span(),
+                    "this blueprint is already a wrapper",
+                ));
+            }
+            let wrapper = BlueprintAttributes {
+                name,
+                target: Target::Wrapper {
+                    view: wrapped_view(Span::call_site()),
+                },
+                ..attributes
+            };
+            let builder = parse_struct(&item.fields, &item.ident, &wrapper, &root)?;
+            let wrapper = register(&wrapper, builder, &root);
+            Ok(quote! { #blueprint #wrapper })
+        }
+        _ => Err(syn::Error::new_spanned(
+            input,
+            "expected a struct or an enum",
+        )),
+    }
+}
+
+/// Returns the code that registers a blueprint.
+fn register(
+    attributes: &BlueprintAttributes,
+    builder: TokenStream,
+    root: &TokenStream,
+) -> TokenStream {
     let name = &attributes.name;
     let with = match attributes.target {
         Target::View => None,
         Target::Wrapper { .. } => Some(quote! { with }),
     };
-    Ok(quote! {
+    quote! {
         #root::manual_blueprint!(#with #name, |config, context| {
             Ok({ #builder })
         });
-    })
+    }
 }
 
 #[cfg(test)]
@@ -981,8 +1074,8 @@ mod tests {
             ("make()", "make()", "cannot find a name"),
             ("name = \"X\", V::new()", "name", "expected `with`"),
             ("with = \"my view\", |view| V::new(view)", "\"my view\"", "must be an identifier"),
-            ("with = \"v\", V::new(view)", "V::new(view)", "expected a closure"),
-            ("with = \"v\", |a, b| V::new(a)", "|a, b| V::new(a)", "expected a closure"),
+            ("with = \"v\", V::new(view)", "V::new(view)", "expected a function"),
+            ("with = \"v\", |a, b| V::new(a)", "|a, b| V::new(a)", "expected a function"),
             ("with = \"v\", |view| V::new(view), name = \"X\"", "name", "`with` already"),
         ] {
             error(attributes, "struct B { a: u64 }").check(code, message);
@@ -1006,6 +1099,30 @@ mod tests {
                 "struct B { #[blueprint(on_err = \"no\")] a: u64 }",
                 "\"no\"",
                 "needs a setter",
+            ),
+            (
+                "V::new(a)",
+                "struct B { #[blueprint(with = \"a b\")] a: u64 }",
+                "\"a b\"",
+                "must be an identifier",
+            ),
+            (
+                "V::new(a, b)",
+                "struct B { #[blueprint(with = \"v\")] a: u64, #[blueprint(with = \"w\")] b: u64 }",
+                "\"v\"",
+                "only one field",
+            ),
+            (
+                "V::new(a)",
+                "enum B { A { #[blueprint(with = \"v\")] a: u64 } }",
+                "\"v\"",
+                "a field of a struct",
+            ),
+            (
+                "with = \"v\", |view| V::new(view)",
+                "struct B { #[blueprint(with = \"w\")] a: u64 }",
+                "\"w\"",
+                "already a wrapper",
             ),
         ] {
             error(attributes, item).check(code, message);

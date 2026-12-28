@@ -361,13 +361,13 @@ struct Blueprint {
     height: Option<SizeConstraint>,
 }
 
-#[crate::blueprint(with = "full_screen", |view| ResizedView::with_full_screen(view))]
+#[crate::blueprint(with = "full_screen", ResizedView::with_full_screen)]
 struct Wrapper;
 
-#[crate::blueprint(with = "full_width", |view| ResizedView::with_full_width(view))]
+#[crate::blueprint(with = "full_width", ResizedView::with_full_width)]
 struct Wrapper;
 
-#[crate::blueprint(with = "full_height", |view| ResizedView::with_full_height(view))]
+#[crate::blueprint(with = "full_height", ResizedView::with_full_height)]
 struct Wrapper;
 
 #[crate::blueprint(with = "fixed_size", |view| ResizedView::with_fixed_size(size, view))]

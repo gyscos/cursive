@@ -123,8 +123,6 @@ impl<T: View> ViewWrapper for ShadowView<T> {
 
 #[crate::blueprint(ShadowView::new(view))]
 struct Blueprint {
+    #[blueprint(with = "shadow")]
     view: crate::views::BoxedView,
 }
-
-#[crate::blueprint(with = "shadow", |view| ShadowView::new(view))]
-struct Wrapper;
