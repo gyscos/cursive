@@ -125,35 +125,38 @@ fn param_name(param: &syn::GenericParam) -> String {
     }
 }
 
-/// Returns all names in this code. Lifetimes start with `'`.
+/// Returns the names in this code that can be generic parameters. Lifetimes start with `'`.
 ///
-/// This does not include the `Item` of `Iterator<Item = T>`, which is not the name of a type.
+/// This does not include the `Item` of `Iterator<Item = T>`, and the `Error` of `dyn fmt::Error`.
 fn names(code: impl ToTokens) -> HashSet<String> {
     fn is_punct(token: Option<&TokenTree>, expected: char) -> bool {
         matches!(token, Some(TokenTree::Punct(punct)) if punct.as_char() == expected)
     }
 
-    fn visit(tokens: TokenStream, names: &mut HashSet<String>) {
+    fn visit(tokens: TokenStream, mut in_dyn: bool, names: &mut HashSet<String>) {
         let mut tokens = tokens.into_iter().peekable();
-        let mut prefix = "";
+        let mut previous = None;
         while let Some(token) = tokens.next() {
             match &token {
-                TokenTree::Group(group) => visit(group.stream(), names),
-                TokenTree::Ident(ident) if !is_punct(tokens.peek(), '=') => {
-                    names.insert(format!("{prefix}{ident}"));
+                TokenTree::Group(group) => visit(group.stream(), in_dyn, names),
+                TokenTree::Punct(punct) if punct.as_char() == ',' => in_dyn = false,
+                TokenTree::Ident(ident) if ident == "dyn" => in_dyn = true,
+                TokenTree::Ident(ident) => {
+                    let is_in_path = in_dyn && is_punct(previous.as_ref(), ':');
+                    if !is_in_path && !is_punct(tokens.peek(), '=') {
+                        let is_lifetime = is_punct(previous.as_ref(), '\'');
+                        let prefix = if is_lifetime { "'" } else { "" };
+                        names.insert(format!("{prefix}{ident}"));
+                    }
                 }
                 _ => (),
             }
-            prefix = if is_punct(Some(&token), '\'') {
-                "'"
-            } else {
-                ""
-            };
+            previous = Some(token);
         }
     }
 
     let mut result = HashSet::new();
-    visit(code.into_token_stream(), &mut result);
+    visit(code.into_token_stream(), false, &mut result);
     result
 }
 
@@ -392,9 +395,8 @@ This is mostly useful when using this view in a template."#
                 let first = path.path.segments.first();
                 first.map(|segment| &segment.ident) != callback.type_name
             }
-            predicate => type_name
-                .as_ref()
-                .is_none_or(|name| !names(predicate).contains(name)),
+            // The arguments of the function usually imply these ones, such as `'a: 'b`.
+            _ => false,
         });
 
     // TODO: omit the Function's trait bound when we forward it

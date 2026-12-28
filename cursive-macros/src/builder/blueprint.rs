@@ -166,27 +166,34 @@ struct Loader {
 impl Loader {
     fn load(&self, ident: &syn::Ident, root: &TokenStream) -> TokenStream {
         let ty = &self.ty;
-        let mut resolve_type = quote! { #ty };
-        let mut suffix = quote! {};
+        let no_config = quote! { #root::builder::NoConfig };
+
+        // An optional value can be missing, also without config.
+        let (resolve_type, unwrap) = match (self.no_config, is_option_type(ty)) {
+            (false, _) => (quote! { #ty }, None),
+            (true, None) => (quote! { #no_config<#ty> }, Some(quote! { .into_inner() })),
+            (true, Some(ty)) => (
+                quote! { Option<#no_config<#ty>> },
+                Some(quote! { .map(#no_config::into_inner) }),
+            ),
+        };
+
+        let (resolve_type, suffix) = match &self.default {
+            None => (resolve_type, quote! { #unwrap }),
+            Some(default) => {
+                let unwrap = unwrap.map(|unwrap| quote! { .map(|loaded| loaded #unwrap) });
+                (
+                    quote! { Option<#resolve_type> },
+                    quote! { #unwrap.unwrap_or_else(|| #default) },
+                )
+            }
+        };
 
         let config = if let Some(ref config_name) = self.config_name {
             quote! { &config[#config_name] }
         } else {
             quote! { &config }
         };
-
-        if self.no_config {
-            resolve_type = quote! { #root::builder::NoConfig<#ty> };
-            suffix = quote! { .into_inner() };
-        }
-
-        if let Some(ref default) = self.default {
-            resolve_type = quote! { Option<#resolve_type> };
-            let unwrap = self
-                .no_config
-                .then(|| quote! { .map(#root::builder::NoConfig::into_inner) });
-            suffix = quote! { #unwrap.unwrap_or_else(|| #default) };
-        }
 
         // Some constructor require &mut access to the fields
         quote! {

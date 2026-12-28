@@ -109,6 +109,15 @@ impl Callbacks {
         callback(&mut (0..items.take(maxItems).count() as u64));
     }
 
+    // The callback does not use the generic `Error`.
+    #[cursive_core::callback_helpers]
+    fn on_error<Error, F>(_source: Error, callback: F)
+    where
+        F: Fn(&dyn std::error::Error) + 'static,
+    {
+        callback(&std::fmt::Error);
+    }
+
     #[cursive_core::callback_helpers]
     fn with_impl<T>(item: T, callback: impl Fn(&T) -> bool + 'static) -> bool
     where
@@ -168,6 +177,18 @@ struct DefaultBlueprint {
     token: Token,
 }
 
+#[cursive_core::blueprint(TestView::new(), name = "Optional")]
+struct OptionalBlueprint {
+    #[blueprint(config = false)]
+    token: Option<Token>,
+}
+
+#[cursive_core::blueprint(TestView::new(), name = "OptionalDefault")]
+struct OptionalDefaultBlueprint {
+    #[blueprint(config = false, default = Some(Token(7)))]
+    token: Option<Token>,
+}
+
 #[allow(non_upper_case_globals)]
 const value: u64 = 9;
 
@@ -223,6 +244,23 @@ fn unusual_fields_work() {
 }
 
 #[test]
+fn an_optional_field_without_config_can_be_missing() {
+    let mut context = Context::new();
+    context.store("token", Token(3));
+    let view = |name, config| build(&context, name, config).unwrap();
+    assert_eq!(view("Optional", json!({})).token, None);
+    assert_eq!(
+        view("Optional", json!({"token": "$token"})).token,
+        Some(Token(3))
+    );
+    assert_eq!(view("OptionalDefault", json!({})).token, Some(Token(7)));
+    assert_eq!(
+        view("OptionalDefault", json!({"token": "$token"})).token,
+        Some(Token(3))
+    );
+}
+
+#[test]
 fn an_enum_uses_the_first_variant_that_matches() {
     let context = Context::new();
     let view = |config| build(&context, "Variants", config);
@@ -239,6 +277,9 @@ fn callback_helpers_keep_the_bounds_of_the_callback() {
 
     let sum = Callbacks::with_array_cb(|items: &[u64; 2]| items.iter().sum());
     assert_eq!(Callbacks::with_array_with_cb(&[1, 2], sum), 3);
+
+    let on_error = Callbacks::on_error_cb(|error| assert!(!error.to_string().is_empty()));
+    Callbacks::on_error_with_cb((), on_error);
 
     let is_first = Callbacks::with_impl_cb(|item: &u64| *item == 1);
     assert!(Callbacks::with_impl_with_cb(1, is_first));
