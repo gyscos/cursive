@@ -119,6 +119,7 @@ impl Callbacks {
     }
 
     #[cursive_core::callback_helpers]
+    #[allow(clippy::toplevel_ref_arg)]
     fn with_ref(ref text: String, callback: impl Fn(&str) -> usize + 'static) -> usize {
         callback(text)
     }
