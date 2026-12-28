@@ -28,6 +28,9 @@
   the field for the wrapped view, or `#[blueprint(with = "name", Wrapper::new)]` for only a wrapper.
 - An optional field of a blueprint can be an argument of the constructor, for all types.
 - `#[blueprint(on_err = "message")]` on a field allows a setter that returns a `Result`.
+- Breaking change: the arguments of a template use the variables of the config that uses the template.
+  A config in an argument, such as `{$concat: [$title]}`, used the other arguments of the template. If
+  it used its own name, it was an infinite loop. A config from `Context::store_config` also cannot use the arguments of a template.
 - The wrappers `circular_focus` and `scroll` accept a variable, such as the parameter of a template.
   The key `tab` of `circular_focus` is optional.
 - `#[blueprint]` works on enums outside of `cursive_core`, and on fields with names such as `r#type`.
