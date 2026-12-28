@@ -41,7 +41,7 @@
 - Fix `ProgressBar` to inherit the background color instead of hard-coding it.
 - Fix a panic when parsing some non-ASCII strings as a color, for example in a theme.
 - Replace the generic `From<S>` impl for `BorderStyle` with `FromStr`.
-- Bump MSRV requirements: bump resolver and rust edition to 2024.
+- Bump MSRV requirements: `cursive` and `cursive_core` need Rust 1.95, and `cursive-macros` needs Rust 1.88.
 - Fix keys moving the focus twice when `View::take_focus` returns `Ok(EventResult::Ignored)`. When
   such a view takes the focus from a key that `CircularFocus` wraps, such as Tab in a layer, that
   key no longer reaches the parent view or the global callbacks.
