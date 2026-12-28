@@ -766,7 +766,7 @@ fn wrappers_build_the_same_views_as_the_code() {
             .is::<LastSizeView<BoxedView>>()
     );
     let named = wrap(json!({"name": "a"})).unwrap();
-    assert_eq!(&*named.get::<NamedView<BoxedView>>().unwrap().name(), "a");
+    assert_eq!(named.get::<NamedView<BoxedView>>().unwrap().name(), "a");
 }
 
 #[test]
