@@ -1,4 +1,4 @@
-use proc_macro2::{Span, TokenStream};
+use proc_macro2::{Delimiter, Span, TokenStream, TokenTree};
 use quote::{quote, quote_spanned};
 use syn::ext::IdentExt;
 use syn::spanned::Spanned;
@@ -68,7 +68,7 @@ enum Target {
     /// A function that wraps a view, for the `with` list of a config.
     Wrapper {
         /// The name of the wrapped view in the base expression.
-        view: syn::Ident,
+        view: syn::PatIdent,
     },
 }
 
@@ -122,16 +122,6 @@ fn parse_enum(
             return Err(syn::Error::new(
                 name.span(),
                 "`with` only works on a field of a struct",
-            ));
-        }
-
-        if let syn::Fields::Unnamed(fields) = &variant.fields
-            && fields.unnamed.len() != 1
-        {
-            // TODO: load them from an array?
-            return Err(syn::Error::new_spanned(
-                fields,
-                "expected exactly one unnamed field: use named fields instead",
             ));
         }
 
@@ -403,16 +393,16 @@ impl Variable {
         if let Target::Wrapper { view } = &attributes.target
             && !is_wrapped
         {
-            if view.unraw() == parameter_name {
+            if view.ident.unraw() == parameter_name {
                 return Err(syn::Error::new(
                     span,
-                    format!("`{view}` is already the wrapped view: use another name"),
+                    format!("`{}` is already the wrapped view: use another name", view.ident),
                 ));
             }
             if let Some(on_err) = &specs.on_err {
                 return Err(syn::Error::new_spanned(
                     on_err,
-                    "a wrapper cannot fail: check the value when it is loaded",
+                    "a blueprint that defines a wrapper cannot use `on_err`: check the value when it is loaded",
                 ));
             }
         }
@@ -638,6 +628,12 @@ fn parse_struct(
 
     let fields = match fields {
         syn::Fields::Named(fields) => &fields.named,
+        syn::Fields::Unnamed(fields) if fields.unnamed.len() > 1 => {
+            return Err(syn::Error::new_spanned(
+                fields,
+                "expected exactly one unnamed field: use named fields instead",
+            ));
+        }
         syn::Fields::Unnamed(fields) => &fields.unnamed,
         syn::Fields::Unit => {
             let check_keys = check_keys(&[], target, root);
@@ -707,43 +703,64 @@ struct BlueprintAttributes {
     target: Target,
 }
 
-fn find_parameters(expr: &syn::Expr, parameters: &mut HashSet<String>) {
-    match expr {
-        // Handle the main `View::new(...)` expression.
-        syn::Expr::Call(syn::ExprCall { args, .. }) => {
-            for arg in args {
-                find_parameters(arg, parameters);
+/// Adds the names of the variables that this code uses.
+///
+/// This skips the names of functions, methods, macros, modules and members. The result can also have
+/// keywords and types, which do not matter: they are not the name of a field.
+fn find_variables(code: TokenStream, variables: &mut HashSet<String>) {
+    let tokens: Vec<_> = code.into_iter().collect();
+    let is_punct = |index: Option<usize>, expected: char| {
+        let token = index.and_then(|index| tokens.get(index));
+        matches!(token, Some(TokenTree::Punct(punct)) if punct.as_char() == expected)
+    };
+    let is_group = |index: usize| matches!(tokens.get(index), Some(TokenTree::Group(_)));
+
+    for (i, token) in tokens.iter().enumerate() {
+        let (before, second_before) = (i.checked_sub(1), i.checked_sub(2));
+        match token {
+            TokenTree::Group(group) => {
+                let is_macro = is_punct(before, '!')
+                    && second_before
+                        .is_some_and(|index| matches!(tokens[index], TokenTree::Ident(_)));
+                if is_macro {
+                    find_format_arguments(group.stream(), variables);
+                }
+                find_variables(group.stream(), variables);
             }
-        }
-        // Handle individual variables given as parameters.
-        syn::Expr::Path(syn::ExprPath { path, .. }) => {
-            if path.segments.len() == 1 {
-                parameters.insert(path.segments[0].ident.unraw().to_string());
+            TokenTree::Ident(ident) => {
+                // `value.name`, but not `start..name`
+                let is_member = is_punct(before, '.') && !is_punct(second_before, '.');
+                let is_in_path = is_punct(before, ':') && is_punct(second_before, ':');
+                // `name::function`, or `name: value`
+                let is_prefix = is_punct(Some(i + 1), ':');
+                let is_macro = is_punct(Some(i + 1), '!') && is_group(i + 2);
+                let is_function = matches!(
+                    tokens.get(i + 1),
+                    Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Parenthesis
+                );
+                if !(is_member || is_in_path || is_prefix || is_macro || is_function) {
+                    variables.insert(ident.unraw().to_string());
+                }
             }
+            _ => (),
         }
-        // Handle method calls like `var1.to_lowercase()`
-        syn::Expr::MethodCall(syn::ExprMethodCall { receiver, args, .. }) => {
-            find_parameters(receiver, parameters);
-            for arg in args {
-                find_parameters(arg, parameters);
-            }
+    }
+}
+
+/// Adds the variables inside of the strings of a macro, such as `name` in `"{name:?}"`.
+fn find_format_arguments(arguments: TokenStream, variables: &mut HashSet<String>) {
+    for token in arguments {
+        let TokenTree::Literal(literal) = token else {
+            continue;
+        };
+        let Ok(text) = syn::parse2::<syn::LitStr>(TokenTree::from(literal).into()) else {
+            continue;
+        };
+        let text = text.value().replace("{{", "");
+        for argument in text.split('{').skip(1) {
+            let end = argument.find([':', '}']).unwrap_or(argument.len());
+            variables.insert(argument[..end].trim().to_string());
         }
-        // Handle `[var1, var2]`
-        syn::Expr::Array(syn::ExprArray { elems, .. }) => {
-            for elem in elems {
-                find_parameters(elem, parameters);
-            }
-        }
-        syn::Expr::Reference(syn::ExprReference { expr, .. }) => find_parameters(expr, parameters),
-        // Handle `var1..var2`
-        syn::Expr::Range(syn::ExprRange { start, end, .. }) => {
-            for bound in [start, end].into_iter().flatten() {
-                find_parameters(bound, parameters);
-            }
-        }
-        // Handle `var1.field`
-        syn::Expr::Field(syn::ExprField { base, .. }) => find_parameters(base, parameters),
-        _ => (),
     }
 }
 
@@ -780,6 +797,12 @@ impl syn::parse::Parse for BlueprintAttributes {
             }
             let _equal: syn::Token![=] = input.parse()?;
             let name = parse_name(input)?;
+            if input.is_empty() {
+                return Err(syn::Error::new(
+                    name.span(),
+                    "expected a function after the name, such as `with = \"panel\", Panel::new`",
+                ));
+            }
             let _comma: syn::Token![,] = input.parse()?;
             Some(name)
         } else {
@@ -792,7 +815,7 @@ impl syn::parse::Parse for BlueprintAttributes {
         };
 
         let mut base_parameters = HashSet::new();
-        find_parameters(&base, &mut base_parameters);
+        find_variables(quote! { #base }, &mut base_parameters);
 
         // Compute name and parameters from the expression.
         let mut name = base_default_name(&base);
@@ -803,6 +826,12 @@ impl syn::parse::Parse for BlueprintAttributes {
         while input.peek(syn::Token![,]) {
             let _comma: syn::Token![,] = input.parse()?;
             let path: syn::Path = input.parse()?;
+            if path.is_ident("with") {
+                return Err(syn::Error::new_spanned(
+                    path,
+                    "`with` must be on the field for the wrapped view, or be the first argument",
+                ));
+            }
             if !path.is_ident("name") {
                 return Err(syn::Error::new_spanned(
                     path,
@@ -844,7 +873,7 @@ fn parse_wrapper(input: syn::parse::ParseStream<'_>) -> syn::Result<(syn::Expr, 
         && closure.inputs.len() == 1
         && let syn::Pat::Ident(view) = &closure.inputs[0]
     {
-        let view = view.ident.clone();
+        let view = view.clone();
         return Ok(((*closure.body).clone(), Target::Wrapper { view }));
     }
     if let syn::Expr::Path(function) = &expr {
@@ -854,15 +883,21 @@ fn parse_wrapper(input: syn::parse::ParseStream<'_>) -> syn::Result<(syn::Expr, 
     }
     Err(syn::Error::new_spanned(
         expr,
-        "expected a function that wraps a view, such as `Panel::new` or `|view| Panel::new(view)`",
+        "expected a function that wraps a view, such as `Panel::new` or `|view| Panel::new(view)`, without types",
     ))
 }
 
 /// Returns the name of the wrapped view when the user does not give one.
 ///
 /// It must not be the name of a field.
-fn wrapped_view(span: Span) -> syn::Ident {
-    syn::Ident::new("_wrapped_view", span.resolved_at(Span::call_site()))
+fn wrapped_view(span: Span) -> syn::PatIdent {
+    syn::PatIdent {
+        attrs: Vec::new(),
+        by_ref: None,
+        mutability: None,
+        ident: syn::Ident::new("_wrapped_view", span.resolved_at(Span::call_site())),
+        subpat: None,
+    }
 }
 
 /// Returns the name in the `with = "name"` of a field, if any.
@@ -974,11 +1009,10 @@ fn expand(attrs: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
                     "this blueprint is already a wrapper",
                 ));
             }
+            let view = wrapped_view(Span::call_site());
             let wrapper = BlueprintAttributes {
                 name,
-                target: Target::Wrapper {
-                    view: wrapped_view(Span::call_site()),
-                },
+                target: Target::Wrapper { view },
                 ..attributes
             };
             let builder = parse_struct(&item.fields, &item.ident, &wrapper, &root)?;
@@ -1012,9 +1046,10 @@ fn register(
 
 #[cfg(test)]
 mod tests {
-    use super::expand;
+    use super::{expand, find_variables};
     use crate::builder::testing::{Diagnostic, diagnostic, tokens};
     use proc_macro2::{Span, TokenStream, TokenTree};
+    use std::collections::HashSet;
 
     fn error(attrs: &str, item: &str) -> Diagnostic {
         diagnostic(expand(tokens(attrs), tokens(item)))
@@ -1050,6 +1085,24 @@ mod tests {
     }
 
     #[test]
+    fn finds_the_variables_of_an_expression() {
+        for (code, expected) in [
+            ("V::new(a, &b, [c], d.e, f.g(h))", "a b c d f h"),
+            ("V::new(1..a).with(..b).c(d + e)", "a b d e"),
+            ("{ let a = b as u8; V { c: d, e }.f(!g) }", "V a as b d e g let u8"),
+            ("V::new((a, b[c]), if d { e } else { f })", "a b c d e else f if"),
+            ("V::new(format!(\"{a} {b:?} {{c}} {}\", d), \"{e}\")", " a b d"),
+            ("make(a::B, c::d(r#type), e != f)", "e f type"),
+        ] {
+            let mut variables = HashSet::new();
+            find_variables(tokens(code), &mut variables);
+            let mut variables: Vec<_> = variables.into_iter().collect();
+            variables.sort();
+            assert_eq!(variables.join(" "), expected, "{code}");
+        }
+    }
+
+    #[test]
     fn errors_point_at_the_mistake() {
         for (attribute, code, message) in [
             ("seter = add", "seter", "unknown key"),
@@ -1075,6 +1128,8 @@ mod tests {
             ("name = \"X\", V::new()", "name", "expected `with`"),
             ("with = \"my view\", |view| V::new(view)", "\"my view\"", "must be an identifier"),
             ("with = \"v\", V::new(view)", "V::new(view)", "expected a function"),
+            ("with = \"v\"", "\"v\"", "expected a function"),
+            ("V::new(view), with = \"v\"", "with", "must be on the field"),
             ("with = \"v\", |a, b| V::new(a)", "|a, b| V::new(a)", "expected a function"),
             ("with = \"v\", |view| V::new(view), name = \"X\"", "name", "`with` already"),
         ] {
@@ -1092,7 +1147,7 @@ mod tests {
                 "with = \"v\", |view| V::new(view)",
                 "struct B { #[blueprint(on_err = \"no\")] a: u64 }",
                 "\"no\"",
-                "cannot fail",
+                "cannot use `on_err`",
             ),
             (
                 "V::new(a)",
@@ -1129,6 +1184,7 @@ mod tests {
         }
 
         for (item, code, message) in [
+            ("struct B(u64, u64);", "(u64, u64)", "exactly one unnamed field"),
             ("struct B<T> { a: T }", "<T>", "cannot be generic"),
             ("enum B<T> { A(T) }", "<T>", "cannot be generic"),
             (

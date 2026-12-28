@@ -333,22 +333,17 @@ impl crate::builder::Resolvable for RowConfig {
 }
 
 #[cfg(feature = "builder")]
-struct ScaleConfig(Vec<ColorType>);
+struct EmptyScale;
 
 #[cfg(feature = "builder")]
-impl crate::builder::Resolvable for ScaleConfig {
-    fn from_config(
-        config: &crate::builder::Config,
-        context: &crate::builder::Context,
-    ) -> Result<Self, crate::builder::Error> {
-        let stops: Vec<ColorType> = context.resolve(config)?;
+impl Heatmap {
+    /// Like `set_scale`, but returns an error if there is no color.
+    fn set_scale_config(&mut self, stops: Vec<ColorType>) -> Result<(), EmptyScale> {
         if stops.is_empty() {
-            return Err(crate::builder::Error::invalid_config(
-                "A scale needs at least one color",
-                config,
-            ));
+            return Err(EmptyScale);
         }
-        Ok(Self(stops))
+        self.set_scale(stops);
+        Ok(())
     }
 }
 
@@ -379,8 +374,11 @@ struct Blueprint {
 
     range: Option<ValueRange>,
 
-    #[blueprint(setter = set_scale(scale.0))]
-    scale: Option<ScaleConfig>,
+    #[blueprint(
+        setter = set_scale_config,
+        on_err = "A scale needs at least one color",
+    )]
+    scale: Option<Vec<ColorType>>,
 
     #[blueprint(setter = set_legend(Some((legend.low, legend.high))))]
     legend: Option<LegendConfig>,

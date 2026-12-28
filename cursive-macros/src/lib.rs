@@ -140,6 +140,8 @@ pub fn callback_helpers(_attrs: TokenStream, item: TokenStream) -> TokenStream {
 /// #[blueprint(on_err = "Must be smaller than the number of tabs")]
 /// active: Option<usize>,
 /// ```
+///
+/// A blueprint that defines a wrapper cannot use `on_err`.
 #[proc_macro_attribute]
 pub fn blueprint(attrs: TokenStream, item: TokenStream) -> TokenStream {
     builder::blueprint(attrs.into(), item.into()).into()

@@ -4,8 +4,12 @@
 #![deny(unused, nonstandard_style)]
 
 use cursive_core::{
-    Printer, View,
+    Printer, Vec2, View,
+    buffer::PrintBuffer,
     builder::{Config, Context, Error},
+    direction::Direction,
+    event::{Event, Key},
+    style::{Color, ColorType},
     views::{BoxedView, ResizedView},
 };
 use serde_json::json;
@@ -442,6 +446,12 @@ impl TestWrapper {
         Self { view, named }
     }
 
+    fn with_text(view: BoxedView, text: String) -> Self {
+        let mut wrapper = Self::new(view);
+        wrapper.set_text(text);
+        wrapper
+    }
+
     fn set_view(&mut self, view: BoxedView) {
         self.view = view;
     }
@@ -537,6 +547,21 @@ fn one_struct_can_define_a_view_and_its_wrapper() {
     );
 }
 
+#[cursive_core::blueprint(with = "formatted", |mut view| {
+    view.layout(Vec2::new(1, 1));
+    TestWrapper::with_text(view, format!("{prefix}-{}", suffix))
+})]
+struct FormattedWrapper {
+    prefix: String,
+    suffix: String,
+}
+
+#[test]
+fn a_closure_can_use_fields_in_any_expression() {
+    let view = wrap(json!({"formatted": {"prefix": "a", "suffix": "b"}})).unwrap();
+    assert_eq!(view.get::<TestWrapper>().unwrap().named.text, "a-b");
+}
+
 fn wrap(wrapper: Config) -> Result<BoxedView, Error> {
     Context::new().build(&json!({"NoField": {"with": [wrapper]}}))
 }
@@ -591,4 +616,94 @@ fn a_wrapper_can_use_the_config_of_a_template() {
     ] {
         Context::new().build_template(&config, &template).unwrap();
     }
+}
+
+/// Returns which keys the view uses, after it tries to take the focus.
+fn uses(view: &mut BoxedView, keys: [Key; 3]) -> [bool; 3] {
+    view.layout(Vec2::new(5, 5));
+    // A view that cannot scroll refuses the focus.
+    let _ = view.take_focus(Direction::none());
+    keys.map(|key| view.on_event(Event::Key(key)).is_consumed())
+}
+
+#[test]
+fn circular_focus_wraps_the_given_keys() {
+    for (config, [tab, up_down, left_right]) in [
+        (json!(null), [false, false, false]),
+        (json!("tab"), [true, false, false]),
+        (json!("up_down"), [false, true, false]),
+        (json!("left_right"), [false, false, true]),
+        (json!("arrows"), [false, true, true]),
+        (json!(["tab", "left_right"]), [true, false, true]),
+        (json!({"arrows": true}), [false, true, true]),
+        (json!({"up_down": true}), [false, true, false]),
+        (
+            json!({"tab": true, "arrows": false, "up_down": true}),
+            [true, false, false],
+        ),
+    ] {
+        let config = json!({"Checkbox": {"with": [{"circular_focus": config}]}});
+        let mut view = Context::new().build(&config).unwrap();
+        assert_eq!(
+            uses(&mut view, [Key::Tab, Key::Down, Key::Right]),
+            [tab, up_down, left_right],
+            "{config}"
+        );
+    }
+}
+
+#[test]
+fn scroll_uses_the_given_axes() {
+    for (config, [x, y]) in [
+        (json!(null), [false, true]),
+        (json!(false), [false, false]),
+        (json!("x"), [true, false]),
+        (json!("y"), [false, true]),
+        (json!(["x", "y"]), [true, true]),
+        (json!([true, false]), [true, false]),
+        (json!({"x": true}), [true, false]),
+    ] {
+        let config = json!({"DummyView": {"with": [{"fixed_size": [20, 20]}, {"scroll": config}]}});
+        let mut view = Context::new().build(&config).unwrap();
+        assert_eq!(
+            uses(&mut view, [Key::Right, Key::Down, Key::Tab]),
+            [x, y, false],
+            "{config}"
+        );
+    }
+}
+
+#[test]
+fn panel_accepts_a_title() {
+    for (config, title) in [
+        (json!(null), None),
+        (json!("abc"), Some("abc")),
+        (json!({"title": "abc"}), Some("abc")),
+    ] {
+        let config = json!({"DummyView": {"with": [{"panel": config}]}});
+        let mut view = Context::new().build(&config).unwrap();
+        let size = Vec2::new(12, 3);
+        let mut buffer = PrintBuffer::new();
+        buffer.resize(size);
+        let buffer = std::cell::RefCell::new(buffer);
+        view.layout(size);
+        let theme = cursive_core::theme::load_default();
+        view.draw(&Printer::new(size, &theme, &buffer));
+
+        let buffer = buffer.borrow();
+        let bar: String = (0..size.x)
+            .filter_map(|x| buffer.cell_text(Vec2::new(x, 0)))
+            .collect();
+        let bar = bar.trim_matches(|c: char| !c.is_alphanumeric());
+        assert_eq!(bar, title.unwrap_or_default(), "{config}");
+    }
+}
+
+#[test]
+fn a_heatmap_scale_is_read_once() {
+    let mut context = Context::new();
+    context.store_once("colors", vec![ColorType::Color(Color::Rgb(1, 2, 3))]);
+    context
+        .build(&json!({"Heatmap": {"scale": "$colors"}}))
+        .unwrap();
 }

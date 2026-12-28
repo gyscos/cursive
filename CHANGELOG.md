@@ -8,7 +8,7 @@
   value. Also `length` in the slider blueprint.
 - Add `SliderView::with_range` for values in a range such as `3..11`, with `set_range` and
   `get_range`, and `min_value` in the slider blueprint.
-- Blueprint constructors can use range expressions, such as `min_value..max_value`.
+- Blueprint constructors can use fields in all expressions, such as `min_value..max_value` or `width + 2`.
 - Errors from `builder::Context` show where the problem is, such as
   `LinearLayout > children[1] > Button > label: missing value`. `builder::Error` and
   `builder::ConfigError` implement `Display` and `std::error::Error`.
