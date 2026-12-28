@@ -3,9 +3,11 @@
 //! It checks that the macros work outside of `cursive_core`.
 
 use cursive_core::{
-    Cursive, View, immut1,
+    Cursive, View,
+    builder::Resolvable,
+    immut1,
     view::ViewWrapper,
-    views::{BoxedView, Button, TextView},
+    views::{BoxedView, Button, LinearLayout, TextView},
 };
 
 /// Shows a view.
@@ -73,6 +75,17 @@ cursive_core::fn_blueprint!("ViewCrate.shout", |config, context| {
     Ok(text.to_uppercase())
 });
 
+#[derive(Resolvable)]
+struct Line {
+    text: String,
+}
+
+#[cursive_core::blueprint(LinearLayout::vertical(), name = "Lines")]
+struct LinesBlueprint {
+    #[blueprint(foreach = add_child(TextView::new(lines.text)))]
+    lines: Vec<Line>,
+}
+
 #[cfg(test)]
 mod tests {
     use cursive::reexports::serde_json::json;
@@ -86,6 +99,7 @@ mod tests {
             json!({"Title": {"$ViewCrate.shout": "a"}}),
             json!({"TextView": {"content": "a", "with": ["frame", "framed_twice"]}}),
             json!({"Notice": "a"}),
+            json!({"Lines": {"lines": [{"text": "a"}, {"text": "b"}]}}),
             json!({"Action": "$Cursive.quit"}),
             json!({"Action": "$quit"}),
         ] {

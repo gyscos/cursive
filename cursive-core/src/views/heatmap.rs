@@ -313,23 +313,10 @@ impl View for Heatmap {
 }
 
 #[cfg(feature = "builder")]
+#[derive(crate::builder::Resolvable)]
 struct RowConfig {
     label: Option<String>,
     series: Series,
-}
-
-#[cfg(feature = "builder")]
-impl crate::builder::Resolvable for RowConfig {
-    fn from_config(
-        config: &crate::builder::Config,
-        context: &crate::builder::Context,
-    ) -> Result<Self, crate::builder::Error> {
-        crate::builder::check_keys(config, &["label", "series"])?;
-        Ok(Self {
-            label: context.resolve_field(config, "label")?,
-            series: context.resolve_field(config, "series")?,
-        })
-    }
 }
 
 #[cfg(feature = "builder")]
@@ -348,23 +335,10 @@ impl Heatmap {
 }
 
 #[cfg(feature = "builder")]
+#[derive(crate::builder::Resolvable)]
 struct LegendConfig {
     low: String,
     high: String,
-}
-
-#[cfg(feature = "builder")]
-impl crate::builder::Resolvable for LegendConfig {
-    fn from_config(
-        config: &crate::builder::Config,
-        context: &crate::builder::Context,
-    ) -> Result<Self, crate::builder::Error> {
-        crate::builder::check_keys(config, &["low", "high"])?;
-        Ok(Self {
-            low: context.resolve_field(config, "low")?,
-            high: context.resolve_field(config, "high")?,
-        })
-    }
 }
 
 #[crate::blueprint(Heatmap::new())]

@@ -1817,12 +1817,12 @@ impl Resolvable for crate::direction::Absolute {
 impl Resolvable for crate::view::Margins {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
         Ok(match config {
-            Config::Object(_) => Self::lrtb(
-                context.resolve_field(config, "left")?,
-                context.resolve_field(config, "right")?,
-                context.resolve_field(config, "top")?,
-                context.resolve_field(config, "bottom")?,
-            ),
+            Config::Object(_) => {
+                check_keys(config, &["left", "right", "top", "bottom"])?;
+                // A missing side has no margin.
+                let side = |name| context.resolve_field_or(config, name, 0);
+                Self::lrtb(side("left")?, side("right")?, side("top")?, side("bottom")?)
+            }
             Config::Number(_) => {
                 let n = context.resolve(config)?;
                 Self::lrtb(n, n, n, n)

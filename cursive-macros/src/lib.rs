@@ -162,3 +162,57 @@ pub fn callback_helpers(_attrs: TokenStream, item: TokenStream) -> TokenStream {
 pub fn blueprint(attrs: TokenStream, item: TokenStream) -> TokenStream {
     builder::blueprint(attrs.into(), item.into()).into()
 }
+
+/// Implements `Resolvable` for a struct, to use it as a field of a blueprint.
+///
+/// This is useful for the items of a list, or for a group of options. The config is an object, with
+/// one key for each field. Other keys are errors.
+///
+/// Without the `builder` feature of cursive, this does not do anything.
+///
+/// # Examples
+///
+/// ```rust,ignore
+/// use cursive::builder::Resolvable;
+///
+/// // `{title: Home, view: ...}`
+/// #[derive(Resolvable)]
+/// struct Page {
+///     title: StyledString,
+///     view: BoxedView,
+/// }
+///
+/// #[cursive::blueprint(Book::new())]
+/// struct BlueprintForBook {
+///     #[blueprint(foreach = add_page(pages.title, pages.view))]
+///     pages: Vec<Page>,
+/// }
+/// ```
+///
+/// # Attributes
+///
+/// The key of an `Option` field can be missing. Write `Option<T>`, not `std::option::Option<T>`. Other
+/// fields can use these attributes:
+///
+/// ```rust,ignore
+/// #[derive(Resolvable)]
+/// struct Page {
+///     // The value to use if the key is missing.
+///     #[resolvable(default = 1)]
+///     columns: usize,
+///
+///     // The key to use instead of the name of the field.
+///     #[resolvable(config_name = "type")]
+///     kind: String,
+///
+///     // Only accepts a variable, for a type that is not `Resolvable`.
+///     #[resolvable(config = false)]
+///     state: Arc<State>,
+/// }
+/// ```
+///
+/// A type parameter needs the bounds `Resolvable + 'static`.
+#[proc_macro_derive(Resolvable, attributes(resolvable))]
+pub fn derive_resolvable(item: TokenStream) -> TokenStream {
+    builder::derive_resolvable(item.into()).into()
+}

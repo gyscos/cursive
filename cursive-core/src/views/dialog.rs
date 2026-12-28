@@ -1226,7 +1226,7 @@ impl Resolvable for Btn {
 
 #[crate::blueprint(Dialog::new())]
 struct Blueprint {
-    title: String,
+    title: Option<StyledString>,
     title_position: Option<HAlign>,
     title_delimiters: Option<bool>,
 

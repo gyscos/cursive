@@ -67,8 +67,8 @@ fn errors_show_their_location() {
             r#"Heatmap > rows[0] > series: Expected a list of numbers, found `"a"`"#,
         ),
         (
-            "TextView: {with: [full_width, {padding: {left: 1, right: 1, top: 1}}]}",
-            "TextView > with[1] > padding > bottom: missing value",
+            "TextView: {with: [full_width, {padding: {left: $nope}}]}",
+            "TextView > with[1] > padding > left: no variable named `nope`",
         ),
     ]);
 }
@@ -291,6 +291,10 @@ fn unknown_names_are_errors() {
         (
             "TextView: {content: abc, wiht: [full_screen]}",
             "TextView: unknown key `wiht` (expected: `content`, `with`)",
+        ),
+        (
+            "Dialog: {buttons: [], padding: {lfet: 1}}",
+            "Dialog > padding: unknown key `lfet` (expected: `left`, `right`, `top`, `bottom`)",
         ),
         (
             "TextView: {with: [{panel: {titel: a}}]}",

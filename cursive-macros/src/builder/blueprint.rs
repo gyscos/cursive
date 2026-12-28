@@ -189,22 +189,30 @@ struct Variable {
     is_wrapped: bool,
 }
 
-struct Loader {
+pub(super) struct Loader {
     // When `true`, load it through a `cursive::builder::NoConfig`.
-    no_config: bool,
+    pub(super) no_config: bool,
 
     // How the value is called in the config.
-    config_name: Option<String>,
+    pub(super) config_name: Option<String>,
 
-    // Type we want to load into the ident.
-    ty: syn::Type,
+    // Type we want to load.
+    pub(super) ty: syn::Type,
 
     // Default constructor for the value.
-    default: Option<syn::Expr>,
+    pub(super) default: Option<syn::Expr>,
 }
 
 impl Loader {
     fn load(&self, ident: &syn::Ident, root: &TokenStream) -> TokenStream {
+        let ty = &self.ty;
+        let value = self.value(root);
+        // Some constructor require &mut access to the fields
+        quote! { let mut #ident: #ty = #value; }
+    }
+
+    /// Returns the expression that reads the value.
+    pub(super) fn value(&self, root: &TokenStream) -> TokenStream {
         let ty = &self.ty;
         let no_config = quote! { #root::builder::NoConfig };
 
@@ -234,10 +242,7 @@ impl Loader {
             None => quote! { resolve::<#resolve_type>(config) },
         };
 
-        // Some constructor require &mut access to the fields
-        quote! {
-            let mut #ident: #ty = context.#load? #suffix;
-        }
+        quote! { context.#load? #suffix }
     }
 }
 
@@ -978,24 +983,17 @@ fn check_not_generic(generics: &syn::Generics) -> syn::Result<()> {
     ))
 }
 
-fn expand(attrs: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
-    let input: syn::Item = syn::parse2(item)?;
-
-    // Parse the initial things given to the #[blueprint(...)] macro.
-    // We expect:
-    // Positional, first argument: an expression.
-    // Optional, named arguments:
-    // name = "BlueprintName"
-    let attributes: BlueprintAttributes = syn::parse2(attrs)?;
-
-    // Either cursive or cursive_core are good roots.
-    // Only look for actual dependencies here: `FoundCrate::Itself` means we are building the crate
-    // itself (or one of its examples/tests), and there `::cursive` would not resolve.
-    // If we can't find any, assume it's building cursive_core itself.
-    //
-    // Look for `cursive_core` first: this also finds the dev-dependencies, which a library cannot use.
-    // A library of views usually depends on `cursive_core`, and only its examples need `cursive`.
-    let root = match ["cursive_core", "cursive-core", "cursive"]
+/// Returns the path of the crate that has the `builder` module.
+///
+/// Either cursive or cursive_core are good roots.
+/// Only look for actual dependencies here: `FoundCrate::Itself` means we are building the crate
+/// itself (or one of its examples/tests), and there `::cursive` would not resolve.
+/// If we can't find any, assume it's building cursive_core itself.
+///
+/// Look for `cursive_core` first: this also finds the dev-dependencies, which a library cannot use.
+/// A library of views usually depends on `cursive_core`, and only its examples need `cursive`.
+pub(super) fn cursive_root() -> TokenStream {
+    match ["cursive_core", "cursive-core", "cursive"]
         .into_iter()
         .find_map(|name| match proc_macro_crate::crate_name(name) {
             Ok(proc_macro_crate::FoundCrate::Name(name)) => Some(name),
@@ -1008,7 +1006,20 @@ fn expand(attrs: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
         None => {
             quote! { crate }
         }
-    };
+    }
+}
+
+fn expand(attrs: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
+    let input: syn::Item = syn::parse2(item)?;
+
+    // Parse the initial things given to the #[blueprint(...)] macro.
+    // We expect:
+    // Positional, first argument: an expression.
+    // Optional, named arguments:
+    // name = "BlueprintName"
+    let attributes: BlueprintAttributes = syn::parse2(attrs)?;
+
+    let root = cursive_root();
 
     // Then, from the body, we can get:
     // * A list of setter variables
