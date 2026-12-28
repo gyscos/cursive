@@ -1059,12 +1059,14 @@ impl Context {
     /// Note: `config` can be `&Config::Null` for loading simple variables.
     pub fn load<T: Resolvable + Any>(&self, name: &str, config: &Config) -> Result<T, Error> {
         let mut name = name.to_string();
+        // The variables that a config can use. `scope` is one of its parents.
         let mut variables = Arc::clone(&self.variables);
+        let mut scope = Arc::clone(&self.variables);
         loop {
-            let Some((holder, entry)) = variables.find(&name) else {
+            let Some((holder, entry)) = scope.find(&name) else {
                 return Err(Error::NoSuchVariable(name));
             };
-            let (new_name, new_variables) = match entry {
+            let (new_name, new_scope) = match entry {
                 VarEntry::Maker(maker) => return self.on_maker(maker, &name, config),
                 VarEntry::Config(value) => {
                     let scope = Context {
@@ -1077,11 +1079,12 @@ impl Context {
                     let Some(scope) = holder.proxy_scope() else {
                         return Err(Error::NoSuchVariable(new_name.to_string()));
                     };
-                    (new_name.to_string(), variables.rebase(holder, scope))
+                    variables = variables.rebase(holder, scope);
+                    (new_name.to_string(), Arc::clone(scope))
                 }
             };
             name = new_name;
-            variables = new_variables;
+            scope = new_scope;
         }
     }
 
@@ -1212,6 +1215,10 @@ impl Context {
     ///
     /// The variables in `config` are the ones of this context, even if the template has an argument
     /// with the same name.
+    ///
+    /// A value in `config` can also use the variables that the views of the template add, such as
+    /// `{$print: $content}` inside of `$EditView.with_content`. This does not include a value that is
+    /// only a variable, such as `$content`.
     pub fn build_template(&self, config: &Config, template: &Config) -> Result<BoxedView, Error> {
         let res = self
             .new_scope(true, |c| {
