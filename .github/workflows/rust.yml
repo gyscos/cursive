@@ -29,7 +29,8 @@ jobs:
     - name: Run tests
       run: >
         cargo test --features "builder toml markdown ansi termion-backend crossterm-backend" --no-default-features --verbose &&
-        cargo test --example select_test
+        cargo test --example select_test &&
+        cargo test -p view-crate
 
   # The oldest supported Rust version. Cargo then selects older dependencies.
   msrv:

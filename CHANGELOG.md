@@ -26,6 +26,12 @@
   The key `tab` of `circular_focus` is optional.
 - `#[blueprint]` works on enums outside of `cursive_core`, and on fields with names such as `r#type`.
   Fix `config = false`, also together with `default`.
+- `#[blueprint]` works in a library that only has `cursive` as a dev-dependency. If a library uses
+  `cursive`, and `cursive_core` as a dev-dependency or an optional dependency, `cursive_core` must now
+  be a normal dependency.
+- `fn_blueprint!` does not need `serde_json` in the crate that uses it.
+- `inner_getters!` supports tuple structs, like `wrap_impl!`.
+- Callbacks from `immut1!`, `immut2!` and `immut3!` run again after a panic in the callback.
 - `#[callback_helpers]` works on functions with `impl Fn()` callbacks, and with `mut` arguments.
 - The errors of `#[blueprint]` and `#[callback_helpers]` say what is wrong, and point at the field or
   the argument instead of the whole attribute.

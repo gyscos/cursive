@@ -33,6 +33,22 @@ pub fn immutify<F: FnMut(&mut Cursive)>(
 
 */
 
+use std::sync::{Mutex, MutexGuard, TryLockError};
+
+/// Locks `mutex`, unless it is already locked.
+///
+/// A panic while it was locked has no effect on the next calls.
+///
+/// This is only public for the `immut` macros.
+#[doc(hidden)]
+pub fn try_lock<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, T>> {
+    match mutex.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(error)) => Some(error.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
 /// Macro to wrap a `FnMut` with 1 argument into a `Fn`.
 ///
 /// This can wrap any `FnMut` with a single arguments (for example `&mut Cursive`).
@@ -47,6 +63,9 @@ pub fn immutify<F: FnMut(&mut Cursive)>(
 /// If this function tries to call itself recursively (for example by
 /// triggering an event in `Cursive`), the second call will be a no-op.
 /// Enabling recursive calls would break the `FnMut` contract.
+///
+/// If the callback returns a value, add the value to return for a recursive call:
+/// `immut1!(callback; else value)`. Without it, the resulting `Fn` returns `()`.
 ///
 /// In addition, due to weird interaction between Higher-rank trait bounds and
 /// closures, you should use the result from the macro directly, and not
@@ -77,7 +96,7 @@ macro_rules! immut1 {
     ($f:expr ; else $else:expr) => {{
         let callback = ::std::sync::Mutex::new($f);
         move |s| {
-            if let ::std::result::Result::Ok(mut f) = callback.try_lock() {
+            if let ::std::option::Option::Some(mut f) = $crate::utils::try_lock(&callback) {
                 (&mut *f)(s)
             } else {
                 $else
@@ -87,7 +106,7 @@ macro_rules! immut1 {
     ($f:expr) => {{
         let callback = ::std::sync::Mutex::new($f);
         move |s| {
-            if let ::std::result::Result::Ok(mut f) = callback.try_lock() {
+            if let ::std::option::Option::Some(mut f) = $crate::utils::try_lock(&callback) {
                 (&mut *f)(s);
             }
         }
@@ -133,15 +152,33 @@ macro_rules! once1 {
 /// triggering an event in `Cursive`), the second call will be a no-op.
 /// Enabling recursive calls would break the `FnMut` contract.
 ///
+/// If the callback returns a value, add the value to return for a recursive call:
+/// `immut2!(callback; else value)`. Without it, the resulting `Fn` returns `()`.
+///
 /// In addition, due to weird interaction between Higher-rank trait bounds and
 /// closures, you should use the result from the macro directly, and not
 /// assign it to a variable.
+///
+/// # Examples
+///
+/// ```rust
+/// # use cursive_core::{event::{Event, EventResult}, immut2, views::{OnEventView, TextView}};
+/// let mut count = 0;
+/// let view = OnEventView::new(TextView::new("0")).on_event_inner(
+///     '+',
+///     immut2!(move |view: &mut TextView, _: &Event| {
+///         count += 1;
+///         view.set_content(count.to_string());
+///         Some(EventResult::consumed())
+///     }; else None),
+/// );
+/// ```
 #[macro_export]
 macro_rules! immut2 {
     ($f:expr ; else $else:expr) => {{
         let callback = ::std::sync::Mutex::new($f);
         move |s, t| {
-            if let ::std::result::Result::Ok(mut f) = callback.try_lock() {
+            if let ::std::option::Option::Some(mut f) = $crate::utils::try_lock(&callback) {
                 (&mut *f)(s, t)
             } else {
                 $else
@@ -151,7 +188,7 @@ macro_rules! immut2 {
     ($f:expr) => {{
         let callback = ::std::sync::Mutex::new($f);
         move |s, t| {
-            if let Ok(mut f) = callback.try_lock() {
+            if let ::std::option::Option::Some(mut f) = $crate::utils::try_lock(&callback) {
                 (&mut *f)(s, t);
             }
         }
@@ -173,6 +210,9 @@ macro_rules! immut2 {
 /// triggering an event in `Cursive`), the second call will be a no-op.
 /// Enabling recursive calls would break the `FnMut` contract.
 ///
+/// If the callback returns a value, add the value to return for a recursive call:
+/// `immut3!(callback; else value)`. Without it, the resulting `Fn` returns `()`.
+///
 /// In addition, due to weird interaction between Higher-rank trait bounds and
 /// closures, you should use the result from the macro directly, and not
 /// assign it to a variable.
@@ -181,7 +221,7 @@ macro_rules! immut3 {
     ($f:expr ; else $else:expr) => {{
         let callback = ::std::sync::Mutex::new($f);
         move |s, t, u| {
-            if let ::std::result::Result::Ok(mut f) = callback.try_lock() {
+            if let ::std::option::Option::Some(mut f) = $crate::utils::try_lock(&callback) {
                 (&mut *f)(s, t, u)
             } else {
                 $else
@@ -191,7 +231,7 @@ macro_rules! immut3 {
     ($f:expr) => {{
         let callback = ::std::sync::Mutex::new($f);
         move |s, t, u| {
-            if let Ok(mut f) = callback.try_lock() {
+            if let ::std::option::Option::Some(mut f) = $crate::utils::try_lock(&callback) {
                 (&mut *f)(s, t, u);
             }
         }
@@ -200,6 +240,46 @@ macro_rules! immut3 {
 
 #[cfg(test)]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    #[test]
+    fn a_callback_runs_again_after_a_panic() {
+        fn wrap(f: impl Fn(&mut i64)) -> impl Fn(&mut i64) {
+            f
+        }
+        let callback = wrap(immut1!(|n: &mut i64| {
+            *n += 1;
+            assert_ne!(*n, 1, "the first call fails");
+        }));
+        let mut calls = 0;
+        assert!(catch_unwind(AssertUnwindSafe(|| callback(&mut calls))).is_err());
+        callback(&mut calls);
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn macros_do_not_use_the_names_of_the_caller() {
+        #[allow(unused)]
+        enum Mine {
+            Ok,
+            Some,
+        }
+        #[allow(unused_imports)]
+        use Mine::{Ok, Some};
+
+        fn check(f: impl Fn(i64), g: impl Fn(i64, i64), h: impl Fn(i64, i64, i64)) {
+            f(1);
+            g(1, 2);
+            h(1, 2, 3);
+        }
+        let (mut a, mut b, mut c) = (0, 0, 0);
+        check(
+            immut1!(|x| a += x),
+            immut2!(|x, y| b += x + y),
+            immut3!(|x, y, z| c += x + y + z),
+        );
+        assert_eq!((a, b, c), (1, 3, 6));
+    }
 
     fn call(f: impl Fn(i64, i64, i64), a: i64, b: i64, c: i64) {
         f(a, b, c)
