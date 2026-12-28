@@ -118,6 +118,11 @@ impl Callbacks {
         callback(&std::fmt::Error);
     }
 
+    #[cursive_core::callback_helpers]
+    fn with_ref(ref text: String, callback: impl Fn(&str) -> usize + 'static) -> usize {
+        callback(text)
+    }
+
     // The generated function also needs a name for the type of the callback.
     #[cursive_core::callback_helpers]
     fn with_generic_f<F: 'static>(item: F, callback: impl Fn(&F) -> u64 + 'static) -> u64 {
@@ -300,6 +305,9 @@ fn callback_helpers_keep_the_bounds_of_the_callback() {
 
     let tail = Callbacks::with_lifetime_cb(|text| &text[1..]);
     assert_eq!(Callbacks::with_lifetime_with_cb(tail), 2);
+
+    let length = Callbacks::with_ref_cb(|text: &str| text.len());
+    assert_eq!(Callbacks::with_ref_with_cb("abc".into(), length), 3);
 
     let is_first = Callbacks::with_impl_cb(|item: &u64| *item == 1);
     assert!(Callbacks::with_impl_with_cb(1, is_first));

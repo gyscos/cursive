@@ -133,36 +133,53 @@ fn param_name(param: &syn::GenericParam) -> String {
 /// Returns the names in this code that can be generic parameters. Lifetimes start with `'`.
 ///
 /// This does not include the `Item` of `Iterator<Item = T>`. It includes the `Item` of `T::Item`, but not
-/// inside of a type such as `dyn Trait` or `fn()`. Changing this would change the generics of the
-/// generated functions.
+/// inside of a type such as `dyn Trait` or `fn()`, or in the length of an array. Changing this would
+/// change the generics of the generated functions.
 fn names(code: impl ToTokens) -> HashSet<String> {
     fn is_punct(token: Option<&TokenTree>, expected: char) -> bool {
         matches!(token, Some(TokenTree::Punct(punct)) if punct.as_char() == expected)
     }
 
     fn visit(tokens: TokenStream, is_nested: bool, names: &mut HashSet<String>) {
-        let mut tokens = tokens.into_iter().peekable();
-        let mut previous = None;
-        let mut in_other_type = is_nested;
-        while let Some(token) = tokens.next() {
-            match &token {
+        let tokens: Vec<_> = tokens.into_iter().collect();
+        let is_punct_at =
+            |i: Option<usize>, expected| is_punct(i.and_then(|i| tokens.get(i)), expected);
+
+        // How many `<` are open.
+        let mut depth = 0;
+        // The depth where a type such as `dyn Trait` started, if we are in one.
+        let mut other_type = None;
+        for (i, token) in tokens.iter().enumerate() {
+            let previous = i.checked_sub(1);
+            let in_other_type = is_nested || other_type.is_some();
+            match token {
                 TokenTree::Group(group) => visit(group.stream(), in_other_type, names),
-                TokenTree::Punct(punct) if punct.as_char() == ',' => in_other_type = is_nested,
-                TokenTree::Punct(punct) if punct.as_char() == '*' => in_other_type = true,
+                TokenTree::Punct(punct) => match punct.as_char() {
+                    '<' => depth += 1,
+                    '>' if !is_punct_at(previous, '-') => {
+                        depth -= 1;
+                        other_type = other_type.filter(|start| *start <= depth);
+                    }
+                    ',' => other_type = other_type.filter(|start| *start < depth),
+                    // A pointer, or the length of an array.
+                    '*' | ';' => other_type = other_type.or(Some(depth)),
+                    _ => (),
+                },
                 TokenTree::Ident(ident) if ident == "dyn" || ident == "fn" || ident == "impl" => {
-                    in_other_type = true;
+                    other_type = other_type.or(Some(depth));
                 }
                 TokenTree::Ident(ident) => {
-                    let is_in_path = in_other_type && is_punct(previous.as_ref(), ':');
-                    if !is_in_path && !is_punct(tokens.peek(), '=') {
-                        let is_lifetime = is_punct(previous.as_ref(), '\'');
+                    let is_in_path =
+                        is_punct_at(previous, ':') && is_punct_at(i.checked_sub(2), ':');
+                    let is_assoc_type = is_punct_at(Some(i + 1), '=');
+                    if !(in_other_type && is_in_path) && !is_assoc_type {
+                        let is_lifetime = is_punct_at(previous, '\'');
                         let prefix = if is_lifetime { "'" } else { "" };
                         names.insert(format!("{prefix}{ident}"));
                     }
                 }
-                _ => (),
+                TokenTree::Literal(_) => (),
             }
-            previous = Some(token);
         }
     }
 
@@ -448,6 +465,28 @@ This is mostly useful when writing a cursive blueprint for this view."#
 mod tests {
     use super::{callback_helpers, expand};
     use crate::builder::testing::{diagnostic, tokens};
+
+    #[test]
+    fn names_are_possible_generics() {
+        let cases = [
+            ("Fn(&mut A, B) -> C", "A B C Fn mut"),
+            ("Fn(&'a T) -> [u8; N]", "'a Fn N T u8"),
+            ("Fn(T::Item)", "Fn Item T"),
+            ("Fn(&dyn Iterator<Item = T>)", "Fn Iterator T"),
+            ("Fn(&dyn a::T, B::Item)", "B Fn Item a"),
+            ("Fn(&dyn A<u8, b::T>)", "A Fn b u8"),
+            ("Fn(Box<dyn a::T>, B::Item)", "B Box Fn Item a"),
+            ("Fn(X<Box<dyn a::T>, B::Item>)", "B Box Fn Item X a"),
+            ("Fn(fn(x: T, a::U) -> b::V, B::Item)", "B Fn Item T a b x"),
+            ("Fn(*const a::T)", "Fn a const"),
+            ("Fn([u8; a::N])", "Fn a u8"),
+        ];
+        for (bound, expected) in cases {
+            let mut names: Vec<_> = super::names(tokens(bound)).into_iter().collect();
+            names.sort();
+            assert_eq!(names.join(" "), expected, "{bound}");
+        }
+    }
 
     #[test]
     fn errors_point_at_the_mistake() {
