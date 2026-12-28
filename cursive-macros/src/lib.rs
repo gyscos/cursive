@@ -39,6 +39,8 @@ mod builder;
 ///
 /// * The wrapped function doesn't even have to take `self`, it can be a "static"
 ///   constructor method.
+/// * The `maker` function has no `where` clause. If the callback needs a bound, such as `T: Iterator`
+///   for `F: Fn(T::Item)`, write it as `<T: Iterator, F>`.
 /// * The `maker` function always takes a `Fn`, not a `FnMut` or `FnOnce`.
 ///   Use the `cursive::immut1!` (and others) macros to wrap a `FnMut` if you need it.
 ///
@@ -76,7 +78,7 @@ mod builder;
 /// ```
 #[proc_macro_attribute]
 pub fn callback_helpers(_attrs: TokenStream, item: TokenStream) -> TokenStream {
-    builder::callback_helpers(item)
+    builder::callback_helpers(item.into()).into()
 }
 
 /// Defines a blueprint for creating a view from config.
@@ -99,5 +101,5 @@ pub fn callback_helpers(_attrs: TokenStream, item: TokenStream) -> TokenStream {
 /// * Call `set_content` on the base with the resulting `StyledString`.
 #[proc_macro_attribute]
 pub fn blueprint(attrs: TokenStream, item: TokenStream) -> TokenStream {
-    builder::blueprint(attrs, item)
+    builder::blueprint(attrs.into(), item.into()).into()
 }

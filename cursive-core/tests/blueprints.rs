@@ -1,0 +1,331 @@
+//! Checks that code outside of `cursive_core` can use the macros of the builder.
+#![cfg(feature = "builder")]
+// The generated code must not cause warnings in user code.
+#![deny(unused, nonstandard_style)]
+
+use cursive_core::{
+    Printer, View,
+    builder::{Config, Context, Error},
+};
+use serde_json::json;
+
+/// Not `Resolvable`: it can only come from a variable.
+#[derive(Clone, Debug, PartialEq)]
+struct Token(u64);
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct TestView {
+    kind: String,
+    size: u64,
+    token: Option<Token>,
+}
+
+impl View for TestView {
+    fn draw(&self, _: &Printer) {}
+}
+
+impl TestView {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn with_size(size: u64) -> Self {
+        let mut view = Self::new();
+        view.set_size(size);
+        view
+    }
+
+    fn set_type(&mut self, kind: String) {
+        self.kind = kind;
+    }
+
+    fn set_size(&mut self, size: u64) {
+        self.size = size;
+    }
+
+    fn set_token(&mut self, token: Token) {
+        self.token = Some(token);
+    }
+}
+
+#[cursive_core::blueprint(TestView::new(), name = "NoField")]
+struct NoFieldBlueprint();
+
+#[cursive_core::blueprint(TestView::new(), name = "Lints")]
+struct LintsBlueprint {
+    #[blueprint(setter = set_size)]
+    maxSize: u64,
+
+    #[blueprint(setter = set_type("on".into()))]
+    enabled: Option<bool>,
+}
+
+/// Defines a blueprint where a macro gives the name of the constructor argument.
+macro_rules! sized_blueprint {
+    ($size:ident) => {
+        #[cursive_core::blueprint(TestView::with_size(size), name = "Macro")]
+        struct MacroBlueprint {
+            $size: u64,
+        }
+    };
+}
+
+sized_blueprint!(size);
+
+trait Shape {
+    type F: Copy;
+}
+
+impl Shape for u64 {
+    type F = u32;
+}
+
+/// Functions with callbacks that depend on other generics.
+struct Callbacks(u64);
+
+impl Callbacks {
+    // The callback does not use `U`.
+    #[cursive_core::callback_helpers]
+    fn with_bounds<T: Iterator + 'static, U: 'static, F>(mut count: usize, callback: F) -> usize
+    where
+        T::Item: Into<U>,
+        F: Fn(&T, T::Item) -> bool + 'static,
+    {
+        drop(callback);
+        count += 1;
+        count
+    }
+
+    // `Item` is a parameter and an associated type.
+    #[cursive_core::callback_helpers]
+    fn same_names<Item: 'static, I, F>(
+        #[allow(non_snake_case)] maxItems: usize,
+        items: I,
+        callback: F,
+    ) where
+        I: Iterator<Item = Item> + 'static,
+        F: Fn(&mut dyn Iterator<Item = u64>) + 'static,
+    {
+        callback(&mut (0..items.take(maxItems).count() as u64));
+    }
+
+    // The callback does not use the generic `Error`.
+    #[cursive_core::callback_helpers]
+    fn on_error<Error, F>(_source: Error, callback: F)
+    where
+        F: Fn(&dyn std::error::Error) + 'static,
+    {
+        callback(&std::fmt::Error);
+    }
+
+    #[cursive_core::callback_helpers]
+    #[allow(clippy::toplevel_ref_arg)]
+    fn with_ref(ref text: String, callback: impl Fn(&str) -> usize + 'static) -> usize {
+        callback(text)
+    }
+
+    // The generated function also needs a name for the type of the callback.
+    #[cursive_core::callback_helpers]
+    fn with_generic_f<F: 'static>(item: F, callback: impl Fn(&F) -> u64 + 'static) -> u64 {
+        callback(&item)
+    }
+
+    #[cursive_core::callback_helpers]
+    fn with_lifetime<F>(callback: F) -> usize
+    where
+        for<'a> F: Fn(&'a str) -> &'a str + 'static,
+    {
+        callback("abc").len()
+    }
+
+    #[cursive_core::callback_helpers]
+    fn with_impl<T>(item: T, callback: impl Fn(&T) -> bool + 'static) -> bool
+    where
+        T: Clone + 'static,
+    {
+        callback(&item.clone())
+    }
+
+    #[cursive_core::callback_helpers]
+    fn with_self(mut self, callback: impl Fn(u64) -> u64 + 'static) -> Self {
+        self.0 = callback(self.0);
+        self
+    }
+
+    #[cursive_core::callback_helpers]
+    fn with_array<'a, const N: usize, F>(items: &'a [u64; N], callback: F) -> u64
+    where
+        F: Fn(&'a [u64; N]) -> u64,
+        F::Output: Copy,
+    {
+        callback(items)
+    }
+
+    // Neither `T` nor the callback has to be `'static`.
+    #[cursive_core::callback_helpers]
+    fn borrowing<T, F: Fn(&T) -> usize>(item: T, callback: F) -> usize {
+        callback(&item)
+    }
+
+    // The associated type has the same name as the type of the callback, which does not use `U`.
+    #[cursive_core::callback_helpers]
+    fn r#type<T, U: From<u64>, F>(item: T, callback: F) -> bool
+    where
+        T: Shape<F = u32> + Into<U> + 'static,
+        F: Fn(T, u32) -> bool + 'static,
+    {
+        callback(item, 1)
+    }
+}
+
+fn build(context: &Context, name: &str, config: Config) -> Result<TestView, Error> {
+    let view = context.build(&json!({ name: config }))?;
+    Ok(view.get::<TestView>().unwrap().clone())
+}
+
+#[cursive_core::blueprint(TestView::new(), name = "Object")]
+struct ObjectBlueprint {
+    r#type: String,
+
+    #[blueprint(config = false)]
+    token: Token,
+}
+
+#[cursive_core::blueprint(TestView::new(), name = "Default")]
+struct DefaultBlueprint {
+    #[blueprint(config = false, default = Token(7))]
+    token: Token,
+}
+
+#[cursive_core::blueprint(TestView::new(), name = "Optional")]
+struct OptionalBlueprint {
+    #[blueprint(config = false)]
+    token: Option<Token>,
+}
+
+#[cursive_core::blueprint(TestView::new(), name = "OptionalDefault")]
+struct OptionalDefaultBlueprint {
+    #[blueprint(config = false, default = Some(Token(7)))]
+    token: Option<Token>,
+}
+
+#[allow(non_upper_case_globals)]
+const value: u64 = 9;
+
+#[cursive_core::blueprint(TestView::new(), name = "DefaultName")]
+struct DefaultNameBlueprint {
+    #[blueprint(default = value)]
+    size: u64,
+
+    // `gen` is a keyword since the edition 2024.
+    #[blueprint(default = value, setter = set_size)]
+    r#gen: u64,
+}
+
+#[cursive_core::blueprint(TestView::new(), name = "Variants")]
+enum VariantsBlueprint {
+    Empty,
+    Size(u64),
+    Object { r#type: String },
+}
+
+#[test]
+fn a_field_can_have_a_keyword_as_name() {
+    let mut context = Context::new();
+    context.store("token", Token(3));
+    let view = build(&context, "Object", json!({"type": "a", "token": "$token"})).unwrap();
+    assert_eq!(view.kind, "a");
+    assert_eq!(view.token, Some(Token(3)));
+}
+
+#[test]
+fn a_default_can_use_any_name() {
+    let view = build(&Context::new(), "DefaultName", json!({})).unwrap();
+    assert_eq!(view.size, 9);
+}
+
+#[test]
+fn a_field_without_config_can_have_a_default() {
+    let mut context = Context::new();
+    context.store("token", Token(3));
+    let token = |config| build(&context, "Default", config).unwrap().token;
+    assert_eq!(token(json!({})), Some(Token(7)));
+    assert_eq!(token(json!({"token": "$token"})), Some(Token(3)));
+}
+
+#[test]
+fn unusual_fields_work() {
+    let context = Context::new();
+    let view = |name, config| build(&context, name, config).unwrap();
+    assert_eq!(view("NoField", json!(null)), TestView::new());
+    assert_eq!(view("Macro", json!({"size": 2})).size, 2);
+    let lints = view("Lints", json!({"maxSize": 4, "enabled": true}));
+    assert_eq!((lints.size, lints.kind.as_str()), (4, "on"));
+}
+
+#[test]
+fn an_optional_field_without_config_can_be_missing() {
+    let mut context = Context::new();
+    context.store("token", Token(3));
+    let view = |name, config| build(&context, name, config).unwrap();
+    assert_eq!(view("Optional", json!({})).token, None);
+    assert_eq!(
+        view("Optional", json!({"token": "$token"})).token,
+        Some(Token(3))
+    );
+    assert_eq!(view("OptionalDefault", json!({})).token, Some(Token(7)));
+    assert_eq!(
+        view("OptionalDefault", json!({"token": "$token"})).token,
+        Some(Token(3))
+    );
+}
+
+#[test]
+fn an_enum_uses_the_first_variant_that_matches() {
+    let context = Context::new();
+    let view = |config| build(&context, "Variants", config);
+    assert_eq!(view(json!(null)).unwrap(), TestView::new());
+    assert_eq!(view(json!(5)).unwrap().size, 5);
+    assert_eq!(view(json!({"type": "a"})).unwrap().kind, "a");
+    assert!(view(json!([])).is_err());
+}
+
+#[test]
+fn callback_helpers_keep_the_bounds_of_the_callback() {
+    let double = Callbacks::with_self_cb(|number| number * 2);
+    assert_eq!(Callbacks(2).with_self_with_cb(double).0, 4);
+
+    let sum = Callbacks::with_array_cb(|items: &[u64; 2]| items.iter().sum());
+    assert_eq!(Callbacks::with_array_with_cb(&[1, 2], sum), 3);
+
+    let on_error = Callbacks::on_error_cb(|error| assert!(!error.to_string().is_empty()));
+    Callbacks::on_error_with_cb((), on_error);
+
+    let next = Callbacks::with_generic_f_cb(|number: &u64| number + 1);
+    assert_eq!(Callbacks::with_generic_f_with_cb(1, next), 2);
+
+    let tail = Callbacks::with_lifetime_cb(|text| &text[1..]);
+    assert_eq!(Callbacks::with_lifetime_with_cb(tail), 2);
+
+    let length = Callbacks::with_ref_cb(|text: &str| text.len());
+    assert_eq!(Callbacks::with_ref_with_cb("abc".into(), length), 3);
+
+    let is_first = Callbacks::with_impl_cb(|item: &u64| *item == 1);
+    assert!(Callbacks::with_impl_with_cb(1, is_first));
+
+    let contains =
+        Callbacks::with_bounds_cb(|items: &std::ops::Range<u64>, item| items.contains(&item));
+    assert!(contains(&(0..3), 2));
+
+    let text = String::from("abc");
+    let len = Callbacks::borrowing_cb(|text: &&str| text.len());
+    assert_eq!(len(&"ab"), 2);
+    let len = std::sync::Arc::new(|text: &&str| text.len());
+    assert_eq!(Callbacks::borrowing_with_cb(text.as_str(), len), 3);
+
+    let sum = Callbacks::same_names_cb(|items| assert_eq!(items.sum::<u64>(), 1));
+    Callbacks::same_names_with_cb(2, ["a", "b", "c"].into_iter(), sum);
+
+    let is_one = Callbacks::type_cb(|item: u64, side: u32| item == 1 && side == 1);
+    assert!(Callbacks::type_with_cb::<_, u64>(1, is_one));
+}

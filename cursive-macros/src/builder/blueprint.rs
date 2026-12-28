@@ -1,6 +1,6 @@
-use proc_macro::TokenStream;
-use proc_macro2::Span;
-use quote::quote;
+use proc_macro2::{Span, TokenStream};
+use quote::{quote, quote_spanned};
+use syn::ext::IdentExt;
 
 use std::collections::HashSet;
 
@@ -65,8 +65,8 @@ fn parse_enum(
     item: &syn::ItemEnum,
     params: &HashSet<String>,
     base: &syn::Expr,
-    root: &proc_macro2::TokenStream,
-) -> syn::parse::Result<proc_macro2::TokenStream> {
+    root: &TokenStream,
+) -> syn::Result<TokenStream> {
     // Try to find disjoint set of config targets
     let mut cases = Vec::new();
 
@@ -77,57 +77,39 @@ fn parse_enum(
         // - Number (single tuple with number type?)
         // - Array  (tuple with >1 items or tuple with a single array)
         // - Object (struct)
-        let variant_name = variant.ident.to_string();
-        match &variant.fields {
-            syn::Fields::Unnamed(fields) => {
-                if fields.unnamed.len() == 1 {
-                    // Direct value?
-                    // String! With name of variant as ident?
-                    // variant.ident
-                    // The match case
-                    let consumer =
-                        parse_struct(&variant.fields, params, &variant_name, base, root)?;
-
-                    cases.push(quote! {
-                        match || -> Result<_, crate::builder::Error> {
-                            Ok({#consumer})
-                        }() {
-                            Ok(res) => return Ok(res),
-                            Err(err) => errors.push(err),
-                        }
-                    });
-                } else {
-                    // Array?
-                    unimplemented!("Non-singleton in tuple variant");
+        if let syn::Fields::Unit = variant.fields {
+            // Null?
+            cases.push(quote! {
+                if config.is_null() {
+                    return Ok({#base});
                 }
-            }
-            syn::Fields::Named(_) => {
-                // An object.
-                let consumer = parse_struct(&variant.fields, params, &variant_name, base, root)?;
-                cases.push(quote! {
-                    match || -> Result<_, crate::builder::Error> {
-                        Ok({#consumer})
-                    }() {
-                        Ok(res) => return Ok(res),
-                        Err(err) => errors.push(err),
-                    }
-                });
-            }
-            syn::Fields::Unit => {
-                // Null?
-                cases.push(quote! {
-                    if config.is_null() {
-                        return Ok({#base});
-                    } else {
-
-                    }
-                });
-            }
+            });
+            continue;
         }
+
+        if let syn::Fields::Unnamed(fields) = &variant.fields
+            && fields.unnamed.len() != 1
+        {
+            // TODO: load them from an array?
+            return Err(syn::Error::new_spanned(
+                fields,
+                "expected exactly one unnamed field: use named fields instead",
+            ));
+        }
+
+        let consumer = parse_struct(&variant.fields, params, &variant.ident, base, root)?;
+        cases.push(quote! {
+            match || -> Result<_, #root::builder::Error> {
+                Ok({#consumer})
+            }() {
+                Ok(res) => return Ok(res),
+                Err(err) => errors.push(err),
+            }
+        });
     }
 
     Ok(quote! {
-        || -> Result<_, crate::builder::Error> {
+        || -> Result<_, #root::builder::Error> {
             let mut errors = Vec::new();
             #(#cases)*
             Err(#root::builder::Error::AllVariantsFailed {
@@ -182,30 +164,36 @@ struct Loader {
 }
 
 impl Loader {
-    fn load(
-        &self,
-        ident: &syn::Ident,
-        root: &proc_macro2::TokenStream,
-    ) -> proc_macro2::TokenStream {
+    fn load(&self, ident: &syn::Ident, root: &TokenStream) -> TokenStream {
         let ty = &self.ty;
-        let mut resolve_type = quote! { #ty };
-        let mut suffix = quote! {};
+        let no_config = quote! { #root::builder::NoConfig };
+
+        // An optional value can be missing, also without config.
+        let (resolve_type, unwrap) = match (self.no_config, is_option_type(ty)) {
+            (false, _) => (quote! { #ty }, None),
+            (true, None) => (quote! { #no_config<#ty> }, Some(quote! { .into_inner() })),
+            (true, Some(ty)) => (
+                quote! { Option<#no_config<#ty>> },
+                Some(quote! { .map(#no_config::into_inner) }),
+            ),
+        };
+
+        let (resolve_type, suffix) = match &self.default {
+            None => (resolve_type, quote! { #unwrap }),
+            Some(default) => {
+                let unwrap = unwrap.map(|unwrap| quote! { .map(|loaded| loaded #unwrap) });
+                (
+                    quote! { Option<#resolve_type> },
+                    quote! { #unwrap.unwrap_or_else(|| #default) },
+                )
+            }
+        };
 
         let config = if let Some(ref config_name) = self.config_name {
             quote! { &config[#config_name] }
         } else {
             quote! { &config }
         };
-
-        if let Some(ref default) = self.default {
-            resolve_type = quote! { Option<#resolve_type> };
-            suffix = quote! { .unwrap_or_else(|| #default) #suffix };
-        }
-
-        if self.no_config {
-            resolve_type = quote! { #root::NoConfig<#ty> };
-            suffix = quote! { .into_inner() #suffix };
-        }
 
         // Some constructor require &mut access to the fields
         quote! {
@@ -218,7 +206,7 @@ impl Loader {
 }
 
 impl VariableSpecs {
-    fn parse(field: &syn::Field) -> syn::parse::Result<Self> {
+    fn parse(field: &syn::Field) -> syn::Result<Self> {
         let mut result = VariableSpecs {
             no_config: false,
             setter: None,
@@ -262,7 +250,9 @@ impl VariableSpecs {
                     let name: syn::LitStr = value.parse()?;
                     result.config_name = Some(name.value());
                 } else {
-                    panic!("Unrecognized ident: {:?}", meta.path);
+                    return Err(meta.error(
+                        "unknown key: expected `config`, `foreach`, `setter`, `callback`, `default` or `config_name`",
+                    ));
                 }
                 Ok(())
             })?;
@@ -272,20 +262,29 @@ impl VariableSpecs {
     }
 }
 
+/// Returns an identifier for a variable. It is always raw, because the name can be a keyword.
+fn local_ident(name: &str, span: Span) -> syn::Ident {
+    match name {
+        // These cannot be raw identifiers.
+        "self" | "super" | "crate" => syn::Ident::new(&format!("{name}_"), span),
+        _ => syn::Ident::new_raw(name, span),
+    }
+}
+
 impl Variable {
-    fn load(&self, root: &proc_macro2::TokenStream) -> proc_macro2::TokenStream {
+    fn load(&self, root: &TokenStream) -> TokenStream {
         self.loader.load(&self.ident, root)
     }
 
-    fn consume(&self, base_ident: &syn::Ident) -> proc_macro2::TokenStream {
+    fn consume(&self, base_ident: &syn::Ident) -> TokenStream {
         self.consumer.consume(base_ident, &self.ident)
     }
 
     fn parse(
         field: &syn::Field,
-        struct_name: &str,
+        struct_name: &syn::Ident,
         constructor_fields: &HashSet<String>,
-    ) -> syn::parse::Result<Self> {
+    ) -> syn::Result<Self> {
         // First: is it one of the constructor fields? If so, skip the setter.
         let specs = VariableSpecs::parse(field)?;
 
@@ -308,18 +307,24 @@ impl Variable {
         //      For this, we need to know the name of the "struct" (here `Content`),
         //      since the field itself (`String`) is unnamed.
 
-        let parameter_name = match field.ident {
-            Some(ref ident) => ident.to_string(),
-            None => struct_name.to_lowercase(),
+        let (parameter_name, span) = match field.ident {
+            Some(ref ident) => (ident.unraw().to_string(), ident.span()),
+            None => (
+                struct_name.unraw().to_string().to_lowercase(),
+                struct_name.span(),
+            ),
         };
-        let ident = syn::Ident::new(&parameter_name, Span::call_site());
+        // With this location, the compiler reports a missing setter or a wrong type on the field.
+        // It is still generated code, so the lints for user code do not apply.
+        let span = span.resolved_at(Span::call_site());
+        let ident = local_ident(&parameter_name, span);
 
         // Only one of setter/foreach/callback.
         let mut consumer = if constructor_fields.contains(&parameter_name) {
             Consumer::Noop
         } else {
             let inferred_type = looks_inferred(&field.ty);
-            Consumer::parse(&specs, inferred_type, &parameter_name)
+            Consumer::parse(&specs, inferred_type, &parameter_name, span)?
         };
 
         // Some types have special handling
@@ -333,7 +338,7 @@ impl Variable {
             no_config: specs.no_config,
             config_name: specs
                 .config_name
-                .or_else(|| field.ident.as_ref().map(|i| i.to_string())),
+                .or_else(|| field.ident.is_some().then_some(parameter_name)),
             ty: field.ty.clone(),
             default: specs.default,
         };
@@ -354,11 +359,7 @@ enum Setter {
 }
 
 impl Setter {
-    fn consume(
-        &self,
-        base_ident: &syn::Ident,
-        field_ident: &syn::Ident,
-    ) -> proc_macro2::TokenStream {
+    fn consume(&self, base_ident: &syn::Ident, field_ident: &syn::Ident) -> TokenStream {
         match self {
             Self::Call(call) => {
                 // Here we don't care about the field ident.
@@ -367,23 +368,40 @@ impl Setter {
                 }
             }
             Self::Ident(function) => {
-                quote! {
+                // An error can cover the whole call, so all of it must be at the same location.
+                let span = field_ident.span();
+                let base_ident = syn::Ident::new(&base_ident.to_string(), span);
+                quote_spanned! {span=>
                     #base_ident.#function(#field_ident);
                 }
             }
         }
     }
 
-    fn parse(expr: &syn::Expr) -> Self {
+    fn parse(expr: &syn::Expr) -> syn::Result<Self> {
         match expr {
             syn::Expr::Path(path) => {
-                let ident = path.path.get_ident().unwrap();
-                Self::Ident(ident.clone())
+                if let Some(ident) = path.path.get_ident() {
+                    return Ok(Self::Ident(ident.clone()));
+                }
             }
-            syn::Expr::Call(call) => Self::Call(call.clone()),
-
-            _ => panic!("Unsupported setter expression ({expr:?})"),
+            syn::Expr::Call(call) => {
+                let is_method = match &*call.func {
+                    syn::Expr::Path(path) => path.path.segments.len() == 1,
+                    // Such as a method that returns a closure: `method()(value)`.
+                    _ => true,
+                };
+                if is_method {
+                    return Ok(Self::Call(call.clone()));
+                }
+            }
+            _ => (),
         }
+
+        Err(syn::Error::new_spanned(
+            expr,
+            "expected a method of the view, such as `set_content` or `add_item(label, value)`",
+        ))
     }
 }
 
@@ -409,11 +427,7 @@ enum Consumer {
 }
 
 impl Consumer {
-    fn consume(
-        &self,
-        base_ident: &syn::Ident,
-        field_ident: &syn::Ident,
-    ) -> proc_macro2::TokenStream {
+    fn consume(&self, base_ident: &syn::Ident, field_ident: &syn::Ident) -> TokenStream {
         match self {
             Consumer::Noop => quote! {},
             Consumer::Setter(setter) => setter.consume(base_ident, field_ident),
@@ -436,35 +450,49 @@ impl Consumer {
         }
     }
 
-    fn parse(specs: &VariableSpecs, inferred_type: bool, parameter_name: &str) -> Self {
-        match (
-            &specs.setter,
-            &specs.foreach,
-            &specs.callback,
-            inferred_type,
-        ) {
-            (None, None, None | Some(false), false) | (None, None, Some(false), true) => {
-                // Default case: use a setter based on the ident.
-                let setter = format!("set_{parameter_name}");
-                Consumer::Setter(Setter::Ident(syn::Ident::new(&setter, Span::call_site())))
-            }
-            (Some(setter), None, None | Some(false), _) => {
-                // Explicit setter function
-                Consumer::Setter(Setter::parse(setter))
-            }
-            (None, Some(foreach), None | Some(false), _) => {
-                // Foreach function (like `add_item`)
-                Consumer::ForEach(Box::new(Consumer::Setter(Setter::parse(foreach))))
-            }
-            (None, None, Some(true), _) | (None, None, _, true) => {
-                // TODO: Check that the type is iterable? A Vec?
-
-                // Callback flag means we use the callback_helper-generated `_cb` setter.
-                let setter = format!("set_{parameter_name}_cb");
-                Consumer::Setter(Setter::Ident(syn::Ident::new(&setter, Span::call_site())))
-            }
-            _ => panic!("unsupported configuration"),
+    fn parse(
+        specs: &VariableSpecs,
+        inferred_type: bool,
+        parameter_name: &str,
+        span: Span,
+    ) -> syn::Result<Self> {
+        if specs.callback == Some(true)
+            && let Some(setter) = specs.setter.as_ref().or(specs.foreach.as_ref())
+        {
+            return Err(syn::Error::new_spanned(
+                setter,
+                "`callback = true` already selects the setter: remove one of them",
+            ));
         }
+
+        match (&specs.setter, &specs.foreach) {
+            (Some(_), Some(foreach)) => {
+                return Err(syn::Error::new_spanned(
+                    foreach,
+                    "`foreach` cannot be used together with `setter`",
+                ));
+            }
+            // Explicit setter function
+            (Some(setter), None) => return Ok(Consumer::Setter(Setter::parse(setter)?)),
+            // Foreach function (like `add_item`)
+            // TODO: Check that the type is iterable? A Vec?
+            (None, Some(foreach)) => {
+                let setter = Consumer::Setter(Setter::parse(foreach)?);
+                return Ok(Consumer::ForEach(Box::new(setter)));
+            }
+            (None, None) => (),
+        }
+
+        // Callback flag means we use the callback_helper-generated `_cb` setter.
+        // Otherwise, use a setter based on the ident.
+        let setter = if specs.callback.unwrap_or(inferred_type) {
+            format!("set_{parameter_name}_cb")
+        } else {
+            format!("set_{parameter_name}")
+        };
+        Ok(Consumer::Setter(Setter::Ident(syn::Ident::new(
+            &setter, span,
+        ))))
     }
 }
 
@@ -472,10 +500,10 @@ impl Consumer {
 fn parse_struct(
     fields: &syn::Fields,
     parameter_names: &HashSet<String>,
-    struct_name: &str,
+    struct_name: &syn::Ident,
     base: &syn::Expr,
-    root: &proc_macro2::TokenStream,
-) -> syn::parse::Result<proc_macro2::TokenStream> {
+    root: &TokenStream,
+) -> syn::Result<TokenStream> {
     // Assert: no generic?
 
     let fields = match fields {
@@ -523,7 +551,7 @@ struct BlueprintAttributes {
     base_parameters: HashSet<String>,
 
     // Name for the blueprint.
-    name: String,
+    name: syn::Ident,
 }
 
 fn find_parameters(expr: &syn::Expr, parameters: &mut HashSet<String>) {
@@ -537,7 +565,7 @@ fn find_parameters(expr: &syn::Expr, parameters: &mut HashSet<String>) {
         // Handle individual variables given as parameters.
         syn::Expr::Path(syn::ExprPath { path, .. }) => {
             if path.segments.len() == 1 {
-                parameters.insert(path.segments[0].ident.to_string());
+                parameters.insert(path.segments[0].ident.unraw().to_string());
             }
         }
         // Handle method calls like `var1.to_lowercase()`
@@ -564,7 +592,7 @@ fn find_parameters(expr: &syn::Expr, parameters: &mut HashSet<String>) {
     }
 }
 
-fn base_default_name(expr: &syn::Expr) -> Option<String> {
+fn base_default_name(expr: &syn::Expr) -> Option<syn::Ident> {
     // From `TextView::new(content)`, return `TextView`.
     // If the expression is not such a method call, bail.
     let func = match expr {
@@ -578,21 +606,20 @@ fn base_default_name(expr: &syn::Expr) -> Option<String> {
     };
 
     let struct_name_id = path.segments.len().checked_sub(2)?;
-    let ident = &path.segments[struct_name_id].ident;
-    Some(ident.to_string())
+    Some(path.segments[struct_name_id].ident.clone())
 }
 
 impl syn::parse::Parse for BlueprintAttributes {
     // Parse attributes for a blueprint. Ex:
     // #[blueprint(TextView::new(content), name="Text")]
-    fn parse(input: syn::parse::ParseStream<'_>) -> syn::parse::Result<Self> {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
         let base: syn::Expr = input.parse()?;
 
         let mut base_parameters = HashSet::new();
         find_parameters(&base, &mut base_parameters);
 
         // Compute name and parameters from the expression.
-        let mut name = base_default_name(&base).unwrap_or_default();
+        let mut name = base_default_name(&base);
 
         // We can't parse this as a regular nested meta.
         // Parse it as a list of `key = value` items.
@@ -600,12 +627,25 @@ impl syn::parse::Parse for BlueprintAttributes {
         while input.peek(syn::Token![,]) {
             let _comma: syn::Token![,] = input.parse()?;
             let path: syn::Path = input.parse()?;
-            let _equal: syn::Token![=] = input.parse()?;
-            if path.is_ident("name") {
-                let value: syn::LitStr = input.parse()?;
-                name = value.value();
+            if !path.is_ident("name") {
+                return Err(syn::Error::new_spanned(
+                    path,
+                    "unknown key: expected `name`",
+                ));
             }
+            let _equal: syn::Token![=] = input.parse()?;
+            let value: syn::LitStr = input.parse()?;
+            name = Some(value.parse_with(syn::Ident::parse_any).map_err(|_| {
+                syn::Error::new_spanned(&value, "the name of a blueprint must be an identifier")
+            })?);
         }
+
+        let name = name.ok_or_else(|| {
+            syn::Error::new_spanned(
+                &base,
+                "cannot find a name for this blueprint: add `, name = \"...\"`",
+            )
+        })?;
 
         Ok(BlueprintAttributes {
             base,
@@ -616,25 +656,39 @@ impl syn::parse::Parse for BlueprintAttributes {
 }
 
 pub fn blueprint(attrs: TokenStream, item: TokenStream) -> TokenStream {
-    let input = syn::parse_macro_input!(item as syn::Item);
+    expand(attrs, item).unwrap_or_else(syn::Error::into_compile_error)
+}
+
+fn check_not_generic(generics: &syn::Generics) -> syn::Result<()> {
+    if generics.params.is_empty() {
+        return Ok(());
+    }
+    Err(syn::Error::new_spanned(
+        generics,
+        "a blueprint cannot be generic",
+    ))
+}
+
+fn expand(attrs: TokenStream, item: TokenStream) -> syn::Result<TokenStream> {
+    let input: syn::Item = syn::parse2(item)?;
 
     // Parse the initial things given to the #[blueprint(...)] macro.
     // We expect:
     // Positional, first argument: an expression.
     // Optional, named arguments:
     // name = "BlueprintName"
-    let attributes = syn::parse_macro_input!(attrs as BlueprintAttributes);
+    let attributes: BlueprintAttributes = syn::parse2(attrs)?;
 
     // Either cursive or cursive_core are good roots.
     // Only look for actual dependencies here: `FoundCrate::Itself` means we are building the crate
     // itself (or one of its examples/tests), and there `::cursive` would not resolve.
     // If we can't find any, assume it's building cursive_core itself.
-    let root = match ["cursive", "cursive_core", "cursive-core"].into_iter().find_map(|name| {
-        match proc_macro_crate::crate_name(name) {
+    let root = match ["cursive", "cursive_core", "cursive-core"]
+        .into_iter()
+        .find_map(|name| match proc_macro_crate::crate_name(name) {
             Ok(proc_macro_crate::FoundCrate::Name(name)) => Some(name),
             _ => None,
-        }
-    }) {
+        }) {
         Some(name) => {
             let root = syn::Ident::new(&name, Span::call_site());
             quote! { ::#root }
@@ -650,9 +704,7 @@ pub fn blueprint(attrs: TokenStream, item: TokenStream) -> TokenStream {
 
     let builder = match &input {
         syn::Item::Enum(item) => {
-            if !item.generics.params.is_empty() {
-                panic!("expected non-generic struct");
-            }
+            check_not_generic(&item.generics)?;
 
             // Option A.1: enums are named after a data type (eg: String, Array, Object)
             // Option A.2: enums are using disjoint data types
@@ -670,34 +722,111 @@ pub fn blueprint(attrs: TokenStream, item: TokenStream) -> TokenStream {
             //     // Plan B: try enums one by one until one works
             //     unimplemented!();
             // }
-            parse_enum(item, &attributes.base_parameters, &attributes.base, &root).unwrap()
+            parse_enum(item, &attributes.base_parameters, &attributes.base, &root)?
         }
         syn::Item::Struct(item) => {
-            if !item.generics.params.is_empty() {
-                panic!("expected non-generic struct");
-            }
+            check_not_generic(&item.generics)?;
 
-            let struct_name = item.ident.to_string();
             parse_struct(
                 &item.fields,
                 &attributes.base_parameters,
-                &struct_name,
+                &item.ident,
                 &attributes.base,
                 &root,
-            )
-            .unwrap()
+            )?
         }
-        _ => panic!("Expected enum or struct"),
+        _ => {
+            return Err(syn::Error::new_spanned(
+                input,
+                "expected a struct or an enum",
+            ));
+        }
     };
 
-    let ident = syn::Ident::new(&attributes.name, Span::call_site());
-    let result = quote! {
-        #root::manual_blueprint!(#ident, |config, context| {
+    let name = &attributes.name;
+    Ok(quote! {
+        #root::manual_blueprint!(#name, |config, context| {
             Ok({ #builder })
         });
-    };
+    })
+}
 
-    // eprintln!("Res: {result}");
+#[cfg(test)]
+mod tests {
+    use super::expand;
+    use crate::builder::testing::{Diagnostic, diagnostic, tokens};
+    use proc_macro2::{Span, TokenStream, TokenTree};
 
-    result.into()
+    fn error(attrs: &str, item: &str) -> Diagnostic {
+        diagnostic(expand(tokens(attrs), tokens(item)))
+    }
+
+    fn field_error(attribute: &str) -> Diagnostic {
+        let item = format!("struct B {{ #[blueprint({attribute})] a: u64 }}");
+        error("V::new()", &item)
+    }
+
+    #[test]
+    fn a_setter_has_the_location_of_its_field() {
+        fn find(tokens: TokenStream, name: &str) -> Option<Span> {
+            tokens.into_iter().find_map(|token| match token {
+                TokenTree::Group(group) => find(group.stream(), name),
+                TokenTree::Ident(ident) if ident == name => Some(ident.span()),
+                _ => None,
+            })
+        }
+
+        for (item, setter, field) in [
+            ("struct B { first: u64 }", "set_first", "first"),
+            ("struct B { r#type: u64 }", "set_type", "r#type"),
+            ("struct B { on_a: Option<_> }", "set_on_a_cb", "on_a"),
+            ("enum B { Content(String) }", "set_content", "Content"),
+            ("enum B { Type(String) }", "set_type", "Type"),
+            ("enum B { Super(String) }", "set_super", "Super"),
+        ] {
+            let output = expand(tokens("V::new()"), tokens(item)).unwrap();
+            let span = find(output, setter).unwrap();
+            assert_eq!(span.source_text().as_deref(), Some(field));
+        }
+    }
+
+    #[test]
+    fn errors_point_at_the_mistake() {
+        for (attribute, code, message) in [
+            ("seter = add", "seter", "unknown key"),
+            ("config = 3", "3", "expected boolean literal"),
+            ("setter = |x| x", "|x| x", "expected a method"),
+            ("setter = V::add", "V::add", "expected a method"),
+            ("foreach = V::add(a)", "V::add(a)", "expected a method"),
+            ("setter = set_a, foreach = add", "add", "`foreach` cannot"),
+            ("callback = true, setter = add", "add", "`callback = true`"),
+        ] {
+            field_error(attribute).check(code, message);
+        }
+
+        for (attributes, code, message) in [
+            ("V::new(), nmae = \"X\"", "nmae", "unknown key"),
+            (
+                "V::new(), name = \"My View\"",
+                "\"My View\"",
+                "must be an identifier",
+            ),
+            ("make()", "make()", "cannot find a name"),
+        ] {
+            error(attributes, "struct B { a: u64 }").check(code, message);
+        }
+
+        for (item, code, message) in [
+            ("struct B<T> { a: T }", "<T>", "cannot be generic"),
+            ("enum B<T> { A(T) }", "<T>", "cannot be generic"),
+            (
+                "enum B { A(u64, u64) }",
+                "(u64, u64)",
+                "exactly one unnamed field",
+            ),
+            ("fn foo() {}", "fn foo() {}", "expected a struct or an enum"),
+        ] {
+            error("V::new()", item).check(code, message);
+        }
+    }
 }

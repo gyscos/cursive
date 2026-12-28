@@ -1,4 +1,4 @@
-use proc_macro::TokenStream;
+use proc_macro2::TokenStream;
 
 // When the builder feature is disabled, just remove the entire thing.
 pub fn blueprint(_: TokenStream, _: TokenStream) -> TokenStream {
