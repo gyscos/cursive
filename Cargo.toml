@@ -1,6 +1,9 @@
 [workspace]
 
-members = ["cursive", "cursive-core", "cursive-syntect", "cursive-macros"]
+members = ["cursive", "cursive-core", "cursive-syntect", "cursive-macros", "tests/view-crate"]
+# `view-crate` enables the `builder` feature of `cursive_core`. If it was here, all commands at the root
+# would use this feature.
+default-members = ["cursive", "cursive-core", "cursive-syntect", "cursive-macros"]
 resolver = "3"
 
 [profile.dev]

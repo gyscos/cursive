@@ -51,6 +51,8 @@ pub mod reexports {
 
 // use crate as cursive;
 
+#[doc(hidden)]
+pub use cursive_macros::__cursup;
 pub use cursive_macros::{blueprint, callback_helpers};
 
 #[macro_use]

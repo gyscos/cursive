@@ -270,7 +270,7 @@ macro_rules! wrap_impl {
 /// ```
 #[macro_export]
 macro_rules! inner_getters {
-    (self.$v:ident: $t:ty) => {
+    (self.$v:tt: $t:ty) => {
         /// Gets access to the inner view.
         pub fn get_inner(&self) -> &$t {
             &self.$v
@@ -308,6 +308,10 @@ mod tests {
     #[allow(dead_code, unused_variables)]
     fn tuple_struct() {
         struct BarView<T: View>(T);
+
+        impl<T: View> BarView<T> {
+            inner_getters!(self.0: T);
+        }
 
         impl<T: View> ViewWrapper for BarView<T> {
             wrap_impl!(self.0: T);
