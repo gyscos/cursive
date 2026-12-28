@@ -46,7 +46,8 @@ use unicode_width::UnicodeWidthStr;
 /// * `/(style){text}` uses a variable, or any expression that is `Into<Style>`.
 /// * `{name}`, `{name:>5}` or `{}` adds a value, like in `format!`. Named arguments and numbers, such as
 ///   `{0}`, are not supported. The value is never parsed as markup.
-/// * `{{` is a literal `{`. `}}` is a literal `}`, but not inside of a styled text.
+/// * `{{` is a literal `{`. `}}` is a literal `}`, but not inside of a styled text. Use `{}` with the
+///   value `'}'` there.
 ///
 /// So `/bold{{name}}` is the value of `name` in bold.
 ///
@@ -444,6 +445,16 @@ mod tests {
             [1, 2].len(),
         );
         assert_eq!(text.source(), "  1.5|a   |Some(3)|   1.5|{1.5}|2");
+
+        let (width1, precision) = (5, 1);
+        let text = crate::cursup!(
+            "{:.*}|/bold{{value:.*}|{value:>width1$.precision$}{}}",
+            2,
+            3.12345,
+            2,
+            '}'
+        );
+        assert_eq!(text.source(), "3.12|1.50|  1.5}");
     }
 
     #[test]
@@ -458,6 +469,15 @@ mod tests {
         let mut expected = StyledString::plain("(a)/(b) ");
         expected.append_styled("c", BaseColor::Blue.dark());
         assert_eq!(crate::cursup!("(a)/(b) /(theme.colors[i]){c}"), expected);
+
+        fn pick(names: [&str; 2], last: char) -> Color {
+            assert_eq!((names, last), ([")", "\"("], '('));
+            BaseColor::Blue.dark()
+        }
+        assert_eq!(
+            crate::cursup!(r#"(a)/(b) /(pick([")", "\"("], '(')){c}"#),
+            expected
+        );
     }
 
     #[test]

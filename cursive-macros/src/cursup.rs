@@ -19,9 +19,10 @@ const BASE_COLORS: &[&str] = &[
     "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white",
 ];
 
+/// These have no version in camel case.
+const LOWERCASE_COLORS: &[&str] = &["default", "parent"];
+
 const OTHER_COLORS: &[&str] = &[
-    "default",
-    "parent",
     "inherit_parent",
     "background",
     "shadow",
@@ -76,6 +77,7 @@ fn is_color(value: &str) -> bool {
         .or_else(|| value.strip_prefix("dark_"))
         .unwrap_or(value);
     BASE_COLORS.iter().any(|name| is_name(base, name))
+        || LOWERCASE_COLORS.contains(&value)
         || OTHER_COLORS.iter().any(|name| is_name(value, name))
         || is_hex_color(value)
 }
@@ -191,9 +193,18 @@ impl<'a> Generator<'a> {
             return self.error("a value has no `}` at its end");
         };
         self.rest = rest;
-        if value.is_empty() || value.starts_with(':') {
+        let (name, options) = value.split_once(':').unwrap_or((value, ""));
+        // Each segment has its own `format!`, so a number would not mean the same argument.
+        if is_number(name) || options.split('$').rev().skip(1).any(ends_with_number) {
+            return self.error(format!(
+                "`{{{value}}}` uses the number of an argument: use `{{}}` or a name"
+            ));
+        }
+        // `.*` takes the precision from the arguments, before the value.
+        let args = usize::from(options.contains(".*")) + usize::from(name.is_empty());
+        for _ in 0..args {
             let Some(arg) = self.args.next() else {
-                return self.error("missing a value for `{}`");
+                return self.error(format!("missing a value for `{{{value}}}`"));
             };
             self.segment.args.push(arg);
         }
@@ -227,16 +238,7 @@ impl<'a> Generator<'a> {
 
     /// Reads a style such as `(color){`, where `color` is an expression.
     fn read_computed_style(&mut self) -> syn::Result<Option<TokenStream>> {
-        let mut depth = 0;
-        let end = self.rest.find(|c| {
-            depth += match c {
-                '(' => 1,
-                ')' => -1,
-                _ => 0,
-            };
-            depth == 0
-        });
-        let Some((style, rest)) = end.and_then(|end| {
+        let Some((style, rest)) = closing_parenthesis(self.rest).and_then(|end| {
             let rest = self.rest[end..].strip_prefix("){")?;
             Some((&self.rest[1..end], rest))
         }) else {
@@ -273,6 +275,43 @@ impl<'a> Generator<'a> {
             text.append_styled(::std::format!(#format #(, #args)*), #style);
         });
     }
+}
+
+fn is_number(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Tells if the last word of `value` is a number.
+fn ends_with_number(value: &str) -> bool {
+    let word = value.rsplit(|c: char| !c.is_alphanumeric() && c != '_');
+    word.take(1).any(is_number)
+}
+
+/// Finds the end of the expression in parentheses at the start of `text`.
+///
+/// This ignores the parentheses in strings and characters.
+fn closing_parenthesis(text: &str) -> Option<usize> {
+    let mut depth = 0;
+    let mut chars = text.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth == 1 => return Some(i),
+            ')' => depth -= 1,
+            '"' => loop {
+                match chars.next()?.1 {
+                    '"' => break,
+                    '\\' => drop(chars.next()),
+                    _ => (),
+                }
+            },
+            '\'' if text[i..].starts_with("'('") || text[i..].starts_with("')'") => {
+                chars.nth(1);
+            }
+            _ => (),
+        }
+    }
+    None
 }
 
 /// Changes the location of all tokens, so they can use the variables at this location.
@@ -350,7 +389,20 @@ mod tests {
             ),
             (quote!(c "{a"), "a value has no `}` at its end"),
             (quote!(c "a {}"), "missing a value for `{}`"),
+            (quote!(c "a {:.*}" (2)), "missing a value for `{:.*}`"),
             (quote!(c "a" (b)), "no `{}` uses this value"),
+            (
+                quote!(c "/Default{a}"),
+                "unknown style `Default` in `/Default{`",
+            ),
+            (
+                quote!(c "{} {0}" (b)),
+                "`{0}` uses the number of an argument: use `{}` or a name",
+            ),
+            (
+                quote!(c "{a:>1$}" (b)),
+                "`{a:>1$}` uses the number of an argument: use `{}` or a name",
+            ),
             (quote!(c "/(){a}"), "missing a style in `/(){`"),
         ] {
             assert_eq!(error(input.clone()), expected, "{input}");
