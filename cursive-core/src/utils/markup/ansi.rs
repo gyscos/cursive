@@ -215,19 +215,11 @@ fn set_effect(style: &mut Style, effect: Effect, on: bool) {
     };
 }
 
-/// Resets the style, as SGR `0` does: no effect, terminal default colors.
-fn reset_style(style: &mut Style) {
-    for effect in enumset::EnumSet::<Effect>::all() {
-        set_effect(style, effect, false);
-    }
-    style.color.front = Color::TerminalDefault.into();
-    style.color.back = Color::TerminalDefault.into();
-}
-
 /// Applies a single SGR attribute.
 fn apply_sgr_code(style: &mut Style, code: u16) {
     match code {
-        0 => reset_style(style),
+        // The text looks like the text before any code: it uses the style of the view.
+        0 => *style = Style::default(),
         // Bold and dim are independent: only `22` turns them off.
         1 => set_effect(style, Effect::Bold, true),
         2 => set_effect(style, Effect::Dim, true),
@@ -429,12 +421,6 @@ mod tests {
         style
     }
 
-    fn reset() -> Style {
-        let mut style = Style::default();
-        reset_style(&mut style);
-        style
-    }
-
     #[test]
     fn plain_text() {
         assert_eq!(
@@ -450,7 +436,7 @@ mod tests {
             vec![
                 span("a", Style::default()),
                 span("b", front(BaseColor::Red.dark())),
-                span("c", reset()),
+                span("c", Style::default()),
             ]
         );
     }
@@ -485,7 +471,7 @@ mod tests {
             spans("\x1b[48;5;52mx\x1b[0K\x1b[0my"),
             vec![
                 span("x", back(Color::from_256colors(52))),
-                span("y", reset()),
+                span("y", Style::default()),
             ]
         );
         assert_eq!(
@@ -503,7 +489,10 @@ mod tests {
     fn rgb_and_reset_without_parameters() {
         assert_eq!(
             spans("\x1b[38;2;1;2;3mé\x1b[mz"),
-            vec![span("é", front(Color::Rgb(1, 2, 3))), span("z", reset()),]
+            vec![
+                span("é", front(Color::Rgb(1, 2, 3))),
+                span("z", Style::default()),
+            ]
         );
     }
 
@@ -658,12 +647,12 @@ mod tests {
                 ("d", Effect::Italic.into()),
                 // SGR 23 turns italic off.
                 ("e", Default::default()),
-                // SGR 0 resets every effect.
-                ("f", Default::default()),
+                // SGR 0 returns to the parent style.
+                ("f", Effect::Bold | Effect::Italic),
             ]
         );
-        // SGR 0 also resets the colors to the terminal default.
-        assert_eq!(resolved[5].1.color, ColorPair::terminal_default());
+        // Text after SGR 0 looks like text before any code, also for the colors.
+        assert_eq!(resolved[5].1, parent);
 
         // Bold and dim can be on at the same time.
         let both: Vec<_> = parse("\x1b[1;2mx")
