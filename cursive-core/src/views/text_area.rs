@@ -256,8 +256,8 @@ impl TextArea {
 
         assert!(!self.rows.is_empty());
 
-        // Text that can't fit at all (wider than a whole row) is left out
-        // of the rows: an offset there counts as the first row.
+        // An offset in text too wide to fit belongs to the preceding row,
+        // or the first row if there is none.
         self.rows
             .iter()
             .enumerate()
@@ -267,23 +267,18 @@ impl TextArea {
             .unwrap_or(0)
     }
 
-    fn col_at(&self, byte_offset: usize) -> usize {
-        let row_id = self.row_at(byte_offset);
-        let row = self.rows[row_id];
-        // Number of cells to the left of the cursor
-        self.content
-            .get(row.start..byte_offset)
-            .map_or(0, UnicodeWidthStr::width)
-    }
-
     /// Finds the row containing the cursor
     fn selected_row(&self) -> usize {
         assert!(!self.rows.is_empty(), "Rows should never be empty.");
         self.row_at(self.cursor)
     }
 
-    fn selected_col(&self) -> usize {
-        self.col_at(self.cursor)
+    // A grapheme wider than the view can be left out of the rows. Clamp
+    // the displayed cursor to the row without moving the actual edit point.
+    fn split_at_cursor(&self, row: usize) -> (&str, &str) {
+        let row = &self.rows[row];
+        let cursor = self.cursor.clamp(row.start, row.end);
+        self.content[row.start..row.end].split_at(cursor - row.start)
     }
 
     fn page_up(&mut self) {
@@ -305,7 +300,7 @@ impl TextArea {
         }
 
         // Number of cells to the left of the cursor
-        let x = self.col_at(self.cursor);
+        let x = self.split_at_cursor(row_id).0.width();
 
         let prev_row = self.rows[row_id - 1];
         let prev_text = &self.content[prev_row.start..prev_row.end];
@@ -318,7 +313,7 @@ impl TextArea {
         if row_id + 1 == self.rows.len() {
             return;
         }
-        let x = self.col_at(self.cursor);
+        let x = self.split_at_cursor(row_id).0.width();
 
         let next_row = self.rows[row_id + 1];
         let next_text = &self.content[next_row.start..next_row.end];
@@ -561,18 +556,13 @@ impl View for TextArea {
             });
 
             if printer.focused && i == self.selected_row() {
-                let cursor_offset = self.cursor - row.start;
-                let c = if cursor_offset == text.len() {
-                    printer.theme.glyphs.edit_filler()
-                } else {
-                    text[cursor_offset..]
-                        .graphemes(true)
-                        .next()
-                        .expect("Found no char!")
-                };
-                let offset = text[..cursor_offset].width();
+                let (before, after) = self.split_at_cursor(i);
+                let c = after
+                    .graphemes(true)
+                    .next()
+                    .unwrap_or_else(|| printer.theme.glyphs.edit_filler());
                 printer.with_style(cursor_style, |printer| {
-                    printer.print((offset, 0), c);
+                    printer.print((before.width(), 0), c);
                 });
             }
         });
@@ -678,20 +668,13 @@ impl View for TextArea {
     }
 
     fn important_area(&self, _: Vec2) -> Rect {
-        // The important area is a single character
-        let char_width = if self.cursor >= self.content.len() {
-            // If we're are the end of the content, it'll be a space
-            1
-        } else {
-            // Otherwise it's the selected grapheme
-            self.content[self.cursor..]
-                .graphemes(true)
-                .next()
-                .unwrap()
-                .width()
-        };
-
-        Rect::from_size((self.selected_col(), self.selected_row()), (char_width, 1))
+        let row = self.selected_row();
+        let (before, after) = self.split_at_cursor(row);
+        let width = after
+            .graphemes(true)
+            .next()
+            .map_or(1, UnicodeWidthStr::width);
+        Rect::from_size((before.width(), row), (width, 1))
     }
 }
 
@@ -719,6 +702,36 @@ mod tests {
             area.inactive_style,
             PaletteStyle::EditableTextInactive.into()
         );
+    }
+
+    #[test]
+    fn cursor_on_skipped_wide_grapheme() {
+        use crate::{buffer::PrintBuffer, theme::Theme};
+        use std::cell::RefCell;
+
+        let size = Vec2::new(1, 6);
+        let theme = Theme::default();
+        let buffer = RefCell::new(PrintBuffer::new());
+        buffer.borrow_mut().resize(size);
+
+        // The skipped grapheme can be before the first row or between rows.
+        for (text, after_delete) in [("中a", "a"), ("b中！a", "b中a")] {
+            let mut area = TextArea::new().content(text);
+            area.layout(size);
+            area.on_event(Event::Ctrl(Key::End));
+            area.on_event(Event::Key(Key::Left));
+            area.on_event(Event::Key(Key::Left));
+            area.draw(&Printer::new(size, &theme, &buffer));
+
+            let cursor = area.important_area(size);
+            assert_eq!(cursor.width(), 1);
+            assert_eq!(
+                buffer.borrow().cell_text(cursor.top_left()),
+                Some(theme.glyphs.edit_filler())
+            );
+            area.on_event(Event::Key(Key::Del));
+            assert_eq!(area.get_content(), after_delete);
+        }
     }
 
     #[test]
