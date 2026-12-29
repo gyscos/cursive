@@ -18,6 +18,6 @@
 //! * [`functions`] lists the names that start with `$`, such as `$concat`. An application can also
 //!   store variables, which use the same syntax.
 //!
-//! A variable can replace the value of any key, such as `title: $title`.
+//! A variable can replace a value, such as `title: $title`.
 
 crate::document_blueprints!(crate::views);

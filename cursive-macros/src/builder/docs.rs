@@ -3,7 +3,7 @@
 //! `#[blueprint]` only sees one type. To also use the docs of the views and of their setters, this
 //! reads the source files of the crate.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -48,7 +48,7 @@ fn expand(input: TokenStream, sources: &Sources) -> syn::Result<TokenStream> {
     let groups = pages.0.iter().map(|(group, pages)| {
         let name = syn::Ident::new(group.module(), Span::call_site());
         let docs = group.docs();
-        let pages = pages.iter().map(|(name, docs)| {
+        let pages = pages.iter().map(|(name, Page { docs, .. })| {
             let name = local_ident(name, Span::call_site());
             quote! {
                 #[doc = #docs]
@@ -89,7 +89,7 @@ impl Group {
         match self {
             Self::Views => {
                 "Views, such as `TextView: {content: Hello}`.\n\n\
-                 Every view that has keys also accepts `with`, a list of wrappers."
+                 Every view also accepts the key `with`, a list of wrappers."
             }
             Self::Wrappers => {
                 "Wrappers, for the `with` list of a view.\n\n\
@@ -103,34 +103,49 @@ impl Group {
     }
 }
 
-/// The text of each page, by the name of its module.
+struct Page {
+    /// The name in a config, such as `Dialog.info`.
+    config_name: String,
+    docs: String,
+}
+
+/// The pages, by the name of their module.
 #[derive(Default)]
-struct Pages(BTreeMap<Group, BTreeMap<String, String>>);
+struct Pages(BTreeMap<Group, BTreeMap<String, Page>>);
 
 impl Pages {
-    fn add(&mut self, group: Group, name: &str, text: String) {
-        let name = name.replace(|c: char| !c.is_alphanumeric() && c != '_', "_");
-        if syn::parse_str::<syn::Ident>(&format!("r#{name}")).is_err() && name != "self" {
+    fn add(&mut self, group: Group, config_name: &str, docs: String) {
+        let mut name = config_name.replace(|c: char| !c.is_alphanumeric() && c != '_', "_");
+        if name.starts_with(char::is_numeric) {
+            name.insert(0, '_');
+        }
+        let is_keyword = matches!(&*name, "self" | "super" | "crate");
+        if !is_keyword && syn::parse_str::<syn::Ident>(&format!("r#{name}")).is_err() {
             return;
         }
-        // Several definitions can have the same name, with different `cfg` attributes.
+
         let pages = self.0.entry(group).or_default();
-        pages.entry(name).or_insert(text);
+        // Other names can have the same module name, such as `a.b` and `a_b`.
+        while pages
+            .get(&name)
+            .is_some_and(|page| page.config_name != config_name)
+        {
+            name.push('_');
+        }
+        // Several definitions can have the same name, with different `cfg` attributes.
+        pages.entry(name).or_insert_with(|| Page {
+            config_name: config_name.to_string(),
+            docs,
+        });
     }
 }
 
 /// Reads the source files of the crate that contains this file.
 fn source_files(path: &Path) -> Vec<(PathBuf, String)> {
-    let src = path.ancestors().skip(1).find(|dir| {
-        dir.file_name().is_some_and(|name| name == "src")
-            && dir.with_file_name("Cargo.toml").exists()
-    });
     let mut paths = Vec::new();
-    match (src, path.parent()) {
-        (Some(src), _) => find_files(src, &mut paths),
-        (None, Some(dir)) if path.ends_with("main.rs") => find_files(dir, &mut paths),
-        // Each file in `examples` or `tests` is a crate.
-        _ => paths.push(path.to_path_buf()),
+    match crate_dir(path) {
+        Some(dir) => find_files(&dir, &mut paths),
+        None => paths.push(path.to_path_buf()),
     }
     paths.sort();
     paths
@@ -140,6 +155,23 @@ fn source_files(path: &Path) -> Vec<(PathBuf, String)> {
             Some((path, text))
         })
         .collect()
+}
+
+/// Returns the directory with the source of a crate, or `None` if the crate is a single file.
+fn crate_dir(path: &Path) -> Option<PathBuf> {
+    let package = path
+        .ancestors()
+        .skip(1)
+        .find(|dir| dir.join("Cargo.toml").exists())?;
+    let inside = path.strip_prefix(package).ok()?;
+    for targets in ["src/bin", "examples", "tests", "benches"] {
+        // Each file, and each directory, is a crate.
+        if let Ok(target) = inside.strip_prefix(targets) {
+            let dir = package.join(targets).join(target.iter().next()?);
+            return (dir != path).then_some(dir);
+        }
+    }
+    inside.starts_with("src").then(|| package.join("src"))
 }
 
 fn find_files(dir: &Path, paths: &mut Vec<PathBuf>) {
@@ -171,20 +203,30 @@ impl Sources {
             let module = path.with_extension("");
             tests.iter().any(|test| module.starts_with(test))
         };
-        // To parse a file is slow, so ignore the ones without any blueprint or config type.
-        let files = files
+        // To parse a file is slow, so ignore the ones without any blueprint, config type or view.
+        let (main, others): (Vec<_>, Vec<_>) = files
             .iter()
-            .filter(|(path, text)| {
-                (text.contains("blueprint") || text.contains("Resolvable")) && !is_test(path)
-            })
-            .filter_map(|(_, text)| syn::parse_file(text).ok())
-            .map(|file| {
-                let mut items = Vec::new();
-                flatten(file.items, &mut items);
-                items
-            })
-            .collect();
-        Self { files }
+            .filter(|(path, _)| !is_test(path))
+            .map(|(_, text)| &**text)
+            .partition(|text| text.contains("blueprint") || text.contains("Resolvable"));
+        let mut result = Self {
+            files: main.into_iter().filter_map(parse_items).collect(),
+        };
+        let views = result.views();
+        let others = others.into_iter().filter(|text| defines_any(text, &views));
+        result.files.extend(others.filter_map(parse_items));
+        result
+    }
+
+    /// Returns the names of the views that the blueprints build.
+    fn views(&self) -> BTreeSet<String> {
+        let attributes = self.items().filter_map(|(_, item)| {
+            let tokens = blueprint_attribute(attributes(item))?;
+            syn::parse2::<BlueprintAttributes>(tokens.clone()).ok()
+        });
+        attributes
+            .filter_map(|attributes| Some(Constructor::find(&attributes.base)?.view))
+            .collect()
     }
 
     /// Returns all items, with the index of their file.
@@ -253,6 +295,22 @@ impl Sources {
     }
 }
 
+/// Returns the items of a file, without the tests.
+fn parse_items(text: &str) -> Option<Vec<syn::Item>> {
+    let mut items = Vec::new();
+    flatten(syn::parse_file(text).ok()?.items, &mut items);
+    Some(items)
+}
+
+/// Checks if a file can contain one of these types, or its methods.
+fn defines_any(text: &str, types: &BTreeSet<String>) -> bool {
+    text.lines().any(|line| {
+        let mut words = line.split(|c: char| !c.is_alphanumeric() && c != '_');
+        words.any(|word| matches!(word, "struct" | "enum" | "type" | "impl"))
+            && words.any(|word| types.contains(word))
+    })
+}
+
 /// How a type implements `Resolvable`.
 enum ConfigType<'a> {
     /// Contains the docs of the implementation.
@@ -283,10 +341,14 @@ fn test_modules(path: &Path, text: &str) -> Vec<PathBuf> {
         Some(parent) if is_root => parent.to_path_buf(),
         _ => path.with_extension(""),
     };
-    text.split("#[cfg(test)]")
+    text.split("#[cfg(")
         .skip(1)
         .filter_map(|rest| {
+            let (condition, rest) = rest.split_once(")]")?;
             let (name, _) = rest.trim_start().strip_prefix("mod ")?.split_once(';')?;
+            if !needs_test(&syn::parse_str(condition).ok()?) {
+                return None;
+            }
             syn::parse_str::<syn::Ident>(name).ok()?;
             Some(dir.join(name))
         })
@@ -297,7 +359,7 @@ fn test_modules(path: &Path, text: &str) -> Vec<PathBuf> {
 fn flatten(items: Vec<syn::Item>, result: &mut Vec<syn::Item>) {
     for item in items {
         match item {
-            syn::Item::Mod(module) if is_test(&module.attrs) => (),
+            item if is_test(attributes(&item)) => (),
             syn::Item::Mod(module) => {
                 flatten(module.content.map(|(_, items)| items).unwrap_or_default(), result);
             }
@@ -310,9 +372,33 @@ fn is_test(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|attr| {
         attr.path().is_ident("cfg")
             && attr
-                .parse_args::<syn::Path>()
-                .is_ok_and(|condition| condition.is_ident("test"))
+                .parse_args()
+                .is_ok_and(|condition| needs_test(&condition))
     })
+}
+
+/// Checks if a `cfg` condition is only true in tests, such as `test` or `all(test, unix)`.
+fn needs_test(condition: &syn::Meta) -> bool {
+    match condition {
+        syn::Meta::Path(path) => path.is_ident("test"),
+        syn::Meta::List(list) if list.path.is_ident("all") => list
+            .parse_args_with(Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated)
+            .is_ok_and(|conditions| conditions.iter().any(needs_test)),
+        _ => false,
+    }
+}
+
+/// Returns the attributes of an item that the docs can use.
+fn attributes(item: &syn::Item) -> &[syn::Attribute] {
+    match item {
+        syn::Item::Enum(item) => &item.attrs,
+        syn::Item::Impl(item) => &item.attrs,
+        syn::Item::Macro(item) => &item.attrs,
+        syn::Item::Mod(item) => &item.attrs,
+        syn::Item::Struct(item) => &item.attrs,
+        syn::Item::Type(item) => &item.attrs,
+        _ => &[],
+    }
 }
 
 /// Returns the arguments of `#[blueprint(...)]`, if any.
@@ -404,6 +490,16 @@ fn remove_links(text: &str) -> String {
             break;
         };
         let (label, after) = (&rest[1..end], &rest[end + 1..]);
+        if let Some(target) = after.strip_prefix(": ")
+            && (result.is_empty() || result.ends_with('\n'))
+        {
+            // `[label]: target` defines the target of a link.
+            let (target, after) = target.split_once('\n').unwrap_or((target, ""));
+            if !target.trim().contains(' ') {
+                rest = after;
+                continue;
+            }
+        }
         let target = after
             .strip_prefix('(')
             .and_then(|target| target.split_once(')'))
@@ -449,6 +545,22 @@ fn first_paragraph(docs: &str) -> String {
         .take_while(|line| !line.is_empty() && !line.starts_with("```"))
         .collect();
     lines.join(" ")
+}
+
+/// Adds a sentence. Without a simple paragraph at the end, this starts a new paragraph.
+fn add_sentence(docs: &str, separator: &str, sentence: &str) -> String {
+    let is_block = |line: &str| {
+        line.starts_with(['*', '-', '+', '#', '|', '>', '`', '~'])
+            || line.starts_with(|c: char| c.is_ascii_digit())
+    };
+    let is_paragraph = |line: &str| !line.is_empty() && !is_block(line);
+    if docs.is_empty() {
+        sentence.to_string()
+    } else if docs.lines().map(str::trim).all(is_paragraph) {
+        format!("{docs}{separator}{sentence}")
+    } else {
+        format!("{docs}\n\n{sentence}")
+    }
 }
 
 /// Adds spaces to all lines, except the first one.
@@ -673,7 +785,7 @@ impl Writer<'_> {
             );
         }
         if text.is_empty() {
-            text += "Only the name, without keys.\n";
+            text += "No keys.\n";
         }
         Ok(text)
     }
@@ -705,14 +817,16 @@ impl Writer<'_> {
             }
         }
         if method.is_public && self.has_links {
-            about += &format!(" See [`{setter}`](super::{view}::{setter}).");
+            let link = format!("See [`{setter}`](super::{view}::{setter}).");
+            return add_sentence(&about, " ", &link);
         }
-        about.trim_start().to_string()
+        about
     }
 
     fn describe_key(&self, file: usize, key: &Key<'_>, depth: usize) -> String {
-        // A list without any value is empty.
-        let is_list = type_name(key.ty).is_some_and(|name| name == "Vec");
+        // A collection without any value is empty.
+        let is_list = key.is_config
+            && type_name(key.ty).is_some_and(|name| name == "Vec" || name == "HashMap");
         let presence = match key.default {
             Some(default) => format!("default: `{}`", default_value(default)),
             None if is_list || is_option_type(key.ty).is_some() => "optional".to_string(),
@@ -723,9 +837,6 @@ impl Writer<'_> {
         } else {
             "a variable.".to_string()
         };
-        let value = indent(&value);
-
-        let about = indent(&key.about);
         let label = match key.name {
             Some(name) => format!("`{name}` ({presence})"),
             // Some types accept an empty value.
@@ -734,11 +845,12 @@ impl Writer<'_> {
             }
             None => format!("The value ({presence})"),
         };
-        if about.is_empty() {
-            format!("* {label}: {value}\n")
+        let text = if key.about.is_empty() {
+            value
         } else {
-            format!("* {label}: {about}\\\n  Accepts: {value}\n")
-        }
+            add_sentence(&key.about, "\\\n", &format!("Accepts: {value}"))
+        };
+        format!("* {label}: {}\n", indent(&text))
     }
 
     /// Describes the config for a type.
@@ -824,7 +936,7 @@ fn add_macro(mac: &syn::Macro, pages: &mut Pages) -> syn::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Pages, Sources, Writer, first_paragraph, remove_links, source_files};
+    use super::{Pages, Sources, Writer, crate_dir, first_paragraph, remove_links, source_files};
     use std::path::{Path, PathBuf};
 
     /// Returns `group/name: text` for each page of a crate with these files.
@@ -845,7 +957,7 @@ mod tests {
         let pages = pages.0.into_iter().flat_map(|(group, pages)| {
             pages
                 .into_iter()
-                .map(move |(name, text)| (format!("{}/{name}", group.module()), text))
+                .map(move |(name, page)| (format!("{}/{name}", group.module()), page.docs))
         });
         pages.collect()
     }
@@ -920,7 +1032,7 @@ mod tests {
             pages(&[
                 ("src/blueprints.rs", blueprint),
                 ("src/config.rs", types),
-                ("src/frame.rs", &format!("{FRAME} // blueprint")),
+                ("src/frame.rs", FRAME),
             ]),
             [
                 (
@@ -950,9 +1062,66 @@ mod tests {
         assert_eq!(
             text,
             "The docs of the blueprint.\n\nView: `Text`\n\n# Config\n\n\
-             Only the name, without keys.\n\nOr:\n\n\
+             No keys.\n\nOr:\n\n\
              * The value (optional): a text.\n\nOr:\n\n\
              * `size` (**required**): a whole number, 0 or more.\n"
+        );
+    }
+
+    #[test]
+    fn a_long_comment_does_not_mix_with_the_values() {
+        let blueprint = r#"
+            #[blueprint(Frame::new())]
+            struct Blueprint {
+                /// The title:
+                ///
+                /// ```yaml
+                /// title: a
+                /// ```
+                title: String,
+            }
+        "#;
+        let pages = pages(&[("src/lib.rs", &format!("{FRAME}{blueprint}"))]);
+        let (_, keys) = pages[0].1.split_once("# Config\n\n").unwrap();
+        assert_eq!(
+            keys,
+            "* `title` (**required**): The title:\n  \n  ```yaml\n  title: a\n  ```\n  \n  \
+             See [`set_title`](super::Frame::set_title).\n  \n  Accepts: a text.\n"
+        );
+    }
+
+    #[test]
+    fn a_collection_from_a_variable_is_required() {
+        let blueprint = r#"
+            #[blueprint(V::new())]
+            struct Blueprint {
+                a: Vec<u8>,
+                b: HashMap<String, u8>,
+                #[blueprint(config = false)]
+                c: Vec<u8>,
+            }
+        "#;
+        let pages = pages(&[("src/lib.rs", blueprint)]);
+        let text = &pages[0].1;
+        for key in ["`a` (optional)", "`b` (optional)", "`c` (**required**)"] {
+            assert!(text.contains(key), "{key}: {text}");
+        }
+    }
+
+    #[test]
+    fn similar_names_have_their_own_page() {
+        let source = r#"
+            fn_blueprint!("a.b", f);
+            fn_blueprint!("a_b", f);
+            fn_blueprint!("1st", f);
+            #[cfg(unix)]
+            fn_blueprint!("c", f);
+            #[cfg(windows)]
+            fn_blueprint!("c", f);
+        "#;
+        assert_eq!(
+            names(&[("src/lib.rs", source)]),
+            ["functions/_1st", "functions/a_b", "functions/a_b_", "functions/c"]
         );
     }
 
@@ -991,6 +1160,10 @@ mod tests {
         let lib = format!(
             "{} mod inner {{ {} }} #[cfg(test)] mod tests {{ {} }}
             #[cfg(test)]
+            manual_blueprint!(Direct, f);
+            #[cfg(all(test, feature = \"a\"))]
+            mod inline {{ manual_blueprint!(All, f); }}
+            #[cfg(all(unix, test))]
             mod checks;
             #[blueprint(V::new())] struct B {{ #[blueprint(unknown = 1)] a: u8 }}",
             blueprint("A"),
@@ -1018,6 +1191,8 @@ mod tests {
             ("[a](https://b.c) [d]", "[a](https://b.c) d"),
             ("[[a]](b) [c", "[a] [c"),
             ("an unclosed ` [a]", "an unclosed ` a"),
+            ("[a]\n\n[a]: b::C\nd", "a\n\nd"),
+            ("[a]: one of these", "a: one of these"),
         ] {
             assert_eq!(remove_links(text), expected, "{text}");
         }
@@ -1036,8 +1211,22 @@ mod tests {
         let has = |name: &str| files.iter().any(|(path, _)| *path == src.join(name));
         assert!(has("lib.rs") && has("builder/docs.rs"));
 
-        // An example or a test is a crate with a single file.
-        let test = src.with_file_name("Cargo.toml");
-        assert_eq!(source_files(&test).len(), 1);
+    }
+
+    #[test]
+    fn finds_the_directory_of_a_crate() {
+        let package = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for (path, expected) in [
+            ("src/lib.rs", Some("src")),
+            ("src/builder/docs.rs", Some("src")),
+            ("src/bin/app.rs", None),
+            ("src/bin/app/views/a.rs", Some("src/bin/app")),
+            ("examples/app.rs", None),
+            ("examples/app/blueprints.rs", Some("examples/app")),
+            ("build.rs", None),
+        ] {
+            let expected = expected.map(|dir| package.join(dir));
+            assert_eq!(crate_dir(&package.join(path)), expected, "{path}");
+        }
     }
 }

@@ -1120,7 +1120,7 @@ fn with_content_ignores_a_missing_view() {
 #[test]
 fn the_values_in_the_docs_are_accepted() {
     let context = Context::new();
-    let gradient = json!({"start": "#000000", "end": "#ffffff"});
+    let gradient = json!({"start": "black", "end": "#ffffff"});
     let red = "#ff0000";
 
     for (view, key, values) in [
@@ -1227,7 +1227,7 @@ fn the_values_in_the_docs_are_accepted() {
             json!([
                 {"radial": {"center": [1, 1], "gradient": gradient}},
                 {"angled": {"angle_deg": 45, "gradient": "rainbow"}},
-                {"angled": {"angle_rad": 1, "gradient": [red, red]}},
+                {"angled": {"angle_rad": 1, "gradient": [red, "red", [18, 171, 0]]}},
                 {"bilinear": {
                     "top_left": red, "top_right": red, "bottom_left": red, "bottom_right": red,
                 }},

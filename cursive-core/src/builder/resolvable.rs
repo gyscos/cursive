@@ -832,7 +832,10 @@ impl Resolvable for crate::style::Rgb<u8> {
 /// * `angled`: `{angle_deg, gradient}` or `{angle_rad, gradient}`
 /// * `bilinear`: `{top_left, top_right, bottom_left, bottom_right}`, with a color for each corner
 ///
-/// A `gradient` is a list of colors, `{start: "#000000", end: "#ffffff"}`, `rainbow` or `black_to_white`.
+/// A `gradient` is a list of colors, `{start: black, end: "#ffffff"}`, `rainbow` or `black_to_white`.
+///
+/// Each color is an RGB color, such as `"#12ab00"`, `[18, 171, 0]` or `red`. Other names, such as
+/// `light blue` or `highlight`, are not possible.
 impl Resolvable for crate::style::gradient::Dynterpolator {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error>
     where

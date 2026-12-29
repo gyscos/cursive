@@ -1205,6 +1205,7 @@ struct Blueprint {
     on_select: Option<_>,
     on_submit: Option<_>,
 
+    /// The items. The label of each item is also its value.
     #[blueprint(foreach = add_item_str)]
     items: Vec<String>,
 }
