@@ -10,6 +10,10 @@ enum CoordinateSystem {
 }
 
 /// Wraps a view and applies a gradient to it.
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`GradientView`](crate::blueprints::views::GradientView)"
+)]
 pub struct GradientView<T, I> {
     view: T,
     interpolator: I,

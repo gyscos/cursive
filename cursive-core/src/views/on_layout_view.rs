@@ -3,6 +3,10 @@ use crate::{Vec2, View, view::ViewWrapper};
 type Callback<V> = dyn FnMut(&mut V, Vec2) + Send + Sync;
 
 /// View wrapper overriding the `View::layout` method.
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`OnLayoutView`](crate::blueprints::views::OnLayoutView)"
+)]
 pub struct OnLayoutView<V> {
     view: V,
     on_layout: Box<Callback<V>>,

@@ -28,6 +28,10 @@ use std::ops::Deref;
 ///     .child(TextArea::new().fixed_size((20, 5)))
 ///     .child(Button::new("Ok", |s| s.quit()));
 /// ```
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`LinearLayout`](crate::blueprints::views::LinearLayout)"
+)]
 pub struct LinearLayout {
     children: Vec<Child>,
     orientation: direction::Orientation,

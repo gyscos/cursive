@@ -69,6 +69,10 @@ enum FocusState {
 }
 
 /// Displays a list of elements.
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`ListView`](crate::blueprints::views::ListView)"
+)]
 pub struct ListView {
     children: Vec<ListChild>,
 
@@ -870,6 +874,7 @@ impl View for ListView {
     }
 }
 
+/// `delimiter`, or `{label: Name, view: EditView}`.
 impl Resolvable for ListChild {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
         if config.as_str() == Some("delimiter") {

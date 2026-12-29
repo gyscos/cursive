@@ -24,6 +24,7 @@ pub enum DialogFocus {
     Button(usize),
 }
 
+/// `content`, or `{Button: 0}` for the first button.
 #[cfg(feature = "builder")]
 impl crate::builder::Resolvable for DialogFocus {
     fn from_config(
@@ -125,6 +126,10 @@ impl Navigation {
 /// # use cursive_core::views::{Dialog,TextView};
 /// let dialog = Dialog::around(TextView::new("Hello!")).button("Ok", |s| s.quit());
 /// ```
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`Dialog`](crate::blueprints::views::Dialog)"
+)]
 pub struct Dialog {
     // Possibly empty title.
     title: StyledString,
@@ -501,14 +506,14 @@ impl Dialog {
     }
 
     /// Sets the horizontal position of the title in the dialog.
-    /// The default position is `HAlign::Center`
+    /// The default position is `HAlign::Center`.
     #[must_use]
     pub fn title_position(self, align: HAlign) -> Self {
         self.with(|s| s.set_title_position(align))
     }
 
     /// Sets the horizontal position of the title in the dialog.
-    /// The default position is `HAlign::Center`
+    /// The default position is `HAlign::Center`.
     pub fn set_title_position(&mut self, align: HAlign) {
         self.title_position = align;
     }
@@ -1208,6 +1213,7 @@ struct Btn {
 #[cfg(feature = "builder")]
 use crate::builder::{Config, Context, Error, Resolvable};
 
+/// an object with the label as key, and a callback as value, such as `{Quit: $Cursive.quit}`.
 #[cfg(feature = "builder")]
 impl Resolvable for Btn {
     fn from_config(config: &Config, context: &Context) -> Result<Self, Error> {
@@ -1246,14 +1252,25 @@ struct Info(String);
 */
 
 // We can define some functions
-crate::fn_blueprint!("Dialog.info", |config, context| {
-    let message: StyledString = context.resolve(config)?;
+crate::fn_blueprint!(
+    /// A callback that shows a text in a new dialog.
+    ///
+    /// ```yaml
+    /// Button:
+    ///   label: Help
+    ///   callback:
+    ///     $Dialog.info: Press q to quit.
+    /// ```
+    "Dialog.info",
+    |config, context| {
+        let message: StyledString = context.resolve(config)?;
 
-    // We want to return a generic single-argument callback.
-    Ok(Dialog::add_button_cb(move |s| {
-        s.add_layer(Dialog::info(message.clone()));
-    }))
-});
+        // We want to return a generic single-argument callback.
+        Ok(Dialog::add_button_cb(move |s| {
+            s.add_layer(Dialog::info(message.clone()));
+        }))
+    }
+);
 
 #[cfg(test)]
 mod tests {

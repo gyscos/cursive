@@ -57,7 +57,7 @@ fn expand(item: TokenStream) -> syn::Result<TokenStream> {
 }
 
 // #[resolvable(config = false, config_name = "foo", default = Foo::default())]
-fn parse_field(field: &syn::Field) -> syn::Result<Loader> {
+pub(super) fn parse_field(field: &syn::Field) -> syn::Result<Loader> {
     let mut loader = Loader {
         no_config: false,
         config_name: field.ident.as_ref().map(|name| name.unraw().to_string()),

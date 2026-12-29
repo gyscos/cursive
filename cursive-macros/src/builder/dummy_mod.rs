@@ -14,3 +14,8 @@ pub fn callback_helpers(item: TokenStream) -> TokenStream {
 pub fn derive_resolvable(_: TokenStream) -> TokenStream {
     TokenStream::new()
 }
+
+// Without the feature, there is no blueprint to document.
+pub fn document_blueprints(_: TokenStream) -> TokenStream {
+    TokenStream::new()
+}

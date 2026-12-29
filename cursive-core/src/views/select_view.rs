@@ -44,6 +44,10 @@ type SelectCallback<T> = dyn Fn(&mut Cursive, &T) + Send + Sync;
 /// let mut siv = Cursive::new();
 /// siv.add_layer(Dialog::around(time_select).title("How long is your wait?"));
 /// ```
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`SelectView`](crate::blueprints::views::SelectView)"
+)]
 pub struct SelectView<T = String> {
     // The core of the view: we store a list of items
     // `Item` is more or less a `(String, Arc<T>)`.
@@ -1201,6 +1205,7 @@ struct Blueprint {
     on_select: Option<_>,
     on_submit: Option<_>,
 
+    /// The items. The label of each item is also its value.
     #[blueprint(foreach = add_item_str)]
     items: Vec<String>,
 }

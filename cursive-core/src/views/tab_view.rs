@@ -669,6 +669,10 @@ fn draw_title(
 /// let mut siv = Cursive::new();
 /// siv.add_layer(tabs);
 /// ```
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`TabView`](crate::blueprints::views::TabView)"
+)]
 pub struct TabView {
     // The views of the tabs. The titles and the active index are in `shared`.
     tabs: Vec<BoxedView>,

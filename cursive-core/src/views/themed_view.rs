@@ -1,6 +1,10 @@
 use crate::view::{View, ViewWrapper};
 
 /// Applies a theme to the wrapped view.
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`ThemedView`](crate::blueprints::views::ThemedView)"
+)]
 pub struct ThemedView<T> {
     theme: crate::theme::Theme,
     view: T,

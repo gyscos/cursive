@@ -43,6 +43,10 @@ use crate::views::{Series, ValueRange};
 /// // The sparkline shows the new data as soon as it is pushed.
 /// series.push(9.0);
 /// ```
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`Sparkline`](crate::blueprints::views::Sparkline)"
+)]
 pub struct Sparkline {
     series: Series,
     fill: Fill,

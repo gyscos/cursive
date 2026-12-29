@@ -4,6 +4,10 @@ use crate::view::View;
 /// Dummy view.
 ///
 /// Doesn't print anything. Minimal size is (1,1).
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`DummyView`](crate::blueprints::views::DummyView)"
+)]
 #[derive(Default, Debug, Clone, Copy)]
 pub struct DummyView;
 

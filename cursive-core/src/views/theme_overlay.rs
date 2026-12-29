@@ -80,6 +80,10 @@ type Patch = dyn Fn(&mut Theme) + Send + Sync;
 /// styles called `effects`, `front` or `back` as long as they are objects holding a style or
 /// another namespace. A misspelled key in a style object is an error (`{front: red, bakc: blue}`)
 /// but `{bakc: blue}` alone is a namespace holding a style called `bakc`.
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`theme_overlay`](crate::blueprints::wrappers::theme_overlay)"
+)]
 pub struct ThemeOverlay<T> {
     view: T,
     patch: Box<Patch>,
@@ -161,7 +165,16 @@ fn parent_color(palette: &crate::style::Palette, name: &str) -> Option<crate::st
     }
 }
 
-crate::manual_blueprint!(with theme_overlay, |config, context| {
+crate::manual_blueprint!(
+    /// Changes parts of the theme for a view, and keeps the other ones.
+    ///
+    /// * `shadow` (optional): `true` or `false`.
+    /// * `borders` (optional): `simple`, `rounded`, `outset` or `none`.
+    /// * `glyphs` (optional): `unicode` or `ascii`.
+    /// * `palette` (optional): an object with a color for each name, such as `{primary: red}`. Use
+    ///   `{parent: secondary}` for a color of the theme around this view.
+    /// * `styles` (optional): an object with a style for each name, such as `{title_primary: bold}`.
+    with theme_overlay, |config, context| {
     use crate::builder::check_keys;
     use crate::builder::resolvable::{OverlayColor, resolve_overlay_colors, resolve_palette_styles};
 

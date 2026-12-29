@@ -99,6 +99,10 @@ use crate::views::{BoxedView, DummyView, TextView};
 ///     .label_align(HAlign::Right)
 ///     .gap(2);
 /// ```
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`Row`](crate::blueprints::views::Row)"
+)]
 pub struct Row {
     label: BoxedView,
     // Whether `label` is a `TextView` made from text by this row, which the
@@ -451,6 +455,7 @@ enum LabelConfig {
     View(BoxedView),
 }
 
+/// a text, or a view.
 #[cfg(feature = "builder")]
 impl crate::builder::Resolvable for LabelConfig {
     fn from_config(

@@ -67,6 +67,10 @@ pub type OnSubmit = dyn Fn(&mut Cursive, &str) + Send + Sync;
 ///     }
 /// }
 /// ```
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`EditView`](crate::blueprints::views::EditView)"
+)]
 pub struct EditView {
     /// Current content.
     #[allow(clippy::rc_buffer)] // Arc::make_mut is what we want here.
@@ -751,44 +755,63 @@ crate::manual_blueprint!(EditView, |config, context| {
 });
 */
 
-crate::fn_blueprint!("EditView.with_content", |config, context| {
-    crate::builder::check_keys(config, &["name", "callback"])?;
-    let name: String = context.resolve_field(config, "name")?;
+crate::fn_blueprint!(
+    /// A callback that reads the content of an `EditView`, then runs another callback.
+    ///
+    /// * `name` (**required**): the name of the `EditView`.
+    /// * `callback` (**required**): a callback, which can use the content as `$content`.
+    ///
+    /// ```yaml
+    /// Button:
+    ///   label: Show
+    ///   callback:
+    ///     $EditView.with_content:
+    ///       name: edit
+    ///       callback:
+    ///         $Dialog.info: $content
+    /// ```
+    "EditView.with_content",
+    |config, context| {
+        crate::builder::check_keys(config, &["name", "callback"])?;
+        let name: String = context.resolve_field(config, "name")?;
 
-    // We won't resolve the callback just yet.
-    // Instead, store it and resolve it later, when we run the callback.
-    let callback: crate::builder::Config = config["callback"].clone();
-    if callback.is_null() {
-        return Err(crate::builder::Error::MissingValue.in_field("callback"));
-    }
-    let context = context.clone();
+        // We won't resolve the callback just yet.
+        // Instead, store it and resolve it later, when we run the callback.
+        let callback: crate::builder::Config = config["callback"].clone();
+        if callback.is_null() {
+            return Err(crate::builder::Error::MissingValue.in_field("callback"));
+        }
+        let context = context.clone();
 
-    let result: Arc<dyn Fn(&mut Cursive) + Send + Sync> = Arc::new(move |s| {
-        let Some(content) = s.call_on_name(&name, |view: &mut EditView| view.get_content()) else {
-            log::error!("`EditView.with_content` cannot find an `EditView` named `{name}`.");
-            return;
-        };
-        let content = String::clone(&content);
+        let result: Arc<dyn Fn(&mut Cursive) + Send + Sync> = Arc::new(move |s| {
+            let Some(content) = s.call_on_name(&name, |view: &mut EditView| view.get_content())
+            else {
+                log::error!("`EditView.with_content` cannot find an `EditView` named `{name}`.");
+                return;
+            };
+            let content = String::clone(&content);
 
-        let context = context.sub_context(|c| {
-            c.store("content", content);
+            let context = context.sub_context(|c| {
+                c.store("content", content);
+            });
+
+            // Hopefully resolving this config as callback is what will pull the
+            // "content" variable we just set.
+            let callback: Arc<dyn Fn(&mut Cursive) + Send + Sync> = match context.resolve(&callback)
+            {
+                Ok(callback) => callback,
+                Err(err) => {
+                    log::error!("Could not resolve callback: {err}");
+                    return;
+                }
+            };
+
+            (*callback)(s);
         });
 
-        // Hopefully resolving this config as callback is what will pull the
-        // "content" variable we just set.
-        let callback: Arc<dyn Fn(&mut Cursive) + Send + Sync> = match context.resolve(&callback) {
-            Ok(callback) => callback,
-            Err(err) => {
-                log::error!("Could not resolve callback: {err}");
-                return;
-            }
-        };
-
-        (*callback)(s);
-    });
-
-    Ok(result)
-});
+        Ok(result)
+    }
+);
 
 #[cfg(test)]
 mod tests {

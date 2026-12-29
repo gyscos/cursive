@@ -20,6 +20,10 @@ use crate::{
 ///
 /// let quit_button = Button::new("Quit", |s| s.quit());
 /// ```
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`Button`](crate::blueprints::views::Button)"
+)]
 pub struct Button {
     /// The label, without brackets.
     label: StyledString,

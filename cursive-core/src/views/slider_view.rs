@@ -50,6 +50,10 @@ type SliderCallback = dyn Fn(&mut Cursive, usize) + Send + Sync;
 ///     .length(SizeConstraint::Fixed(30))
 ///     .value(5);
 /// ```
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`SliderView`](crate::blueprints::views::SliderView)"
+)]
 pub struct SliderView {
     orientation: Orientation,
     on_change: Option<Arc<SliderCallback>>,

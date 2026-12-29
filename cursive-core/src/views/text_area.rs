@@ -32,6 +32,10 @@ use unicode_width::UnicodeWidthStr;
 ///     .fixed_width(30)
 ///     .min_height(5);
 /// ```
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`TextArea`](crate::blueprints::views::TextArea)"
+)]
 pub struct TextArea {
     // TODO: use a smarter data structure (rope?)
     content: String,

@@ -1116,3 +1116,171 @@ fn with_content_ignores_a_missing_view() {
     callback(&mut siv);
     assert_eq!(calls.load(Ordering::Relaxed), 3);
 }
+
+// These are copies of the values in the comments on `impl Resolvable` and on the blueprints. After a
+// change to these comments, update this test.
+#[test]
+fn documented_values_are_accepted() {
+    let context = Context::new();
+    let gradient = json!({"start": "black", "end": "#ffffff"});
+    let red = "#ff0000";
+
+    for (view, key, values) in [
+        (
+            "Panel",
+            "title_position",
+            json!(["left", "center", "right"]),
+        ),
+        ("Dialog", "focus", json!(["content", {"Button": 0}])),
+        ("Dialog", "buttons", json!([[{"Quit": "$Cursive.quit"}]])),
+        ("Dialog", "padding", json!([1, {"left": 1, "top": 2}])),
+        (
+            "LinearLayout",
+            "orientation",
+            json!(["horizontal", "vertical"]),
+        ),
+        (
+            "ListView",
+            "children",
+            json!([["delimiter", {"label": "Name", "view": "EditView"}]]),
+        ),
+        ("ProgressBar", "style", json!(["solid", "line", "block"])),
+        (
+            "ProgressBar",
+            "label_position",
+            json!(["inside", "right", "hidden"]),
+        ),
+        (
+            "ProgressBar",
+            "color",
+            json!(["red", "light blue", "#12ab00", "highlight"]),
+        ),
+        (
+            "ProgressBar",
+            "fill",
+            json!([
+                "red", {"vertical": ["red", "blue"]}, {"horizontal": ["red"]}, {"by_value": ["red"]},
+                {"steps": [[0, "red"], [0.5, "blue"]]},
+            ]),
+        ),
+        (
+            "Chart",
+            "plots",
+            json!([[{"line": [1, 2]}, {"area": [1], "fill": "red", "label": "a"}]]),
+        ),
+        (
+            "Chart",
+            "range",
+            json!([
+                "auto", [0, 1], {"min": 0, "max": 9, "include": 1, "cover": 2, "step": 1, "margin": 0.5},
+            ]),
+        ),
+        (
+            "Chart",
+            "min_size",
+            json!([[1, 2], {"x": 1, "y": 2}, "zero"]),
+        ),
+        (
+            "ResizedView",
+            "width",
+            json!([
+                "free", "full", {"fixed": 10}, {"at_most": 10}, {"at_least": 10},
+            ]),
+        ),
+        (
+            "ScrollView",
+            "scroll_strategy",
+            json!(["keep_row", "stick_to_top", "stick_to_bottom"]),
+        ),
+        (
+            "TabView",
+            "bar_placement",
+            json!(["top", "bottom", "left", "right"]),
+        ),
+        (
+            "Layer",
+            "color",
+            json!(["red", {"front": "white", "back": "blue"}]),
+        ),
+        ("Row", "label", json!(["Text", {"TextView": "View"}])),
+        (
+            "StackView",
+            "children",
+            json!([[
+                {"child": "DummyView", "placement": "fullscreen", "position": ["center", "center"]},
+                {
+                    "child": "DummyView", "modal": false,
+                    "placement": ["center", {"parent": 3}],
+                    "position": [{"absolute": 3}, {"parent": 3}],
+                },
+            ]]),
+        ),
+        (
+            "ThemedView",
+            "theme",
+            json!([{
+                "shadow": true, "borders": "outset", "glyphs": "ascii",
+                "palette": {"primary": "red"}, "styles": {"title_primary": "bold"},
+            }]),
+        ),
+        (
+            "GradientView",
+            "gradient",
+            json!([
+                {"radial": {"center": [1, 1], "gradient": gradient}},
+                {"angled": {"angle_deg": 45, "gradient": "rainbow"}},
+                {"angled": {"angle_rad": 1, "gradient": [red, "red", [18, 171, 0]]}},
+                {"bilinear": {
+                    "top_left": red, "top_right": red, "bottom_left": red, "bottom_right": red,
+                }},
+            ]),
+        ),
+    ] {
+        for accepted in values.as_array().unwrap() {
+            let mut config = json!({ key: accepted });
+            // The other required key.
+            match view {
+                "Row" => config["value"] = json!("DummyView"),
+                "Panel" | "ResizedView" | "ScrollView" | "Layer" | "ThemedView"
+                | "GradientView" => {
+                    config["view"] = json!("DummyView");
+                }
+                _ => (),
+            }
+            let result = context.build(&json!({ view: config }));
+            assert!(
+                result.is_ok(),
+                "{view} > {key}: {accepted}: {}",
+                result.err().unwrap()
+            );
+        }
+    }
+
+    for (wrapper, values) in [
+        (
+            "scroll",
+            json!([null, "x", "y", ["x", "y"], {"x": true, "y": true}]),
+        ),
+        (
+            "circular_focus",
+            json!(["tab", "arrows", "left_right", "up_down", ["tab", "arrows"], {"tab": true}]),
+        ),
+        (
+            "theme_overlay",
+            json!([{
+                "shadow": true, "borders": "none", "glyphs": "unicode",
+                "palette": {"primary": {"parent": "secondary"}, "view": "red"}, "styles": {"title_primary": "bold"},
+            }]),
+        ),
+    ] {
+        for accepted in values.as_array().unwrap() {
+            let config = json!({"DummyView": {"with": [{ wrapper: accepted }]}});
+            let result = context.build(&config);
+            assert!(
+                result.is_ok(),
+                "{wrapper}: {accepted}: {}",
+                result.err().unwrap()
+            );
+        }
+    }
+}

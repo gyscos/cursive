@@ -11,6 +11,10 @@ use std::sync::Arc;
 /// This lets other views refer to this one using a string identifier.
 ///
 /// See [`Nameable`](crate::view::Nameable) for an easy way to wrap any view with it.
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`NamedView`](crate::blueprints::views::NamedView)"
+)]
 pub struct NamedView<V> {
     view: Arc<Mutex<V>>,
     name: String,

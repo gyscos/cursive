@@ -72,6 +72,10 @@ enum Source {
 /// let gauge = Gauge::value(0.5);
 /// let gauge = Gauge::live(|| 0.5);
 /// ```
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`Gauge`](crate::blueprints::views::Gauge)"
+)]
 pub struct Gauge {
     source: Source,
     range: ValueRange,

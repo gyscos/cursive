@@ -4,6 +4,10 @@ use crate::view::{View, ViewWrapper};
 use parking_lot::Mutex;
 
 /// Wrapper around a view that remembers its position.
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`TrackedView`](crate::blueprints::views::TrackedView)"
+)]
 pub struct TrackedView<T> {
     /// Wrapped view.
     pub view: T,

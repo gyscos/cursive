@@ -204,6 +204,10 @@ impl TextContentInner {
 ///
 /// siv.add_layer(TextView::new("Hello world!"));
 /// ```
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`TextView`](crate::blueprints::views::TextView)"
+)]
 pub struct TextView {
     // Possibly shared content
     content: TextContent,

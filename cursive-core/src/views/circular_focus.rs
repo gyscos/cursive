@@ -11,6 +11,10 @@ use crate::{
 /// (when the focus exits this view, it will come back the other side).
 ///
 /// It can be configured to wrap Tab (and Shift+Tab) keys, and/or Arrow keys.
+#[cfg_attr(
+    feature = "builder",
+    doc = "\n\nConfig: [`circular_focus`](crate::blueprints::wrappers::circular_focus)"
+)]
 pub struct CircularFocus<T: View> {
     view: T,
     wrap_tab: bool,
@@ -222,6 +226,7 @@ impl WrapKeys {
     }
 }
 
+/// `tab`, `arrows`, `left_right` or `up_down`, a list of these, or an object such as `{tab: true}`.
 #[cfg(feature = "builder")]
 impl crate::builder::Resolvable for WrapKeys {
     fn from_config(
