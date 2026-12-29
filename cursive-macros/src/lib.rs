@@ -229,8 +229,9 @@ pub fn derive_resolvable(item: TokenStream) -> TokenStream {
 /// ```
 ///
 /// This adds the modules `views`, `wrappers` and `functions`, with one page for each name that a config
-/// can use. The arguments are the modules that export the views, for the links to these views. Without
-/// arguments, the pages have no links.
+/// can use. The arguments are the modules that export the views, for the links to these views. They must
+/// export each public view that has a blueprint, or its links do not work. Without arguments, the pages
+/// have no links.
 ///
 /// Without the `builder` feature of cursive, this does not do anything.
 ///
@@ -260,8 +261,16 @@ pub fn derive_resolvable(item: TokenStream) -> TokenStream {
 /// );
 /// ```
 ///
-/// The macro does not see a blueprint that another macro defines. If links appear in these doc
-/// comments, the pages only contain their text.
+/// If links appear in these doc comments, the pages only contain their text.
+///
+/// # Limits
+///
+/// * The macro does not see a blueprint that another macro defines.
+/// * It ignores items for tests, but no other `cfg` condition. The pages can thus include a blueprint
+///   from a disabled feature.
+/// * It reads all files in `src`, except `src/bin`. If a package has a library and a `src/main.rs`, the
+///   pages include the blueprints of both.
+/// * If the source of the crate is in another directory, it only reads the file that calls it.
 #[proc_macro]
 pub fn document_blueprints(input: TokenStream) -> TokenStream {
     builder::document_blueprints(input.into()).into()

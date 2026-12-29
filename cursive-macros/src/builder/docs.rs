@@ -333,6 +333,8 @@ impl PublicItem {
 }
 
 /// Returns the paths, without extension, of the test modules that a file declares.
+///
+/// This searches in the text, because to parse all files is slow.
 fn test_modules(path: &Path, text: &str) -> Vec<PathBuf> {
     let is_root = ["lib.rs", "main.rs", "mod.rs"]
         .iter()
@@ -345,11 +347,12 @@ fn test_modules(path: &Path, text: &str) -> Vec<PathBuf> {
         .skip(1)
         .filter_map(|rest| {
             let (condition, rest) = rest.split_once(")]")?;
-            let (name, _) = rest.trim_start().strip_prefix("mod ")?.split_once(';')?;
             if !needs_test(&syn::parse_str(condition).ok()?) {
                 return None;
             }
-            syn::parse_str::<syn::Ident>(name).ok()?;
+            let (module, _) = rest.split_once(';')?;
+            let module: syn::ItemMod = syn::parse_str(&format!("{module};")).ok()?;
+            let name = module.ident.unraw().to_string();
             Some(dir.join(name))
         })
         .collect()
@@ -1164,7 +1167,8 @@ mod tests {
             #[cfg(all(test, feature = \"a\"))]
             mod inline {{ manual_blueprint!(All, f); }}
             #[cfg(all(unix, test))]
-            mod checks;
+            #[macro_use]
+            pub(crate) mod checks;
             #[blueprint(V::new())] struct B {{ #[blueprint(unknown = 1)] a: u8 }}",
             blueprint("A"),
             blueprint("Inner"),
@@ -1210,7 +1214,6 @@ mod tests {
         let files = source_files(&src.join("builder/docs.rs"));
         let has = |name: &str| files.iter().any(|(path, _)| *path == src.join(name));
         assert!(has("lib.rs") && has("builder/docs.rs"));
-
     }
 
     #[test]

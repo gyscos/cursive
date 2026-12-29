@@ -1117,8 +1117,10 @@ fn with_content_ignores_a_missing_view() {
     assert_eq!(calls.load(Ordering::Relaxed), 3);
 }
 
+// These are copies of the values in the comments on `impl Resolvable` and on the blueprints. After a
+// change to these comments, update this test.
 #[test]
-fn the_values_in_the_docs_are_accepted() {
+fn documented_values_are_accepted() {
     let context = Context::new();
     let gradient = json!({"start": "black", "end": "#ffffff"});
     let red = "#ff0000";
