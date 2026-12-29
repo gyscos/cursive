@@ -4,7 +4,7 @@
 #![cfg(feature = "ansi")]
 #![cfg_attr(feature = "doc-cfg", doc(cfg(feature = "ansi")))]
 
-use crate::style::{BaseColor, Color, Effect, EffectStatus, Style};
+use crate::style::{BaseColor, Color, ColorType, Effect, EffectStatus, Style};
 use crate::utils::markup::{StyledIndexedSpan, StyledString};
 use crate::utils::span::IndexedCow;
 
@@ -261,14 +261,15 @@ fn apply_sgr_code(style: &mut Style, code: u16) {
         30..=37 => {
             style.color.front = BaseColor::from((code - 30) as u8).dark().into();
         }
+        // The default colors are the ones of the view, as after `0`.
         39 => {
-            style.color.front = Color::TerminalDefault.into();
+            style.color.front = ColorType::InheritParent;
         }
         40..=47 => {
             style.color.back = BaseColor::from((code - 40) as u8).dark().into();
         }
         49 => {
-            style.color.back = Color::TerminalDefault.into();
+            style.color.back = ColorType::InheritParent;
         }
         90..=97 => {
             style.color.front = BaseColor::from((code - 90) as u8).light().into();
@@ -605,6 +606,35 @@ mod tests {
         let spans: Vec<_> = parsed.spans().map(|span| *span.attr).collect();
         assert_eq!(spans, vec![start]);
         assert_eq!(end, start.combine(back(BaseColor::Red.dark())));
+    }
+
+    #[test]
+    fn default_colors_are_the_ones_of_the_parent() {
+        use crate::style::{ColorPair, ConcreteStyle, Palette};
+
+        let colors = |front: BaseColor, back: BaseColor| ColorPair {
+            front: front.dark(),
+            back: back.dark(),
+        };
+        let parent = ConcreteStyle {
+            effects: Default::default(),
+            color: colors(BaseColor::Red, BaseColor::Blue),
+        };
+        let palette = Palette::default();
+        let text = parse("a\x1b[32;43mb\x1b[39mc\x1b[49md");
+        let resolved: Vec<_> = text
+            .spans()
+            .map(|span| (span.content, span.attr.resolve(&palette, parent).color))
+            .collect();
+        assert_eq!(
+            resolved,
+            [
+                ("a", parent.color),
+                ("b", colors(BaseColor::Green, BaseColor::Yellow)),
+                ("c", colors(BaseColor::Red, BaseColor::Yellow)),
+                ("d", parent.color),
+            ]
+        );
     }
 
     #[test]
