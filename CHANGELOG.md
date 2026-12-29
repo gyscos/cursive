@@ -138,6 +138,10 @@
   view turned bold off, and SGR `22` in one kept it on. Effects are now absolute, as in a
   terminal, and bold and dim can be on at the same time. SGR `0` still returns to the style of the
   view.
+- The `ansi` parser returns to the colors of the view after SGR `39` and `49` (default colors). It
+  used the default colors of the terminal, which look wrong in a view with another background.
+- Fix a panic in a `TextArea` that is too narrow for a wide character, when the cursor is on this
+  character.
 - `Cursive::find_name` and `Finder::find_name` return `None` instead of hanging when a `ViewRef` to
   the same view is still alive, and `NamedView::get_mut` panics in that case, as documented.
 - Fix the arrow keys in `FixedLayout` moving the focus in the opposite direction, and Shift+Tab not
