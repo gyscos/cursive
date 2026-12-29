@@ -4,7 +4,7 @@
 #![cfg(feature = "ansi")]
 #![cfg_attr(feature = "doc-cfg", doc(cfg(feature = "ansi")))]
 
-use crate::style::{BaseColor, Color, Effect, Style};
+use crate::style::{BaseColor, Color, Effect, EffectStatus, Style};
 use crate::utils::markup::{StyledIndexedSpan, StyledString};
 use crate::utils::span::IndexedCow;
 
@@ -175,11 +175,7 @@ fn apply_sgr_group(style: &mut Style, code: u16, sub_params: &[u16]) {
     match code {
         // Underline style (`4:0` is "no underline", other values are styles like curly).
         4 => {
-            if sub_params[0] == 0 {
-                style.effects.remove(Effect::Underline);
-            } else {
-                style.effects.insert(Effect::Underline);
-            }
+            set_effect(style, Effect::Underline, sub_params[0] != 0);
         }
         38 | 48 | 58 => {
             let color = match sub_params {
@@ -206,52 +202,69 @@ fn set_color(style: &mut Style, code: u16, color: Color) {
     }
 }
 
+/// Turns an effect on or off, regardless of the surrounding style.
+///
+/// SGR codes are absolute: `1` means bold, even inside a bold view, and `22`
+/// means not bold, even inside one. The relative `Effects::insert`/`remove`
+/// (toggle/inherit) would invert both cases.
+fn set_effect(style: &mut Style, effect: Effect, on: bool) {
+    style.effects.statuses[effect] = if on {
+        EffectStatus::On
+    } else {
+        EffectStatus::Off
+    };
+}
+
+/// Resets the style, as SGR `0` does: no effect, terminal default colors.
+fn reset_style(style: &mut Style) {
+    for effect in enumset::EnumSet::<Effect>::all() {
+        set_effect(style, effect, false);
+    }
+    style.color.front = Color::TerminalDefault.into();
+    style.color.back = Color::TerminalDefault.into();
+}
+
 /// Applies a single SGR attribute.
 fn apply_sgr_code(style: &mut Style, code: u16) {
     match code {
-        0 => *style = Style::default(),
-        1 => {
-            style.effects.insert(Effect::Bold);
-            style.effects.remove(Effect::Dim);
-        }
-        2 => {
-            style.effects.insert(Effect::Dim);
-            style.effects.remove(Effect::Bold);
-        }
+        0 => reset_style(style),
+        // Bold and dim are independent: only `22` turns them off.
+        1 => set_effect(style, Effect::Bold, true),
+        2 => set_effect(style, Effect::Dim, true),
         22 => {
-            style.effects.remove(Effect::Dim);
-            style.effects.remove(Effect::Bold);
+            set_effect(style, Effect::Dim, false);
+            set_effect(style, Effect::Bold, false);
         }
         3 => {
-            style.effects.insert(Effect::Italic);
+            set_effect(style, Effect::Italic, true);
         }
         23 => {
-            style.effects.remove(Effect::Italic);
+            set_effect(style, Effect::Italic, false);
         }
         4 => {
-            style.effects.insert(Effect::Underline);
+            set_effect(style, Effect::Underline, true);
         }
         24 => {
-            style.effects.remove(Effect::Underline);
+            set_effect(style, Effect::Underline, false);
         }
         5 | 6 => {
             // Technically 6 is rapid blink...
-            style.effects.insert(Effect::Blink);
+            set_effect(style, Effect::Blink, true);
         }
         25 => {
-            style.effects.remove(Effect::Blink);
+            set_effect(style, Effect::Blink, false);
         }
         7 => {
-            style.effects.insert(Effect::Reverse);
+            set_effect(style, Effect::Reverse, true);
         }
         27 => {
-            style.effects.remove(Effect::Reverse);
+            set_effect(style, Effect::Reverse, false);
         }
         9 => {
-            style.effects.insert(Effect::Strikethrough);
+            set_effect(style, Effect::Strikethrough, true);
         }
         29 => {
-            style.effects.remove(Effect::Strikethrough);
+            set_effect(style, Effect::Strikethrough, false);
         }
         30..=37 => {
             style.color.front = BaseColor::from((code - 30) as u8).dark().into();
@@ -412,7 +425,13 @@ mod tests {
 
     fn effect(effect: Effect) -> Style {
         let mut style = Style::default();
-        style.effects.insert(effect);
+        style.effects.statuses[effect] = EffectStatus::On;
+        style
+    }
+
+    fn reset() -> Style {
+        let mut style = Style::default();
+        reset_style(&mut style);
         style
     }
 
@@ -431,7 +450,7 @@ mod tests {
             vec![
                 span("a", Style::default()),
                 span("b", front(BaseColor::Red.dark())),
-                span("c", Style::default()),
+                span("c", reset()),
             ]
         );
     }
@@ -454,7 +473,7 @@ mod tests {
             Effect::Underline,
             Effect::Strikethrough,
         ] {
-            expected.effects.insert(effect);
+            expected.effects.statuses[effect] = EffectStatus::On;
         }
         assert_eq!(spans("\x1b[1;3;4;9;31;42mx"), vec![span("x", expected)]);
     }
@@ -466,7 +485,7 @@ mod tests {
             spans("\x1b[48;5;52mx\x1b[0K\x1b[0my"),
             vec![
                 span("x", back(Color::from_256colors(52))),
-                span("y", Style::default()),
+                span("y", reset()),
             ]
         );
         assert_eq!(
@@ -484,10 +503,7 @@ mod tests {
     fn rgb_and_reset_without_parameters() {
         assert_eq!(
             spans("\x1b[38;2;1;2;3mé\x1b[mz"),
-            vec![
-                span("é", front(Color::Rgb(1, 2, 3))),
-                span("z", Style::default()),
-            ]
+            vec![span("é", front(Color::Rgb(1, 2, 3))), span("z", reset()),]
         );
     }
 
@@ -548,10 +564,9 @@ mod tests {
             vec![span("x", effect(Effect::Underline))]
         );
         // No underline.
-        assert_eq!(
-            spans("\x1b[4m\x1b[4:0mx"),
-            vec![span("x", Style::default())]
-        );
+        let mut no_underline = Style::default();
+        no_underline.effects.statuses[Effect::Underline] = EffectStatus::Off;
+        assert_eq!(spans("\x1b[4m\x1b[4:0mx"), vec![span("x", no_underline)]);
         // ITU form, with an empty color space id.
         assert_eq!(
             spans("\x1b[38:2::10:20:30mx"),
@@ -601,5 +616,64 @@ mod tests {
         let spans: Vec<_> = parsed.spans().map(|span| *span.attr).collect();
         assert_eq!(spans, vec![start]);
         assert_eq!(end, start.combine(back(BaseColor::Red.dark())));
+    }
+
+    #[test]
+    fn effects_are_absolute_not_relative_to_the_parent() {
+        use crate::style::{ColorPair, ConcreteStyle, Palette};
+
+        // The surrounding view is bold and italic, red on blue.
+        let parent = ConcreteStyle {
+            effects: Effect::Bold | Effect::Italic,
+            color: ColorPair {
+                front: BaseColor::Red.dark(),
+                back: BaseColor::Blue.dark(),
+            },
+        };
+        let palette = Palette::default();
+        let resolved: Vec<_> = parse("a\x1b[1mb\x1b[22mc\x1b[3md\x1b[23me\x1b[0mf")
+            .spans()
+            .map(|span| {
+                (
+                    span.content.to_string(),
+                    span.attr.resolve(&palette, parent),
+                )
+            })
+            .collect();
+
+        let effects: Vec<_> = resolved
+            .iter()
+            .map(|(text, style)| (text.as_str(), style.effects))
+            .collect();
+        assert_eq!(
+            effects,
+            vec![
+                // Plain text inherits the parent style.
+                ("a", Effect::Bold | Effect::Italic),
+                // SGR 1 turns bold on, it does not toggle the parent's bold off.
+                ("b", Effect::Bold | Effect::Italic),
+                // SGR 22 turns bold and dim off, italic is untouched.
+                ("c", Effect::Italic.into()),
+                // SGR 3 turns italic on; bold stays off from the SGR 22.
+                ("d", Effect::Italic.into()),
+                // SGR 23 turns italic off.
+                ("e", Default::default()),
+                // SGR 0 resets every effect.
+                ("f", Default::default()),
+            ]
+        );
+        // SGR 0 also resets the colors to the terminal default.
+        assert_eq!(resolved[5].1.color, ColorPair::terminal_default());
+
+        // Bold and dim can be on at the same time.
+        let both: Vec<_> = parse("\x1b[1;2mx")
+            .spans()
+            .map(|span| {
+                span.attr
+                    .resolve(&palette, ConcreteStyle::terminal_default())
+                    .effects
+            })
+            .collect();
+        assert_eq!(both, vec![Effect::Bold | Effect::Dim]);
     }
 }
