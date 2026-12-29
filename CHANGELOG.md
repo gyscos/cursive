@@ -134,6 +134,10 @@
   parameters (like `ESC[48;5;22;38;5;231m`) and colon sub-parameters (like `ESC[4:3m`) are
   applied, and other, invalid or cancelled escape sequences (like `ESC[0K`) are no longer shown as
   text.
+- Fix the `ansi` parser applying effects relative to the surrounding style: SGR `1` in a bold
+  view turned bold off, and SGR `22` in one kept it on. Effects are now absolute, as in a
+  terminal, and bold and dim can be on at the same time. SGR `0` still returns to the style of the
+  view.
 - `Cursive::find_name` and `Finder::find_name` return `None` instead of hanging when a `ViewRef` to
   the same view is still alive, and `NamedView::get_mut` panics in that case, as documented.
 - Fix the arrow keys in `FixedLayout` moving the focus in the opposite direction, and Shift+Tab not
