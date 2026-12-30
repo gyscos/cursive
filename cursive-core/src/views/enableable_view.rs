@@ -6,7 +6,7 @@ use crate::view::{CannotFocus, View, ViewWrapper};
 /// Wrapper around another view that can be enabled/disabled at will.
 ///
 /// When disabled, all child views will be disabled and will stop receiving events, except
-/// [`Event::FocusLost`].
+/// [`Event::FocusLost`]. A disabled view also refuses the focus.
 ///
 /// # Examples
 ///

@@ -6,9 +6,9 @@ use crate::{
     event::{Event, EventResult, Key, MouseButton, MouseEvent},
     view::{CannotFocus, Nameable, Resizable, Selector, View},
     views::{
-        Canvas, CircularFocus, Dialog, EnableableView, FixedLayout, FocusTracker, HideableView,
-        LayerPosition, LinearLayout, ListView, ScreensView, ScrollView, StackView, TabView,
-        stack_view::Modeless,
+        Button, Canvas, CircularFocus, Dialog, EnableableView, FixedLayout, FocusTracker,
+        HideableView, LayerPosition, LinearLayout, ListView, ScreensView, ScrollView, StackView,
+        TabView, stack_view::Modeless,
     },
 };
 use parking_lot::Mutex;
@@ -219,6 +219,30 @@ fn a_disabled_or_hidden_view_loses_the_focus() {
     view.hide();
     view.on_event(Event::FocusLost);
     assert_eq!(*log.lock(), ["+a", "-a", "+b", "-b"]);
+}
+
+#[test]
+fn tab_skips_a_disabled_wrapper() {
+    let mut layout = LinearLayout::horizontal()
+        .child(Button::new("First", |_| {}))
+        .child(EnableableView::new(Button::new("Disabled", |_| {})).disabled())
+        .child(Button::new("Last", |_| {}));
+    layout.layout((40, 1).into());
+    layout.take_focus(Direction::front()).unwrap();
+    layout.on_event(Event::Key(Key::Tab));
+    assert_eq!(layout.get_focus_index(), 2);
+    layout.on_event(Event::Shift(Key::Tab));
+    assert_eq!(layout.get_focus_index(), 0);
+}
+
+#[test]
+fn enabling_the_wrapper_restores_focus() {
+    let mut view = EnableableView::new(Button::new("Button", |_| {}));
+    assert!(view.take_focus(Direction::none()).is_ok());
+    view.disable();
+    assert!(view.take_focus(Direction::none()).is_err());
+    view.enable();
+    assert!(view.take_focus(Direction::none()).is_ok());
 }
 
 #[test]
