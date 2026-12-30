@@ -1,11 +1,12 @@
 use crate::Printer;
+use crate::direction::Direction;
 use crate::event::{Event, EventResult};
-use crate::view::{View, ViewWrapper};
+use crate::view::{CannotFocus, View, ViewWrapper};
 
 /// Wrapper around another view that can be enabled/disabled at will.
 ///
 /// When disabled, all child views will be disabled and will stop receiving events, except
-/// [`Event::FocusLost`].
+/// [`Event::FocusLost`]. A disabled view also refuses the focus.
 ///
 /// # Examples
 ///
@@ -63,6 +64,14 @@ impl<V: View> ViewWrapper for EnableableView<V> {
             self.view.on_event(event)
         } else {
             EventResult::Ignored
+        }
+    }
+
+    fn wrap_take_focus(&mut self, source: Direction) -> Result<EventResult, CannotFocus> {
+        if self.enabled {
+            self.view.take_focus(source)
+        } else {
+            Err(CannotFocus)
         }
     }
 
