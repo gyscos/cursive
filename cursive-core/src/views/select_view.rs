@@ -1183,7 +1183,7 @@ impl<T: 'static + Send + Sync> View for SelectView<T> {
 
     fn important_area(&self, size: Vec2) -> Rect {
         self.selected_id()
-            .map(|i| Rect::from_size((0, i), (size.x, 1)))
+            .map(|i| Rect::from_size(self.rows_offset(size.y) + (0, i), (size.x, 1)))
             .unwrap_or_else(|| Rect::from_size(Vec2::zero(), size))
     }
 }
@@ -1217,6 +1217,23 @@ struct Blueprint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn important_area_is_the_drawn_row() {
+        for (align, row) in [(VAlign::Top, 1), (VAlign::Center, 2), (VAlign::Bottom, 4)] {
+            let view = SelectView::new()
+                .item("First", 1)
+                .item("Second", 2)
+                .v_align(align)
+                .selected(1);
+
+            assert_eq!(
+                view.important_area(Vec2::new(10, 5)),
+                Rect::from_size((0, row), (10, 1)),
+                "{align:?}"
+            );
+        }
+    }
 
     #[test]
     fn insert_first_item_selects_it() {
