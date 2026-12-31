@@ -780,7 +780,13 @@ impl<T: 'static + Send + Sync> SelectView<T> {
         EventResult::Consumed(Some(cb))
     }
 
-    fn on_event_regular(&mut self, event: Event) -> EventResult {
+    fn rows_offset(&self, height: usize) -> Vec2 {
+        Vec2::new(0, self.align.v.get_offset(self.len(), height))
+    }
+
+    fn on_event_regular(&mut self, mut event: Event) -> EventResult {
+        // Use the same origin for mouse events as for drawing the rows.
+        event.relativize(self.rows_offset(self.last_size.y));
         match event {
             Event::Key(Key::Up) if self.focus() > 0 => self.focus_up(1),
             Event::Key(Key::Down) if self.focus() + 1 < self.items.len() => self.focus_down(1),
@@ -806,7 +812,7 @@ impl<T: 'static + Send + Sync> SelectView<T> {
             } if self.on_submit.is_some()
                 && position
                     .checked_sub(offset)
-                    .map(|position| position < self.last_size && position.y == self.focus())
+                    .map(|pos| pos < self.last_size && self.selected_id() == Some(pos.y))
                     .unwrap_or(false) =>
             {
                 return self.submit();
@@ -1081,9 +1087,7 @@ impl<T: 'static + Send + Sync> View for SelectView<T> {
             });
         } else {
             // Non-popup mode: we always print the entire list.
-            let h = self.items.len();
-            let offset = self.align.v.get_offset(h, printer.size.y);
-            let printer = &printer.offset((0, offset));
+            let printer = &printer.offset(self.rows_offset(printer.size.y));
 
             let enabled = self.enabled && printer.enabled;
             let active = printer.focused;

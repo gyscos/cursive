@@ -11,11 +11,9 @@ fn main() {
 pub mod tests {
     extern crate cursive;
 
-    use cursive::align::HAlign;
-    use cursive::backends::puppet::observed::ObservedScreen;
-    use cursive::event::Event;
-    use cursive::event::EventResult;
-    use cursive::event::Key;
+    use cursive::align::{HAlign, VAlign};
+    use cursive::backends::puppet::observed::{ObservedPieceInterface, ObservedScreen};
+    use cursive::event::{Event, EventResult, Key, MouseButton, MouseEvent};
     use cursive::traits::*;
     use cursive::views::*;
     use cursive::*;
@@ -248,5 +246,62 @@ pub mod tests {
             1
         );
         assert_eq!(screen.find_occurences("Abidjan").len(), 0);
+    }
+
+    #[test]
+    fn mouse_submits_the_rendered_row() {
+        for align in [VAlign::Center, VAlign::Bottom, VAlign::Top] {
+            let backend = backends::puppet::Backend::init(Some(Vec2::new(30, 12)));
+            let screens = backend.stream();
+            let input = backend.input();
+            let mut siv = Cursive::new().into_runner(backend);
+            siv.add_layer(
+                SelectView::new()
+                    .item("Paris", 'P')
+                    .item("Tokyo", 'T')
+                    .item("Rome", 'R')
+                    .v_align(align)
+                    .on_submit(|s, city| s.set_user_data(*city))
+                    .fixed_size((10, 5)),
+            );
+            input.send(Some(Event::Refresh)).unwrap();
+            siv.step();
+            let screen = screens.try_iter().last().unwrap();
+            let paris = screen.find_occurences("Paris")[0].min();
+            let tokyo = screen.find_occurences("Tokyo")[0].min();
+            let rome = screen.find_occurences("Rome")[0].min();
+            let padding = if align == VAlign::Top {
+                rome + Vec2::Y
+            } else {
+                paris - Vec2::Y
+            };
+
+            for (press, release, expected) in [
+                (tokyo, tokyo, Some('T')),
+                (paris, tokyo, None),
+                (rome, rome, Some('R')),
+                (padding, padding, None),
+            ] {
+                for (event, position) in [
+                    (MouseEvent::Press(MouseButton::Left), press),
+                    (MouseEvent::Release(MouseButton::Left), release),
+                ] {
+                    input
+                        .send(Some(Event::Mouse {
+                            event,
+                            position,
+                            offset: Vec2::zero(),
+                        }))
+                        .unwrap();
+                    siv.step();
+                }
+                assert_eq!(siv.take_user_data(), expected, "{align:?}\n{screen}");
+            }
+
+            // Clicking the padding should not move the selection either.
+            input.send(Some(Event::Key(Key::Enter))).unwrap();
+            siv.step();
+            assert_eq!(siv.take_user_data(), Some('R'));
+        }
     }
 }
