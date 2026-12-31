@@ -289,8 +289,12 @@ impl<T> SpannedString<T> {
                 continue;
             }
 
-            let (_, left_end) = left.content.as_borrowed().unwrap();
-            let (right_start, right_end) = right.content.as_borrowed().unwrap();
+            let (Some((_, left_end)), Some((right_start, right_end))) =
+                (left.content.as_borrowed(), right.content.as_borrowed())
+            else {
+                i += 1;
+                continue;
+            };
             let right_width = right.width;
 
             if left_end != right_start {

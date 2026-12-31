@@ -5,6 +5,7 @@
 - Fix mouse clicks in a `SelectView` that is taller than its list and has a center or bottom alignment.
   They selected the wrong row. A `ScrollView` also keeps the selected row of such a list visible.
 - Skip disabled `EnableableView` children when moving keyboard focus.
+- Fix `StyledString::simplify` panicking on generated Markdown text such as headings.
 
 - `SliderView` no longer has to be drawn one cell per step: `SliderView::length` takes a
   `SizeConstraint` (`Fixed(n)`, `Full`...), and spreads the steps evenly over the cells. With more
