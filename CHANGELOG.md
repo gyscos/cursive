@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Fix the `TextArea` cursor: Up, Down, Page Up, Page Down and clicks could select the wrong row of a
+  wrapped line.
+- `ListView` measures its rows with the width that remains after the labels. Rows with wrapped text
+  were too short.
+- The popup of a `SelectView` shows the styles of its labels, instead of their source text.
 - `LinearLayout`, `ListView` and `TextArea` log their layout, drawing and editing details at the `trace`
   level instead of `debug`.
 - Fix mouse clicks in a `SelectView` that is taller than its list and has a center or bottom alignment.

@@ -301,8 +301,14 @@ impl TextArea {
 
     fn move_to_row_offset(&mut self, row: usize, cursor: usize) {
         self.cursor = cursor;
-        // At a soft wrap the end of this row belongs to the next one.
-        if row + 1 < self.rows.len() && self.cursor == self.rows[row + 1].start {
+        // At a soft wrap the end of this row belongs to the next one. An empty row has no other
+        // position: moving left would leave it for the previous row, and block `move_down`.
+        if cursor > self.rows[row].start
+            && self
+                .rows
+                .get(row + 1)
+                .is_some_and(|next| cursor == next.start)
+        {
             self.move_left();
         }
     }
@@ -711,6 +717,18 @@ mod tests {
             offset: Vec2::zero(),
         });
         assert_eq!(area.selected_row(), 0);
+    }
+
+    #[test]
+    fn down_reaches_the_last_row() {
+        // The second word takes the entire width.
+        let mut area = TextArea::new().content("a-longerworda-bealongerword");
+        area.layout(Vec2::new(12, 10));
+        area.set_cursor(0);
+        for _ in 0..area.rows.len() {
+            area.on_event(Event::Key(Key::Down));
+        }
+        assert_eq!(area.selected_row(), area.rows.len() - 1);
     }
 
     #[test]
