@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix an empty row in a `TextArea` after a word, or a part of it, that takes the entire width. Up could
+  not move past this row.
 - Fix the `TextArea` cursor: Up, Down, Page Up, Page Down and clicks could select the wrong row of a
   wrapped line.
 - `ListView` measures its rows with the width that remains after the labels. Rows with wrapped text

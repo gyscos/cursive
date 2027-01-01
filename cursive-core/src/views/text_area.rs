@@ -720,15 +720,19 @@ mod tests {
     }
 
     #[test]
-    fn down_reaches_the_last_row() {
+    fn up_and_down_visit_each_row() {
         // The second word takes the entire width.
         let mut area = TextArea::new().content("a-longerworda-bealongerword");
         area.layout(Vec2::new(12, 10));
         area.set_cursor(0);
-        for _ in 0..area.rows.len() {
+        for row in 1..area.rows.len() {
             area.on_event(Event::Key(Key::Down));
+            assert_eq!(area.selected_row(), row);
         }
-        assert_eq!(area.selected_row(), area.rows.len() - 1);
+        for row in (0..area.rows.len() - 1).rev() {
+            area.on_event(Event::Key(Key::Up));
+            assert_eq!(area.selected_row(), row);
+        }
     }
 
     #[test]
