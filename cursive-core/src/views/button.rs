@@ -119,21 +119,22 @@ impl Button {
 
     /// Sets the label to the given value.
     ///
-    /// This will include brackets.
+    /// This will include brackets. Accepts styled text, just like [`Button::new`].
     ///
     /// # Examples
     ///
     /// ```
-    /// use cursive_core::views::Button;
+    /// use cursive_core::{style::Effect, utils::markup::StyledString, views::Button};
     ///
     /// let mut button = Button::new("Quit", |s| s.quit());
     /// button.set_label("Escape");
+    /// button.set_label(StyledString::styled("Save", Effect::Bold));
     /// ```
     pub fn set_label<S>(&mut self, label: S)
     where
-        S: Into<String>,
+        S: Into<StyledString>,
     {
-        self.set_label_inner(StyledString::plain(label.into()), true);
+        self.set_label_inner(label.into(), true);
     }
 
     /// Sets the label exactly to the given value.

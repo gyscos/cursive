@@ -6,6 +6,7 @@
   level instead of `debug`.
 - Fix mouse clicks in a `SelectView` that is taller than its list and has a center or bottom alignment.
   They selected the wrong row. A `ScrollView` also keeps the selected row of such a list visible.
+- `Button::set_label` accepts styled text, like `Button::new` and `set_label_raw`.
 - Skip disabled `EnableableView` children when moving keyboard focus.
 - Fix `StyledString::simplify` panicking on generated Markdown text such as headings.
 
