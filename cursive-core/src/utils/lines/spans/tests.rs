@@ -164,6 +164,16 @@ fn newlines_take_no_room_unless_showing_spaces() {
 }
 
 #[test]
+fn a_full_row_is_not_followed_by_an_empty_one() {
+    let text = "a-longerworda-bealongerword";
+    let rows: Vec<_> = crate::utils::lines::simple::LinesIterator::new(text, 12)
+        .show_spaces()
+        .map(|row| &text[row.start..row.end])
+        .collect();
+    assert_eq!(rows, ["a-", "longerworda-", "bealongerwor", "d"]);
+}
+
+#[test]
 fn too_wide_characters_are_left_out() {
     // At width 1, `中` (2 columns) can't be shown: it's left out, but the
     // rest of the text isn't.

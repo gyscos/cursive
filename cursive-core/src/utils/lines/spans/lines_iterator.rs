@@ -100,7 +100,8 @@ impl<S> LinesIterator<S>
 where
     S: SpannedText,
 {
-    // Returns the next row, or `Some(None)` if a grapheme had to be skipped.
+    // Returns the next row, or `Some(None)` if a grapheme had to be skipped, or if nothing remained
+    // of a chunk.
     fn next_row(&mut self) -> Option<Option<Row>> {
         // Let's build a beautiful row.
         let allowed_width = if self.show_spaces {
@@ -115,6 +116,18 @@ where
         let mut chunks = prefix(&mut self.iter, allowed_width, &mut self.chunk_offset);
 
         // println!("Chunks..: {:?}", chunks);
+
+        // If the previous row took all of a chunk that we had to cut, what remains is empty. It is
+        // only useful as a row at the end of a line, where a cursor needs a place. With a width of
+        // 1, a cursor can also need it for a wide character that is left out.
+        if let [chunk] = chunks.as_slice()
+            && self.width > 1
+            && !chunk.hard_stop
+            && chunk.segments.iter().all(|s| s.start == s.end)
+            && self.iter.peek().is_some()
+        {
+            return Some(None);
+        }
 
         if chunks.is_empty() {
             // Desperate action to make something fit:
