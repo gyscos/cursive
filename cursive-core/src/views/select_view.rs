@@ -843,7 +843,7 @@ impl<T: 'static + Send + Sync> SelectView<T> {
             let focus = Arc::clone(&self.focus);
             let on_submit = self.on_submit.as_ref().cloned();
             let value = Arc::clone(&item.value);
-            tree.add_leaf(item.label.source(), move |s| {
+            tree.add_leaf(item.label.clone(), move |s| {
                 // TODO: What if an item was removed in the meantime?
                 focus.store(i, std::sync::atomic::Ordering::Relaxed);
                 if let Some(ref on_submit) = on_submit {
@@ -1217,6 +1217,22 @@ struct Blueprint {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn popup_uses_the_rendered_label_width() {
+        fn popup_width(label: StyledString) -> usize {
+            let mut view = SelectView::new().popup().item(label, ());
+            let mut siv = Cursive::new();
+            view.on_event(Event::Key(Key::Enter)).process(&mut siv);
+            siv.pop_layer().unwrap().required_size(Vec2::new(40, 5)).x
+        }
+
+        let styled = crate::utils::markup::cursup::parse("/red{Delete} file");
+        assert_eq!(
+            popup_width(styled),
+            popup_width(StyledString::plain("Delete file"))
+        );
+    }
 
     #[test]
     fn important_area_is_the_drawn_row() {
