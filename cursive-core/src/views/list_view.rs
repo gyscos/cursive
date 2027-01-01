@@ -742,10 +742,11 @@ impl View for ListView {
             .max()
             .unwrap_or(0);
 
+        let available = req.saturating_sub((label_width + 1, 0));
         let view_size =
             direction::Orientation::Vertical.stack(self.children.iter_mut().map(|c| match c {
                 ListChild::Delimiter => Vec2::new(0, 1),
-                ListChild::Row(_, view) => view.required_size(req),
+                ListChild::Row(_, view) => view.required_size(available),
             }));
 
         view_size + (1 + label_width, 0)
@@ -772,7 +773,7 @@ impl View for ListView {
         for (child, height) in self.children.iter_mut().zip(&mut self.children_heights) {
             match child.view() {
                 Some(child) => {
-                    *height = child.required_size(size).y;
+                    *height = child.required_size(Vec2::new(available, size.y)).y;
                     child.layout(Vec2::new(available, *height));
                 }
                 None => {
@@ -893,6 +894,18 @@ struct Blueprint {
     children: Vec<ListChild>,
 
     on_select: Option<_>,
+}
+
+#[test]
+fn wrapped_row_height_accounts_for_the_label() {
+    let mut list = ListView::new().child(
+        "Description:",
+        crate::views::TextView::new("Copy the photo folder to the disk"),
+    );
+    let size = Vec2::new(40, 5);
+    let requested = list.required_size(size);
+    list.layout(size);
+    assert_eq!((requested.y, list.children_heights[0]), (2, 2));
 }
 
 #[cfg(test)]
