@@ -9,7 +9,7 @@ use crate::{
     view::{CannotFocus, ScrollBase, View},
     {Printer, With},
 };
-use log::debug;
+use log::trace;
 use std::cmp::min;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -252,7 +252,7 @@ impl TextArea {
 
     /// Finds the row containing the grapheme at the given offset
     fn row_at(&self, byte_offset: usize) -> usize {
-        debug!("Offset: {}", byte_offset);
+        trace!("Offset: {}", byte_offset);
 
         assert!(!self.rows.is_empty());
 
@@ -473,7 +473,7 @@ impl TextArea {
         if self.cursor == self.content.len() {
             return;
         }
-        debug!("Rows: {:?}", self.rows);
+        trace!("Rows: {:?}", self.rows);
         let len = self.content[self.cursor..]
             .graphemes(true)
             .next()
@@ -544,13 +544,13 @@ impl View for TextArea {
             }
         });
 
-        debug!("Content: `{}`", self.content);
+        trace!("Content: `{}`", self.content);
         self.scrollbase.draw(printer, |printer, i| {
-            debug!("Drawing row {}", i);
+            trace!("Drawing row {}", i);
             let row = &self.rows[i];
-            debug!("row: {:?}", row);
+            trace!("row: {:?}", row);
             let text = &self.content[row.start..row.end];
-            debug!("row text: `{}`", text);
+            trace!("row text: `{}`", text);
             printer.with_style(style, |printer| {
                 printer.print((0, 0), text);
             });
@@ -649,7 +649,7 @@ impl View for TextArea {
             _ => return EventResult::Ignored,
         }
 
-        debug!("Rows: {:?}", self.rows);
+        trace!("Rows: {:?}", self.rows);
         if fix_scroll {
             let focus = self.selected_row();
             self.scrollbase.scroll_to(focus);

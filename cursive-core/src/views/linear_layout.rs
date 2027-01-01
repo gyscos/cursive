@@ -10,7 +10,7 @@ use crate::{
     },
     views::child_focus::{ChildFocus, needs_focus},
 };
-use log::debug;
+use log::trace;
 use parking_lot::Mutex;
 use std::cmp::min;
 use std::ops::Deref;
@@ -613,7 +613,7 @@ impl LinearLayout {
 
     // The actual size negotiation, without any caching.
     fn compute_required_size(&mut self, req: Vec2) -> Vec2 {
-        debug!("Req: {:?}", req);
+        trace!("Req: {:?}", req);
 
         // First, make a naive scenario: everything will work fine.
         let ideal_sizes: Vec<Vec2> = self
@@ -621,9 +621,9 @@ impl LinearLayout {
             .iter_mut()
             .map(|c| c.required_size(req))
             .collect();
-        debug!("Ideal sizes: {:?}", ideal_sizes);
+        trace!("Ideal sizes: {:?}", ideal_sizes);
         let ideal = self.orientation.stack(ideal_sizes.iter().copied());
-        debug!("Ideal result: {:?}", ideal);
+        trace!("Ideal result: {:?}", ideal);
 
         // Does it fit?
         if ideal.fits_in(req) {
@@ -636,7 +636,7 @@ impl LinearLayout {
         // budget_req is the dummy requirements, in an extreme budget
         // situation.
         let budget_req = req.with_axis(self.orientation, 1);
-        debug!("Budget req: {:?}", budget_req);
+        trace!("Budget req: {:?}", budget_req);
 
         // See how they like it that way.
         // This is, hopefully, the absolute minimum these views will accept.
@@ -658,8 +658,8 @@ impl LinearLayout {
             })
             .collect();
         let desperate = self.orientation.stack(min_sizes.iter().copied());
-        debug!("Min sizes: {:?}", min_sizes);
-        debug!("Desperate: {:?}", desperate);
+        trace!("Min sizes: {:?}", min_sizes);
+        trace!("Desperate: {:?}", desperate);
 
         // This is the lowest we'll ever go. It better fit at least.
         if desperate.get(orientation) > req.get(orientation) {
@@ -686,7 +686,7 @@ impl LinearLayout {
             );
 
             // TODO: print some error message or something
-            debug!("Seriously? {:?} > {:?}???", desperate, req);
+            trace!("Seriously? {:?} > {:?}???", desperate, req);
             return desperate;
         }
 
@@ -696,7 +696,7 @@ impl LinearLayout {
         // This here is how much we're generously offered
         // (We just checked that req >= desperate, so the subtraction is safe
         let mut available = self.orientation.get(&(req.saturating_sub(desperate)));
-        debug!("Available: {:?}", available);
+        trace!("Available: {:?}", available);
 
         // Here, we have to make a compromise between the ideal
         // and the desperate solutions.
@@ -709,7 +709,7 @@ impl LinearLayout {
             .map(|(a, b)| a.saturating_sub(b))
             .enumerate()
             .collect();
-        debug!("Overweight: {:?}", overweight);
+        trace!("Overweight: {:?}", overweight);
 
         // So... distribute `available` to reduce the overweight...
         // TODO: use child weight in the distribution...
@@ -729,7 +729,7 @@ impl LinearLayout {
             allocations[j] = spent;
             available -= spent;
         }
-        debug!("Allocations: {:?}", allocations);
+        trace!("Allocations: {:?}", allocations);
 
         // Final lengths are the minimum ones + generous allocations
         let final_lengths: Vec<Vec2> = min_sizes
@@ -739,7 +739,7 @@ impl LinearLayout {
             .map(|(a, b)| a + b)
             .map(|l| req.with_axis(self.orientation, l))
             .collect();
-        debug!("Final sizes: {:?}", final_lengths);
+        trace!("Final sizes: {:?}", final_lengths);
 
         // Let's ask everyone one last time. Everyone should be happy.
         // (But they may ask more on the other axis.)
@@ -749,7 +749,7 @@ impl LinearLayout {
             .enumerate()
             .map(|(i, c)| c.required_size(final_lengths[i]))
             .collect();
-        debug!("Final sizes2: {:?}", final_sizes);
+        trace!("Final sizes2: {:?}", final_sizes);
 
         // Let's stack everything to see what it looks like.
         self.orientation.stack(final_sizes.iter().copied())

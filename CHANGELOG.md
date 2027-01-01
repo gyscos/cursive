@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `LinearLayout`, `ListView` and `TextArea` log their layout, drawing and editing details at the `trace`
+  level instead of `debug`.
 - Fix mouse clicks in a `SelectView` that is taller than its list and has a center or bottom alignment.
   They selected the wrong row. A `ScrollView` also keeps the selected row of such a list visible.
 - Skip disabled `EnableableView` children when moving keyboard focus.
