@@ -6,7 +6,7 @@ use crate::{
     view::{CannotFocus, IntoBoxedView, Selector, View, ViewNotFound},
     views::child_focus::{ChildFocus, needs_focus},
 };
-use log::debug;
+use log::trace;
 use std::sync::Arc;
 use unicode_width::UnicodeWidthStr;
 
@@ -707,7 +707,7 @@ impl View for ListView {
         // Only rows at least partly visible need drawing.
         let visible = printer.visible_range(direction::Orientation::Vertical);
 
-        debug!("Offset: {}", offset);
+        trace!("Offset: {}", offset);
         for (i, (child, &height)) in self.children.iter().zip(&self.children_heights).enumerate() {
             if y >= visible.end {
                 break;
@@ -765,7 +765,7 @@ impl View for ListView {
 
         let available = size.x.saturating_sub(label_width + spacing);
 
-        debug!("Available: {}", available);
+        trace!("Available: {}", available);
 
         self.children_heights.resize(self.children.len(), 0);
 
