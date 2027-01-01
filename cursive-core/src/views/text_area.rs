@@ -5,7 +5,7 @@ use crate::{
     event::{Event, EventResult, Key, MouseButton, MouseEvent},
     rect::Rect,
     style::{PaletteStyle, StyleType},
-    utils::lines::simple::{LinesIterator, Row, prefix, simple_prefix},
+    utils::lines::simple::{LinesIterator, Row, simple_prefix},
     view::{CannotFocus, ScrollBase, View},
     {Printer, With},
 };
@@ -293,6 +293,20 @@ impl TextArea {
         }
     }
 
+    fn move_to_column(&mut self, row: usize, x: usize) {
+        let Row { start, end, .. } = self.rows[row];
+        let offset = simple_prefix(&self.content[start..end], x).length;
+        self.move_to_row_offset(row, start + offset);
+    }
+
+    fn move_to_row_offset(&mut self, row: usize, cursor: usize) {
+        self.cursor = cursor;
+        // At a soft wrap the end of this row belongs to the next one.
+        if row + 1 < self.rows.len() && self.cursor == self.rows[row + 1].start {
+            self.move_left();
+        }
+    }
+
     fn move_up(&mut self) {
         let row_id = self.selected_row();
         if row_id == 0 {
@@ -302,10 +316,7 @@ impl TextArea {
         // Number of cells to the left of the cursor
         let x = self.split_at_cursor(row_id).0.width();
 
-        let prev_row = self.rows[row_id - 1];
-        let prev_text = &self.content[prev_row.start..prev_row.end];
-        let offset = prefix(prev_text.graphemes(true), x, "").length;
-        self.cursor = prev_row.start + offset;
+        self.move_to_column(row_id - 1, x);
     }
 
     fn move_down(&mut self) {
@@ -315,10 +326,7 @@ impl TextArea {
         }
         let x = self.split_at_cursor(row_id).0.width();
 
-        let next_row = self.rows[row_id + 1];
-        let next_text = &self.content[next_row.start..next_row.end];
-        let offset = prefix(next_text.graphemes(true), x, "").length;
-        self.cursor = next_row.start + offset;
+        self.move_to_column(row_id + 1, x);
     }
 
     /// Moves the cursor to the left.
@@ -582,10 +590,7 @@ impl View for TextArea {
 
             Event::Key(Key::End) => {
                 let row = self.selected_row();
-                self.cursor = self.rows[row].end;
-                if row + 1 < self.rows.len() && self.cursor == self.rows[row + 1].start {
-                    self.move_left();
-                }
+                self.move_to_row_offset(row, self.rows[row].end);
             }
             Event::Ctrl(Key::Home) => self.cursor = 0,
             Event::Ctrl(Key::End) => self.cursor = self.content.len(),
@@ -639,11 +644,7 @@ impl View for TextArea {
                     #[allow(deprecated)]
                     let y = position.y + self.scrollbase.start_line;
                     let y = min(y, self.rows.len() - 1);
-                    let x = position.x;
-                    let row = &self.rows[y];
-                    let content = &self.content[row.start..row.end];
-
-                    self.cursor = row.start + simple_prefix(content, x).length;
+                    self.move_to_column(y, position.x);
                 }
             }
             _ => return EventResult::Ignored,
@@ -687,6 +688,30 @@ struct Blueprint {
 mod tests {
     use super::*;
     use crate::style::PaletteColor;
+
+    #[test]
+    fn vertical_motion_and_click_stay_on_the_target_row() {
+        let mut area = TextArea::new().content(
+            "I went to the market and bought some extraordinarily fresh vegetables for dinner",
+        );
+        area.layout(Vec2::new(20, 10));
+        area.on_event(Event::Key(Key::Down));
+        area.on_event(Event::Key(Key::End));
+        area.on_event(Event::Key(Key::Down));
+        assert_eq!(area.selected_row(), 2);
+
+        area.on_event(Event::Key(Key::Down));
+        area.on_event(Event::Key(Key::End));
+        area.on_event(Event::Key(Key::Up));
+        assert_eq!(area.selected_row(), 2);
+
+        area.on_event(Event::Mouse {
+            event: MouseEvent::Press(MouseButton::Left),
+            position: Vec2::new(19, 0),
+            offset: Vec2::zero(),
+        });
+        assert_eq!(area.selected_row(), 0);
+    }
 
     #[test]
     fn set_style_overrides_default() {
