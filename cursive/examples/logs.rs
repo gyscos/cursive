@@ -5,6 +5,7 @@ use cursive::{Cursive, Printer};
 use std::collections::VecDeque;
 use std::thread;
 use std::time::Duration;
+use unicode_width::UnicodeWidthStr;
 
 // This example will print a stream of logs generated from a separate thread.
 //
@@ -54,6 +55,8 @@ fn generate_logs(tx: &Sender<String>, cb_sink: cursive::CbSink) {
 struct BufferView {
     // We'll use a ring buffer
     buffer: VecDeque<String>,
+    // Older lines are dropped past this limit
+    max_lines: usize,
     // Receiving end of the stream
     rx: Receiver<String>,
 }
@@ -61,9 +64,11 @@ struct BufferView {
 impl BufferView {
     // Creates a new view with the given buffer size
     fn new(size: usize, rx: Receiver<String>) -> Self {
-        let mut buffer = VecDeque::new();
-        buffer.resize(size, String::new());
-        BufferView { buffer, rx }
+        BufferView {
+            buffer: VecDeque::new(),
+            max_lines: size,
+            rx,
+        }
     }
 
     // Reads available data from the stream into the buffer
@@ -71,12 +76,26 @@ impl BufferView {
         // Add each available line to the end of the buffer.
         while let Ok(line) = self.rx.try_recv() {
             self.buffer.push_back(line);
-            self.buffer.pop_front();
+            if self.buffer.len() > self.max_lines {
+                self.buffer.pop_front();
+            }
         }
     }
 }
 
 impl View for BufferView {
+    // A parent such as `ScrollView` needs to know how much room all the lines take.
+    fn required_size(&mut self, _: Vec2) -> Vec2 {
+        self.update();
+        let width = self
+            .buffer
+            .iter()
+            .map(|line| line.width())
+            .max()
+            .unwrap_or(0);
+        Vec2::new(width, self.buffer.len())
+    }
+
     fn layout(&mut self, _: Vec2) {
         // Before drawing, we'll want to update the buffer
         self.update();
@@ -86,6 +105,26 @@ impl View for BufferView {
         // Print the end of the buffer
         for (i, line) in self.buffer.iter().rev().take(printer.size.y).enumerate() {
             printer.print((0, printer.size.y - 1 - i), line);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scroll_view_shows_all_lines() {
+        let (tx, rx) = unbounded();
+        let mut view = BufferView::new(4, rx).scrollable();
+        let size = Vec2::new(12, 2);
+
+        // The inner size must follow the lines received, up to the size of the buffer.
+        for (line, rows) in [("a", 1), ("bb", 2), ("ccc", 3), ("保存", 4), ("e", 4)] {
+            tx.send(line.to_string()).unwrap();
+            view.required_size(size);
+            view.layout(size);
+            assert_eq!(view.inner_size().y, rows);
         }
     }
 }
