@@ -314,40 +314,7 @@ impl PrintBuffer {
             return;
         }
 
-        // If the character before was double-wide, we need to remove it.
-        // TODO: Do not re-compute the ID of the first cell twice?
-        let id = self.cell_id(start);
-        if self.active_buffer[id].is_none() && start.x > 0 {
-            // If the previous character is double-wide, then this cell would be None.
-            // So only check that if we're None to begin with.
-            // Here `id - i` is safe to compute since `start.x >= i`, and `id >= start_x`.
-            for i in 1..=start.x {
-                let mut style_to_clear = None;
-                if let Some(ref mut prev) = self.active_buffer[id - i] {
-                    // For ex, double-wide with i=1: remove it
-                    if prev.width.as_usize() > i {
-                        // Clear out all cells between id-i and id
-                        prev.width = CellWidth::Single;
-                        prev.text.clear();
-                        prev.text.push_str(" ");
-                        // Preserve style.
-                        style_to_clear = Some(prev.style);
-                    } else {
-                        break;
-                    }
-                }
-                if let Some(style) = style_to_clear {
-                    for j in 0..i {
-                        self.active_buffer[id - j] = Some(Cell {
-                            style,
-                            width: CellWidth::Single,
-                            text: " ".into(),
-                        });
-                    }
-                    break;
-                }
-            }
-        }
+        self.split_grapheme(start);
 
         let mut pos = start;
 
@@ -445,6 +412,33 @@ impl PrintBuffer {
         self.active_buffer[id].as_ref().map(|cell| cell.style)
     }
 
+    /// Replaces the wide grapheme covering this cell from the left, if any, with spaces.
+    fn split_grapheme(&mut self, pos: Vec2) {
+        let id = self.cell_id(pos);
+        if self.active_buffer[id].is_some() {
+            return;
+        }
+
+        // Find the grapheme before this cell. There may be none since the last resize.
+        for i in 1..=pos.x {
+            let Some(ref cell) = self.active_buffer[id - i] else {
+                continue;
+            };
+
+            let width = usize::min(cell.width(), self.size.x - (pos.x - i));
+            if width > i {
+                let space = Cell {
+                    // Preserve style.
+                    style: cell.style,
+                    text: " ".into(),
+                    width: CellWidth::Single,
+                };
+                self.active_buffer[id - i..id - i + width].fill(Some(space));
+            }
+            return;
+        }
+    }
+
     /// Set a cell.
     ///
     /// width _must_ be grapheme.width().
@@ -452,6 +446,12 @@ impl PrintBuffer {
         debug_assert_eq!(width.as_usize(), grapheme.width());
 
         let id = self.cell_id(pos);
+
+        // If this only covers the left part of a wide grapheme, clear the rest of it.
+        let end = pos + (width.as_usize(), 0);
+        if end.x < self.size.x && self.active_buffer[id + width.as_usize()].is_none() {
+            self.split_grapheme(end);
+        }
 
         let cell = &mut self.active_buffer[id].get_or_insert_with(Default::default);
         cell.set(style, grapheme, width);
@@ -729,6 +729,41 @@ mod tests {
             buffer.print_at(Vec2::zero(), text, style);
             buffer.flush(&terminal);
             assert_eq!(terminal.line(), expected, "after printing {text:?}");
+        }
+    }
+
+    #[test]
+    fn overwriting_half_a_wide_grapheme_clears_the_rest() {
+        let style = ConcreteStyle::terminal_default();
+        let bold = ConcreteStyle {
+            effects: Effect::Bold.into(),
+            ..style
+        };
+        let cases = [
+            ("中cde", 0, "x", "x cde"),
+            ("中cde", 1, "x", " xcde"),
+            ("a中中", 2, "xy", "a xy "),
+            ("a中de", 0, "中", "中 de"),
+            // This grapheme takes 3 cells. The second time, the edge cuts it off.
+            ("गौःde", 1, "x", " x de"),
+            ("abcगौः", 4, "x", "abc x"),
+        ];
+        for (background, x, overlay, expected) in cases {
+            let terminal = Terminal::new(5);
+            let mut buffer = PrintBuffer::new();
+            buffer.resize(Vec2::new(5, 1));
+            buffer.print_at(Vec2::zero(), "ABCDE", bold);
+            buffer.flush(&terminal);
+
+            buffer.print_at(Vec2::zero(), background, bold);
+            buffer.print_at(Vec2::new(x, 0), overlay, style);
+            buffer.flush(&terminal);
+            assert_eq!(terminal.line(), expected, "{overlay:?} over {background:?}");
+
+            // The spaces keep the style of the wide grapheme.
+            let cells = buffer.active_buffer.iter().flatten();
+            let rest: String = cells.filter(|c| c.style == bold).map(Cell::text).collect();
+            assert_eq!(rest, expected.replacen(overlay, "", 1));
         }
     }
 

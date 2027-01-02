@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix a leftover character or an unpainted cell next to a view that covers only the left half of a wide
+  character, such as a dialog over Japanese text.
 - Fix an empty row in a `TextArea` after a word, or a part of it, that takes the entire width. Up could
   not move past this row.
 - Fix the `TextArea` cursor: Up, Down, Page Up, Page Down and clicks could select the wrong row of a
